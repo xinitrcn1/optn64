@@ -515,3 +515,4 @@ lsu_peek8:
 	shll $3, %ecx
 	shrl %cl, %eax
 	ret
+
