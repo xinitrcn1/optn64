@@ -15,6 +15,8 @@
 # shared (dos/mkdisks.sh, $O64_CACHE); OUT keeps boot.img (the run's disk),
 # vm/con.txt (the loader's console: messages, report, the core's fd 2),
 # and the result files.  $REGS: CPU state into con.txt every so many s.
+# $KEYS: more keys, "T:HEX ..." (set-1 scan code at T s; the loader maps
+# them to the controller, F10 = 44 ends the run).
 set -e
 cd "$(dirname "$0")/.."
 m=p5; out=work/dos
@@ -74,6 +76,7 @@ rm -rf $out/vm/screenshots
 # ESC every 4 s for a minute: a fresh VM's BIOS stops at an NVRAM prompt
 # (harmless once DOS runs)
 keys=""; for t in 4 8 12 16 20 24 28 32 36 40 44 48 52 56 60; do keys="$keys --key $t:01"; done
+for k in ${KEYS:-}; do keys="$keys --key $k"; done
 python3 dos/run86.py $out/vm --timeout ${TIMEOUT:-3600} --shots ${SHOTS:-0} --regs ${REGS:-0} $keys --done $out/boot.img@@32256:RUN/LOG.TXT || true
 export MTOOLS_SKIP_CHECK=1
 [ -s $out/vm/con.txt ] && tail -n ${CONLINES:-4} $out/vm/con.txt

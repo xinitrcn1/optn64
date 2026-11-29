@@ -1292,6 +1292,9 @@ rm_call:
 	lidt [rm_idtr]
 	MARKR 16, '1'
 	call pic_rm
+	in al, 0x21			; but not the keyboard: its bytes stay in
+	or al, 2			; the 8042 for kbd_poll (the BIOS would
+	out 0x21, al			; take them, release codes too)
 	MARKR 16, '2'
 	mov eax, [fs:0x46C]
 	mov [rmc_t0], eax
@@ -1811,6 +1814,7 @@ sys_read:
 	jb .i1
 	mov dword [im_pos], 0
 	inc dword [n_inputs]
+	call kbd_poll			; the controller word from the keyboard
 .i1:	mov edx, 12
 	sub edx, [im_pos]
 	cmp ecx, edx
@@ -1822,6 +1826,75 @@ sys_read:
 	mov eax, ecx
 	rep movsb
 	jmp sys_ret
+
+; kbd_poll -- read the 8042 (IRQ1 stays masked, also in rm_call: the
+; bytes wait in the controller) and build the controller word in im_msg:
+; buttons << 16 | stick x << 8 | stick y, keys as in docs/controls.md.
+; Scan code set 1 (the 8042 translates); a key pressed since the last poll
+; counts even if already released (a field can take a second on a 486).
+; F10 ends the run (reason quit; not Esc: the harness sends Esc past the
+; BIOS prompt).
+kbd_poll:
+	push ebx
+	push ecx
+	push edx
+	push esi
+.rd:	in al, 0x64
+	test al, 1
+	jz .build
+	in al, 0x60			; (no mouse on these machines: status
+	cmp al, 0xE0			; bit 5 is a timeout on AT controllers)
+	je .rd				; (arrows: E0 xx = keypad xx)
+	movzx ebx, al
+	and bl, 0x7F
+	test al, 0x80
+	jnz .up
+	cmp bl, 0x44			; F10
+	je .esc
+	mov byte [kbd_st + ebx], 3	; down, seen
+	jmp .rd
+.up:	and byte [kbd_st + ebx], 2	; up (seen stays until built)
+	jmp .rd
+.esc:	mov dword [r_reason], R_QUIT
+	jmp finish
+.build:	xor edx, edx			; buttons
+	mov esi, kbd_map
+.b:	movzx ebx, byte [esi]
+	test ebx, ebx
+	jz .stick
+	cmp byte [kbd_st + ebx], 0
+	je .b1
+	or dx, [esi + 1]
+.b1:	add esi, 3
+	jmp .b
+.stick:	shl edx, 16
+	xor ecx, ecx			; x, y
+	cmp byte [kbd_st + 0x4B], 0	; left
+	je .s1
+	sub ecx, 80
+.s1:	cmp byte [kbd_st + 0x4D], 0	; right
+	je .s2
+	add ecx, 80
+.s2:	mov dh, cl
+	xor ecx, ecx
+	cmp byte [kbd_st + 0x48], 0	; up
+	je .s3
+	add ecx, 80
+.s3:	cmp byte [kbd_st + 0x50], 0	; down
+	je .s4
+	sub ecx, 80
+.s4:	mov dl, cl
+	mov [im_msg + 8], edx
+	mov ecx, 128			; presses are counted once
+	xor ebx, ebx
+.c:	and byte [kbd_st + ebx], 1
+	inc ebx
+	loop .c
+	pop esi
+	pop edx
+	pop ecx
+	pop ebx
+	ret
 
 sys_write:
 	mov esi, [sc_a1]
@@ -1992,9 +2065,11 @@ finish:
 	add ecx, atexit_tramp
 	mov [far_ptr], ecx
 	mov word [far_ptr + 4], SEL_FC
-	mov bx, SEL_FD			; on the bottom of the core's stack
-	mov ss, bx
-	mov esp, V_STK - 0x400000 + 0x10000
+	mov ecx, [seg_lin]		; on this loader's stack, flat: the
+	add ecx, pm_stack_top		; core's stack pages may not be present,
+	mov bx, SEL_FD			; and a page fault in ring 0 on its own
+	mov ss, bx			; stack is a triple fault
+	mov esp, ecx
 	call far [far_ptr]
 	mov ax, SEL_D32
 	mov ds, ax
@@ -2505,6 +2580,37 @@ rep_tab:
 im_msg:		db 'I', 0, 0, 0
 		dd 4, 0			; header, then controller word 0
 im_pos:		dd 12
+kbd_st:		times 128 db 0		; per set-1 code: 1 down, 2 pressed since
+					; the last poll
+kbd_map:	db 0x2D			; set-1 code, then the button bits
+		dw 0x8000		; X: A
+		db 0x2E
+		dw 0x4000		; C: B
+		db 0x2C
+		dw 0x2000		; Z: Z
+		db 0x1C
+		dw 0x1000		; Enter: Start
+		db 0x14
+		dw 0x0800		; T G F H: D-pad
+		db 0x22
+		dw 0x0400
+		db 0x21
+		dw 0x0200
+		db 0x23
+		dw 0x0100
+		db 0x10
+		dw 0x0020		; Q E: L R
+		db 0x12
+		dw 0x0010
+		db 0x17
+		dw 0x0008		; I K J L: C buttons
+		db 0x25
+		dw 0x0004
+		db 0x24
+		dw 0x0002
+		db 0x26
+		dw 0x0001
+		db 0
 rhdr:		db 'R', 0, 0, 0
 		dd 0
 mmio_next:	dd V_MMIO
@@ -2653,7 +2759,7 @@ tss:		resb 104
 regions:	resb NREG * RG_SIZE
 idt:		resb 256 * 8
 phbuf:		resb 16 * 32
-		resb 2048
+		resb 4096		; (also O64_ATEXIT's)
 pm_stack_top:
 		resb 1024
 rmc_stack_top:

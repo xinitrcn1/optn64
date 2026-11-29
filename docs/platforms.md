@@ -114,7 +114,7 @@ Private calls for drivers (`core/dos/dos.inc`, `o64_call` in `dos.s`):
 | `O64_DISCARD` 0x6F360007 | virt, len | 0; whole pages in the range are dropped and their frames freed: the next touch gets the region's contents again (zeros, pattern, file) |
 | `O64_MEMINFO` 0x6F360008 | – | 4 KiB frames free or evictable |
 | `O64_TRAP` 0x6F360009 | virt, len | 0; touching those pages ends the run (exception report with the EIP): memory that must stay untouched |
-| `O64_ATEXIT` 0x6F360010 | fn | 0; `fn` (flat, near `ret`, core segments, on the bottom of the core's stack) is called once when the run ends, before the loader leaves protected mode: drivers stop their DMA |
+| `O64_ATEXIT` 0x6F360010 | fn | 0; `fn` (flat, near `ret`, core segments, on the loader's 4 KiB stack: it is always mapped) is called once when the run ends, before the loader leaves protected mode: drivers stop their DMA |
 | `O64_DUMP` 0x6F360011 | virt, lenp | 0; at the end the loader writes `DUMP.BIN` = `[virt, virt + *lenp)` (debug captures) |
 | `O64_ENV` 0x6F360012 | – | linear (= virtual) address of the DOS environment block (`NAME=value` strings, NUL each, an empty one last): `BLASTER`, `ULTRASND`, ... |
 | `O64_VBESET` 0x6F360020 | w, h | address (below 1 MiB, mapped 1:1) of `{LFB physical or 0, pitch, w, h, bpp, mode, window physical, granularity, window size}` (dwords) after setting a VBE mode w×h, direct colour, 16 bpp (else 15), with a linear framebuffer (VBE 2.0) or else a writable 64 KiB window A (VBE 1.2); 0 if none |
