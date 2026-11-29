@@ -21,7 +21,7 @@
 
 	.set RDRAM_SIZE,	0x00800000
 	.set MAXL,		1024		# leaders per unit
-	.set MAXLBL,		2048		# leaders + local labels
+	.set MAXLBL,		4096		# leaders + local labels
 	.set MAXFX,		8192		# pending jump fixups
 	.set MAXQ,		512		# ahead-of-time queue
 	.set MAXU,		16384		# unit registry
@@ -40,6 +40,9 @@ work:		.space MAXL*4
 nwork:		.space 4
 lbl_code:	.space MAXLBL*4		# code address per leader / label
 ent_code:	.space MAXL*4		# entry stub per leader (blk_tab)
+fb_lead:	.space MAXL*4		# blocks needing a fallback copy
+fb_lbl:		.space MAXL*4		# and its label
+nfb:		.space 4
 nlbl:		.space 4
 bend:		.space MAXL*4		# vaddr after each block's last insn
 fx_p:		.space MAXFX*4
@@ -242,6 +245,7 @@ scan:
 # ------------------------------------------------------------------ emission
 
 # new_label() -> eax = label index (code address set later)
+	.globl new_label
 new_label:
 	movl nlbl, %eax
 	cmpl $MAXLBL, %eax
@@ -293,6 +297,20 @@ emit_block:
 	HZERO
 	movl $0, c_cu1
 	call opt_block_start
+	cmpl $0, opt_fb			# base checks (not in a fallback copy)
+	jne .Leb
+	call block_prescan
+	call opt_guards			# -> eax = its fallback label, or -1
+	movl %eax, %edx
+	testl %eax, %eax
+	js .Leb
+	movl nfb, %ecx			# compile the fallback copy at the unit end
+	cmpl $MAXL, %ecx
+	jae .Leb
+	movl cur, %eax
+	movl %eax, fb_lead(,%ecx,4)
+	movl %edx, fb_lbl(,%ecx,4)
+	incl nfb
 .Leb:
 	movl cur, %ebx
 	cmpl lead(,%ebx,4), %esi
@@ -434,6 +452,50 @@ emit_block:
 	popl %ebx
 	ret
 
+
+# block_prescan(esi=leader) -- feed the block's instructions (to its control
+# transfer and delay slot, or the next leader) to opt_pre_insn
+block_prescan:
+	pushl %ebx
+	pushl %esi
+	call opt_pre_reset
+	movl %esi, %ebx
+	movl $256, %edx
+1:	cmpl %ebx, %esi
+	je 2f
+	movl %esi, %eax
+	pushl %edx
+	call lead_find
+	popl %edx
+	testl %eax, %eax
+	jns 9f
+2:	IN_RAM %esi
+	jae 9f
+	decl %edx
+	jz 9f
+	movl (%esi), %eax
+	call opt_pre_insn
+	pushl %edx
+	call rec_decode
+	popl %edx
+	shll $4, %eax
+	movzbl op_tab+8(%eax), %ecx
+	cmpl $OK_NORMAL, %ecx
+	jne 3f
+	addl $4, %esi
+	jmp 1b
+3:	cmpl $OK_BR, %ecx		# branches: and the delay slot
+	jb 9f
+	cmpl $OK_JR, %ecx
+	ja 9f
+	leal 4(%esi), %ecx
+	IN_RAM %ecx
+	jae 9f
+	movl 4(%esi), %eax
+	call opt_pre_insn
+9:	popl %esi
+	popl %ebx
+	ret
 
 # ------------------------------------------------------------------ fused branches
 
@@ -1326,6 +1388,7 @@ unit_compile:
 	movl nlead, %eax		# emission
 	movl %eax, nlbl
 	movl $0, nfx
+	movl $0, nfb
 	xorl %ebx, %ebx
 5:	cmpl nlead, %ebx
 	jae 6f
@@ -1335,7 +1398,19 @@ unit_compile:
 	call emit_block
 	incl %ebx
 	jmp 5b
-6:	xorl %ebx, %ebx			# fixups: rel32 = target - P + A
+6:	xorl %ebx, %ebx			# fallback copies of blocks with base checks
+17:	cmpl nfb, %ebx
+	jae 18f
+	movl fb_lbl(,%ebx,4), %eax
+	movl jit_ptr, %edx
+	movl %edx, lbl_code(,%eax,4)
+	movl $1, opt_fb
+	movl fb_lead(,%ebx,4), %eax
+	call emit_block
+	movl $0, opt_fb
+	incl %ebx
+	jmp 17b
+18:	xorl %ebx, %ebx			# fixups: rel32 = target - P + A
 7:	cmpl nfx, %ebx
 	jae 8f
 	movl fx_p(,%ebx,4), %edi

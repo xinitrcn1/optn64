@@ -453,6 +453,7 @@ opt_pick_homes:
 # dirty if the unit writes them anywhere (unknown path here)
 	.globl opt_block_start
 opt_block_start:
+	movl $0, gok			# no base checks unless this block emits them
 	xorl %ecx, %ecx
 1:	btl %ecx, ohome
 	jnc 2f
@@ -594,6 +595,7 @@ g_read:
 g_write:
 	pushl %ebx
 	movl %eax, %ebx
+	btrl %ebx, gok			# a guarded base changes: checks per access
 	movl $0, gk(,%ebx,4)
 	movl $0, gkd(,%ebx,4)
 	movl gh(,%ebx,4), %eax
@@ -613,6 +615,7 @@ g_write:
 g_const:
 	testl %eax, %eax
 	jz 9f
+	btrl %eax, gok
 	cmpl $29, %eax
 	je 2f
 	cmpl $30, %eax
@@ -732,6 +735,7 @@ opt_after_tpl:
 	call insn_dest
 	testl %eax, %eax
 	jz 9f
+	btrl %eax, gok
 	movl gh(,%eax,4), %ecx
 	testl %ecx, %ecx
 	js 9f
@@ -746,6 +750,7 @@ opt_after_tpl:
 # opt_reload_homes -- gpr[] was written behind the cache (epilogue pops)
 	.globl opt_reload_homes
 opt_reload_homes:
+	movl $0, gok			# (epilogue pops wrote gpr[])
 	pushl %ebx
 	xorl %ebx, %ebx
 1:	btl %ebx, ohome
@@ -1587,6 +1592,8 @@ fold_alu:
 	call g_src
 	cmpl $1, %ecx
 	je .Lload_abs
+	call guarded
+	jc .Lload_guarded
 	testl %ecx, %ecx
 	jnz 1f
 	movl %edx, %eax
@@ -1665,6 +1672,59 @@ fold_alu:
 	call cold_end
 	jmp .Lload_done
 
+.Lload_guarded:			# base checked at block start: direct
+	movl o_rs, %eax
+	call g_read
+	movl %eax, o_B
+	call lock
+	call ld_dest
+	movl %eax, xr
+	movl o_kind, %ecx
+	cmpl $1, %ecx
+	jne 1f
+	movl $0x8B, xo			# movl off(base), %h
+	movl o_B, %eax
+	movl %eax, xm
+	movl o_imm, %eax
+	movl %eax, xa
+	call E_RM
+	jmp .Lload_done
+1:	pushl xr			# leal off(base), %eax ; xorl $3/$2 ; mov*x (%eax)
+	movl $0x8D, xo
+	movl $EAX, xr
+	movl o_B, %eax
+	movl %eax, xm
+	movl o_imm, %eax
+	movl %eax, xa
+	call E_RM
+	movl o_kind, %ecx
+	movl load_xor(,%ecx,4), %eax
+	movl %eax, xi
+	movl $6, xr
+	movl $EAX, xm
+	call E_RI
+	popl xr
+	movl o_kind, %ecx
+	movl load_op(,%ecx,4), %eax
+	movl %eax, xo
+	movl $EAX, xm
+	movl $0, xa
+	call E_RM
+	jmp .Lload_done
+
+.Lstore_guarded:
+	movl o_rs, %eax
+	call g_read
+	movl %eax, o_B
+	call lock
+	call v_src
+	testl %ecx, %ecx
+	jnz 1f
+	movl %edx, %eax
+	call lock
+1:	call st_fast
+	jmp .Lyes
+
 .Lload_sp:				# base $sp: one host load
 	call ld_dest
 	movl %eax, xr
@@ -1717,6 +1777,8 @@ fold_alu:
 	call g_src
 	cmpl $1, %ecx
 	je .Lstore_abs
+	call guarded
+	jc .Lstore_guarded
 	testl %ecx, %ecx
 	jnz 1f
 	movl %edx, %eax
@@ -2192,6 +2254,8 @@ opt_goto_:
 	movl %eax, %ebx
 	movl %edx, %esi
 	call opt_flush_local
+	cmpl $0, opt_fb			# (a fallback copy is not followed by its next)
+	jne 1f
 	movl cur, %eax			# next block: fall through
 	incl %eax
 	cmpl %eax, %ebx
@@ -2430,9 +2494,11 @@ opt_brcode_:
 	call jcc_label
 	movl cur, %eax
 	incl %eax
+	cmpl $0, opt_fb
+	jne 2f
 	cmpl ob_n, %eax
 	je 1f
-	movl ob_n, %eax
+2:	movl ob_n, %eax
 	call jmp_label
 1:	xorl %eax, %eax
 	jmp prof_end
@@ -2518,3 +2584,229 @@ cold_end:
 	subl $4, %edx
 	movl %edx, (%eax)
 	jmp cold_off
+
+# ------------------------------------------------------------------ base guards
+# A block that accesses memory through the same base register (not written
+# before the access) more than once checks the base once at its start:
+# KSEG0 RDRAM range for loads, vtlb_w == 0 for the pages of a stored-to
+# range (no code there, identity map).  Those accesses are then one host
+# instruction each.  A failing check jumps to a second copy of the block
+# compiled with per-access checks (opt_fb), emitted at the end of the unit.
+
+	.bss
+	.globl opt_fb
+gmin:	.space 32*4		# offset range per base register
+gmax:	.space 32*4
+gcnt:	.space 32*4		# accesses
+gst:	.space 32*4		# 1: stored through
+gwr:	.space 4		# registers written so far in the prescan
+gok:	.space 4		# guarded bases still holding the checked value
+opt_fb:	.space 4		# compiling a fallback copy: no guards, no fall-through
+	.text
+
+	.globl opt_pre_reset, opt_pre_insn, opt_guards
+opt_pre_reset:
+	xorl %ecx, %ecx
+1:	movl $0, gcnt(,%ecx,4)
+	movl $0, gst(,%ecx,4)
+	incl %ecx
+	cmpl $32, %ecx
+	jb 1b
+	movl $0, gwr
+	movl $0, gok
+	ret
+
+# opt_pre_insn(eax=insn) -- the block prescan sees an instruction
+opt_pre_insn:
+	pushl %eax
+	pushl %ebx
+	pushl %ecx
+	pushl %edx
+	movl %eax, %ebx
+	shrl $26, %eax
+	xorl %ecx, %ecx			# ecx: 1 store
+	cmpl $0x31, %eax		# lwc1
+	je 1f
+	cmpl $0x39, %eax		# swc1
+	je 2f
+	cmpl $0x20, %eax
+	jb 9f
+	cmpl $0x2B, %eax
+	ja 9f
+	cmpl $0x22, %eax		# lwl
+	je 9f
+	cmpl $0x26, %eax		# lwr
+	je 9f
+	cmpl $0x27, %eax		# lwu
+	je 9f
+	cmpl $0x28, %eax
+	jb 1f
+	cmpl $0x2A, %eax		# swl
+	je 9f
+2:	movl $1, %ecx
+1:	movl %ebx, %eax			# base
+	shrl $21, %eax
+	andl $31, %eax
+	jz 9f
+	cmpl $29, %eax
+	je 9f
+	cmpl $30, %eax
+	je 9f
+	btl %eax, gwr
+	jc 9f
+	movswl %bx, %edx		# offset
+	cmpl $0, gcnt(,%eax,4)
+	jne 3f
+	movl %edx, gmin(,%eax,4)
+	movl %edx, gmax(,%eax,4)
+3:	cmpl gmin(,%eax,4), %edx
+	jge 4f
+	movl %edx, gmin(,%eax,4)
+4:	cmpl gmax(,%eax,4), %edx
+	jle 5f
+	movl %edx, gmax(,%eax,4)
+5:	incl gcnt(,%eax,4)
+	orl %ecx, gst(,%eax,4)
+9:	movl %ebx, %eax			# its destination is written from here on
+	call insn_dest
+	btsl %eax, gwr
+	popl %edx
+	popl %ecx
+	popl %ebx
+	popl %eax
+	ret
+
+# opt_guards() -> eax = label of the fallback copy if checks were emitted,
+# else -1
+opt_guards:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	movl $-1, %edi			# label, taken with the first check
+	movl $1, %ebx
+1:	cmpl $2, gcnt(,%ebx,4)
+	jb 8f
+	movl gmax(,%ebx,4), %eax	# span (+3: the last word)
+	subl gmin(,%ebx,4), %eax
+	cmpl $0x0FF0, %eax
+	ja 8f
+	.ifdef GUARD_NOST		# debugging: loads-only guards
+	cmpl $0, gst(,%ebx,4)
+	jne 8f
+	.endif
+	.ifdef GUARD_NONE
+	jmp 8f
+	.endif
+	.ifdef GLO			# debugging: guards only in units (GLO, GHI]
+	movl nunits, %eax
+	cmpl $GLO, %eax
+	jbe 8f
+	cmpl $GHI, %eax
+	ja 8f
+	.endif
+	.ifdef GLO
+	DMSG "guard blk "
+	DHEX c_blk
+	DMSG " base "
+	DHEX %ebx
+	DMSG " min "
+	movl gmin(,%ebx,4), %eax
+	DHEX %eax
+	DMSG " max "
+	movl gmax(,%ebx,4), %eax
+	DHEX %eax
+	DMSG " st "
+	movl gst(,%ebx,4), %eax
+	DHEX %eax
+	DNL
+	.endif
+	testl %edi, %edi
+	jns 2f
+	call new_label
+	movl %eax, %edi
+2:	btsl %ebx, gok
+	movl %ebx, %eax
+	call g_read
+	movl %eax, %ecx
+	cmpl $0, gst(,%ebx,4)
+	jne 3f
+	movl $0x8D, xo			# leal (min - KSEG0)(base), %eax
+	movl $EAX, xr
+	movl %ecx, xm
+	movl gmin(,%ebx,4), %eax
+	subl $KSEG0, %eax
+	movl %eax, xa
+	call E_RM
+	movl $7, xr			# cmpl $RDRAM_SIZE - span - 3, %eax
+	movl $EAX, xm
+	movl $RDRAM_SIZE-3, %eax
+	subl gmax(,%ebx,4), %eax
+	addl gmin(,%ebx,4), %eax
+	movl %eax, xi
+	call E_RI
+	movl $3, %eax			# jae fallback
+	movl %edi, %edx
+	call jcc_label
+	jmp 8f
+3:	pushl %ecx			# stores: both ends' pages have vtlb_w == 0
+	movl gmin(,%ebx,4), %eax
+	call page_check
+	popl %ecx
+	movl gmax(,%ebx,4), %eax
+	addl $3, %eax
+	call page_check
+8:	incl %ebx
+	cmpl $32, %ebx
+	jb 1b
+	movl %edi, %eax
+	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+
+# page_check(ecx=base host reg, eax=offset, edi=fallback label):
+# leal off(base), %edx ; shrl $12, %edx ; cmpl $0, vtlb_w(,%edx,4) ; jne fb
+page_check:
+	movl %eax, xa
+	movl $0x8D, xo
+	movl $EDX, xr
+	movl %ecx, xm
+	call E_RM
+	movl $0xC1, xo
+	movl $5, xr
+	movl $EDX, xm
+	call E_RR
+	movl $12, %eax
+	call ob
+	movl $0x83, xo
+	call e_op
+	movl $0x3C, %eax
+	call ob
+	movl $0x95, %eax
+	call ob
+	movl $vtlb_w, %eax
+	call od
+	xorl %eax, %eax
+	call ob
+	movl $5, %eax
+	movl %edi, %edx
+	jmp jcc_label
+
+# guarded -> CF set if this access (o_rs, o_imm) is covered by a block check
+# (keeps ecx/edx: callers hold a g_src result there)
+guarded:
+	pushl %edx
+	movl o_rs, %eax
+	btl %eax, gok
+	jnc 9f
+	movl o_imm, %edx
+	cmpl gmin(,%eax,4), %edx
+	jl 8f
+	cmpl gmax(,%eax,4), %edx
+	jg 8f
+	popl %edx
+	stc
+	ret
+8:	clc
+9:	popl %edx
+	ret
