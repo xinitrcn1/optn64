@@ -606,6 +606,7 @@ ts_r0:	.space 4
 ts_c:	.space 12
 ts_wp:	.space 4			# weights of P, Q
 ts_wq:	.space 4
+ts_tmp:	.space 4
 
 	.section .rodata
 	.balign 4
@@ -840,12 +841,20 @@ ts_run:
 	movzbl %bl, %esi
 	movzbl %cl, %eax
 	subl %esi, %eax
-	imull ts_wp, %eax
-	movl %eax, %edi
+	movl %eax, %edi			# (P - base) * wp by quarter squares
+	addl ts_wp, %eax
+	subl ts_wp, %edi
+	movl qsq(,%eax,4), %eax
+	subl qsq(,%edi,4), %eax
+	movl %eax, ts_tmp
 	movzbl %dl, %eax
 	subl %esi, %eax
-	imull ts_wq, %eax
-	addl %edi, %eax
+	movl %eax, %edi			# (Q - base) * wq
+	addl ts_wq, %eax
+	subl ts_wq, %edi
+	movl qsq(,%eax,4), %eax
+	subl qsq(,%edi,4), %eax
+	addl ts_tmp, %eax
 	sarl $5, %eax
 	addl %esi, %eax
 	shll $24, %eax
