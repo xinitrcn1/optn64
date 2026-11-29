@@ -721,6 +721,9 @@ si_w:
 	jmp mi_clear
 
 si_ram_to_pif:
+	.ifdef DEBUG
+	incl st_si
+	.endif
 	pushl %esi
 	pushl %edi
 	movl si_regs, %esi
@@ -739,6 +742,8 @@ si_ram_to_pif:
 si_pif_to_ram:
 	pushl %esi
 	pushl %edi
+	call pif_joybus			# a read makes the PIF run the commands
+					# left in its RAM (libultra relies on it)
 	movl si_regs, %edi
 	andl $0x007FFFF8, %edi
 	pushl %edi
@@ -764,13 +769,17 @@ si_pif_to_ram:
 
 # pif_process -- run the joybus command list in PIF RAM
 pif_process:
+	PB %eax, $63
+	testl $1, %eax
+	jnz pif_joybus
+	ret
+
+# pif_joybus -- execute the command list unconditionally
+pif_joybus:
 	pushl %ebx
 	pushl %esi
 	pushl %edi
 	pushl %ebp
-	PB %eax, $63
-	testl $1, %eax
-	jz .Lpif_out
 	xorl %esi, %esi			# esi = byte index
 	xorl %edi, %edi			# edi = channel
 .Lpif_next:
@@ -810,6 +819,9 @@ pif_process:
 	call pif_put
 	jmp .Lpif_adv
 .Lpif_read:
+	.ifdef DEBUG
+	incl st_joy
+	.endif
 	movl input_word, %eax
 	shrl $24, %eax
 	call pif_put
@@ -1180,6 +1192,8 @@ rcp_init:
 st_gfx:	.space 4
 st_aud:	.space 4
 st_pi:	.space 4
+st_si:	.space 4
+st_joy:	.space 4
 	.text
 stats_field:
 	movl field_no, %eax
@@ -1215,6 +1229,12 @@ stats_field:
 	DHEX mi_regs+12
 	DMSG " sp "
 	DHEX sp_regs+16
+	DMSG " si "
+	DHEX st_si
+	DMSG " joy "
+	DHEX st_joy
+	DMSG " in "
+	DHEX input_word
 	DMSG " pc "
 	DHEX pc
 	DNL
