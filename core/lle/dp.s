@@ -742,6 +742,23 @@ fill_px:				# edi = pixel index
 	shll $3, %ecx
 	movl fill_color, %edx
 	shrl %cl, %edx
+	pushl %eax
+	movl %edx, %ecx			# (ninth bit from the fill halfword)
+	andl $0xFF, %ecx
+	imull $0x01010101, %ecx
+	movl %ecx, %edx
+	movl (%esp), %eax
+	xorl $3, %eax
+	andl $3, %eax
+	shll $3, %eax
+	movl %eax, %ecx
+	movl $0xFF, %eax
+	shll %cl, %eax
+	movl %eax, %ecx
+	movl (%esp), %eax
+	xorl $3, %eax
+	call hb_write
+	popl %eax
 	xorl $3, %eax
 	movb %dl, rdram(%eax)
 	ret
@@ -756,6 +773,18 @@ fill_px:				# edi = pixel index
 	andl $0x00FFFFFE, %eax
 	cmpl $RDRAM_SIZE, %eax
 	jae 9f
+	pushl %eax
+	movl %edx, %ecx			# (both ninth bits from bit 0)
+	andl $0xFFFF, %edx
+	movl %edx, %ecx
+	shll $16, %ecx
+	orl %ecx, %edx
+	movl $0xFFFF0000, %ecx
+	testl $2, %eax
+	jz 5f
+	movl $0x0000FFFF, %ecx
+5:	call hb_write
+	popl %eax
 	xorl $2, %eax
 	movw %dx, rdram(%eax)
 	ret
@@ -768,6 +797,8 @@ fill_px:				# edi = pixel index
 	jae 9f
 	movl fill_color, %edx
 	movl %edx, rdram(%eax)
+	movl $-1, %ecx
+	call hb_write
 9:	ret
 
 pif_written:

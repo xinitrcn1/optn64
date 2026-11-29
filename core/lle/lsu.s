@@ -48,7 +48,61 @@ ea:	pushl %edx
 rd32:	andl $~3, %eax
 	cmpl $RDRAM_SIZE, %eax
 	jae bus_r32
+	testl $0x100, mi_regs		# MI ebus test mode: the hidden bits
+	jnz hb_read
 	movl rdram(%eax), %eax
+	ret
+
+# RDRAM's ninth bits (n64brew "RDRAM"; snapper64 RAM9thBit tests): one per
+# byte, kept as 2 bits a halfword (bit 1 the even byte), as angrylion does.
+# A write sets each written byte's bit from bit 0 of its halfword on the
+# bus; in MI ebus mode a word read returns its four bits (byte 0 in bit 3).
+	.bss
+	.globl rdram_hidden
+rdram_hidden:	.space RDRAM_SIZE/2
+	.text
+hb_read:
+	shrl $1, %eax
+	movzbl rdram_hidden(%eax), %edx
+	movzbl rdram_hidden+1(%eax), %eax
+	shll $2, %edx
+	orl %edx, %eax
+	ret
+# hb_write(eax = physical word, edx = data, ecx = byte-lane mask)
+	.globl hb_write
+hb_write:
+	pushl %ebx
+	pushl %esi
+	movl %eax, %esi
+	andl $~3, %esi
+	shrl $1, %esi
+	movl %edx, %ebx			# halfword 0 (bytes 0, 1): data bit 16
+	shrl $16, %ebx
+	andl $1, %ebx
+	movzbl rdram_hidden(%esi), %eax
+	testl $0xFF000000, %ecx
+	jz 1f
+	andl $1, %eax
+	leal (%eax,%ebx,2), %eax
+1:	testl $0x00FF0000, %ecx
+	jz 2f
+	andl $2, %eax
+	orl %ebx, %eax
+2:	movb %al, rdram_hidden(%esi)
+	movl %edx, %ebx			# halfword 1 (bytes 2, 3): data bit 0
+	andl $1, %ebx
+	movzbl rdram_hidden+1(%esi), %eax
+	testl $0x0000FF00, %ecx
+	jz 3f
+	andl $1, %eax
+	leal (%eax,%ebx,2), %eax
+3:	testl $0x000000FF, %ecx
+	jz 4f
+	andl $2, %eax
+	orl %ebx, %eax
+4:	movb %al, rdram_hidden+1(%esi)
+	popl %esi
+	popl %ebx
 	ret
 # wr32(eax = physical, edx = word)
 	.globl wr32
@@ -56,6 +110,10 @@ wr32:	andl $~3, %eax
 	cmpl $RDRAM_SIZE, %eax
 	jae bus_w32
 	movl %edx, rdram(%eax)
+	pushl %ecx
+	movl $-1, %ecx
+	call hb_write
+	popl %ecx
 	ret
 
 # mrd(eax = physical) -> eax = the aligned word, through the D-cache when
@@ -90,7 +148,18 @@ mwr:	cmpl $0, xa_cached
 	popl %eax
 	andl $~3, %eax
 	cmpl $RDRAM_SIZE, %eax
-	jae bus_w32			# RCP bus: the whole word
+	jae 2f
+	testl $0x80, mi_regs		# MI init (repeat) mode: a burst
+	jz 3f
+	movl %edx, rp_hi
+	movl %edx, rp_lo
+	jmp rdram_repeat
+2:	andl $~3, %eax
+	jmp bus_w32			# RCP bus: the whole word
+3:	andl $~3, %eax
+	pushl %eax
+	call hb_write
+	popl %eax
 	andl %ecx, %edx			# RDRAM: only the lanes written
 	notl %ecx
 	andl rdram(%eax), %ecx
