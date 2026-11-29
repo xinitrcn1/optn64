@@ -1381,6 +1381,8 @@ cx_kind:
 	je 5f
 	movl $1, %eax
 	ret
+9:	movl $3, %eax			# D = B: between A and B, no clamp
+	ret
 5:	movl %ecx, %edx			# D addresses = A addresses
 	shll $4, %edx
 	movl $48, %ecx			# R,G,B: channels 0-2; A: 3
@@ -1394,13 +1396,16 @@ cx_kind:
 	jb 6b
 8:	movl $2, %eax
 	ret
-7:	xorl %eax, %eax
+7:	movl 4(%ebx), %eax
+	cmpl 12(%ebx), %eax
+	je 9b
+	xorl %eax, %eax
 	ret
 
 	.section .rodata
 	.balign 4
-cx_rgb:	.long cx_rgb_gen, cx_rgb_mul, cx_rgb_copy
-cx_a:	.long cx_a_gen, cx_a_mul, cx_a_copy
+cx_rgb:	.long cx_rgb_gen, cx_rgb_mul, cx_rgb_copy, cx_rgb_lerp
+cx_a:	.long cx_a_gen, cx_a_mul, cx_a_copy, cx_a_lerp
 	.text
 
 # CXGEN ch -- cc_out byte ch = clamp((A - B) * C' + D), C' = C + C>>7
@@ -1444,6 +1449,28 @@ cx_a:	.long cx_a_gen, cx_a_mul, cx_a_copy
 	movb %cl, cc_out+\ch
 	.endm
 
+# CXLERP ch -- B + ((A - B) * C') >> 8 when D = B: between A and B, so no
+# clamp, and B is added as a byte (the sum is in 0..255)
+	.macro CXLERP ch
+	movl CX_P+\ch*16+4(%esi), %edx
+	movzbl (%edx), %edx
+	movl CX_P+\ch*16(%esi), %eax
+	movzbl (%eax), %eax
+	movb %dl, cc_out+\ch
+	subl %edx, %eax
+	movl CX_P+\ch*16+8(%esi), %edx
+	movzbl (%edx), %edx
+	movl %edx, %ecx
+	shrl $7, %ecx
+	addl %ecx, %edx			# 255 -> 256
+	leal (%eax,%edx), %ecx
+	subl %edx, %eax
+	movl qsq(,%ecx,4), %ecx
+	subl qsq(,%eax,4), %ecx		# (A - B) * C'
+	sarl $8, %ecx
+	addb %cl, cc_out+\ch
+	.endm
+
 # CXCOPY ch -- the byte at the D address
 	.macro CXCOPY ch
 	movl CX_P+\ch*16+12(%esi), %eax
@@ -1470,6 +1497,16 @@ cx_rgb_copy:
 	CXCOPY 1
 	CXCOPY 2
 	jmp *CX_KA(%esi)
+cx_rgb_lerp:
+	CXLERP 0
+	CXLERP 1
+	CXLERP 2
+	jmp *CX_KA(%esi)
+cx_a_lerp:
+	CXLERP 3
+	movl cc_out, %eax
+	movl %eax, px+S_COMB*4
+	ret
 cx_copy3:				# R,G,B of one colour (alpha follows)
 	movl CX_P+12(%esi), %eax
 	movl (%eax), %eax
