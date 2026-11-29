@@ -1017,8 +1017,8 @@ inl_sins_at:
 	jne 9f
 	testl $3, %edx
 	jnz 9f
-	leal -0x80000000(%edx), %eax
-	cmpl $RDRAM_SIZE-0x800, %eax
+	leal -0x80000000+0x800(%edx), %eax
+	cmpl rdram_eff, %eax
 	jae 9f
 	movl %edx, inl_par
 	movl %esi, %eax
@@ -1039,8 +1039,8 @@ inl_match:
 	movl %eax, %esi
 	testl $3, %esi
 	jnz 8f
-	leal -KSEG0(%esi), %eax
-	cmpl $RDRAM_SIZE-0x100, %eax
+	leal -KSEG0+0x100(%esi), %eax
+	cmpl rdram_eff, %eax
 	jae 8f
 	movl (%esi), %eax
 	cmpl $0x03E00008, %eax		# sqrtf: jr ra ; sqrt.s f0, f12
@@ -1069,8 +1069,8 @@ inl_match:
 	addl %ecx, %edx
 	testl $3, %edx			# an aligned RDRAM word
 	jnz 8f
-	leal -KSEG0(%edx), %eax
-	cmpl $RDRAM_SIZE-4, %eax
+	leal -KSEG0+4(%edx), %eax
+	cmpl rdram_eff, %eax
 	ja 8f
 	movl %edx, inl_par
 	movl $3, inl_cyc
@@ -1176,8 +1176,8 @@ inl_match:
 	movl %esi, %edx
 	andl $0xF0000000, %edx
 	orl %edx, %eax
-	leal -KSEG0(%eax), %edx
-	cmpl $RDRAM_SIZE-0x100, %edx
+	leal -KSEG0+0x100(%eax), %edx
+	cmpl rdram_eff, %edx
 	jae 8f
 	pushl %esi
 	movl %eax, %esi

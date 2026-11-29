@@ -347,7 +347,7 @@ rd_range:
 	jae 9f
 	andl $0x1FFFFFFF, %edx
 	leal (%edx,%ecx), %eax
-	cmpl $RDRAM_SIZE, %eax
+	cmpl rdram_eff, %eax
 	ja 9f
 	movl %edx, %eax
 	clc
@@ -646,9 +646,9 @@ hle_strcmp:
 	call rd_range
 	jc 9f
 	movl %eax, %edi
-	movl $RDRAM_SIZE, %ebx		# bytes left in RDRAM for both
+	movl rdram_eff, %ebx		# bytes left in RDRAM for both
 	subl %esi, %ebx
-	movl $RDRAM_SIZE, %eax
+	movl rdram_eff, %eax
 	subl %edi, %eax
 	cmpl %eax, %ebx
 	jb 1f
@@ -731,8 +731,8 @@ ctx_off:	.long 0, 0x20, 0x28, 0x30, 0x38, 0x40, 0x48, 0x50
 kseg0_ok:
 	testl $3, %eax
 	jnz 9f
-	leal -0x80000000(%eax), %ecx
-	cmpl $RDRAM_SIZE-0x200, %ecx
+	leal -0x80000000+0x200(%eax), %ecx
+	cmpl rdram_eff, %ecx
 	jae 9f
 	clc
 	ret
