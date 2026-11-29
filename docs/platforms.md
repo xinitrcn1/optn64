@@ -154,9 +154,19 @@ code-cache flush discards `blk_tab` and the used cache pages instead of
 clearing them. The loader's report lists resident pages per region (RDRAM
 per MiB, the core's data as runs, to map onto symbols).
 
-On a 486 (86Box i486DX2-66, 16 MiB, no TSC, VESA on a Cirrus GD5430):
-Mario Party 3 frames 1–30 at 84 ms/frame; Paper Mario 600 frames at
-633 ms/frame, 4 MiB RDRAM, 14 MiB in use, no ROM page evicted.
+On a 486 (86Box i486DX2-66, 16 MiB, no TSC, VESA on a Cirrus GD5430;
+release core, 600 frames, `dos/bench.sh -m 486`):
+
+| | ms/frame 1–600 | second half | in use | ROM pages evicted |
+|---|---|---|---|---|
+| Paper Mario | 253 | 212 | 14.0 MiB | 0 |
+| Mario Party 3 | 552 | 602 | 9.1 MiB | 0 |
+| Ocarina of Time (PAL) | 1408 | 2114 | 14.8 MiB (all) | 640 |
+| Smash Bros. | 1670 | 2065 | 14.8 MiB (all) | 71 |
+
+OoT and Smash use every frame; their second halves are slower, most
+likely from recompiling after code-cache flushes (the caches get what is
+left after RDRAM and ~4.5 MiB).
 
 ## The DOS core: `optn64-core-dos`
 
