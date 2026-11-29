@@ -296,6 +296,16 @@ hle_sigs:
 	.long 0x00801025, 0x18c00007, 0x00a01825, 0x906e0000, 0x24c6ffff
 	.long 0x24420001, 0x24630001, 0x1cc0fffb, 0xa04effff, 0x00801025
 	.long 0x03e00008, 0x00000000
+	.long 24, 18	# __osEnqueueThread (PM / MP3 SDK)
+	.long 0x0080c821, 0x8c980000, 0x8caf0004, 0x8f0e0004, 0x01cf082a
+	.long 0x14200007, 0x00000000, 0x0300c821, 0x8f180000, 0x8f0e0004
+	.long 0x01cf082a, 0x1020fffb, 0x00000000, 0x8f380000, 0xacb80000
+	.long 0xaf250000, 0x03e00008, 0xaca40008
+	.long 24, 18	# __osEnqueueThread (OoT / Smash SDK)
+	.long 0x8c980000, 0x8caf0004, 0x0080c825, 0x8f0e0004, 0x01cf082a
+	.long 0x14200007, 0x00000000, 0x0300c825, 0x8f180000, 0x8f0e0004
+	.long 0x01cf082a, 0x1020fffb, 0x00000000, 0x8f380000, 0xacb80000
+	.long 0xaf250000, 0x03e00008, 0xaca40008
 	.long 0x80000016	# strcmp (Paper Mario's libc), masked
 	.long 13	# words
 	.long 0x90860000, 0x24840000, 0x90a20000, 0x30c300ff, 0x304200ff
@@ -307,17 +317,17 @@ hle_fn:	.long 0, 0, hle_bzero, hle_bcopy, os_dispatch, os_yield, hle_yay0, os_ex
 	.long hle_v2p, hle_sendmesg, hle_recvmesg, hle_mtxcatf, hle_mtxf2l
 	.long hle_setintmask, hle_rotatef, hle_normalize, hle_identf
 	.long hle_sinf_a, hle_cosf_a, hle_sinf_b, hle_cosf_b
-	.long hle_bytecopy, hle_strcmp, hle_memcpy
+	.long hle_bytecopy, hle_strcmp, hle_memcpy, hle_enqueue
 	.globl hle_cyc
 hle_cyc:	.long 8, 8, 8, 8, 100, 170, 8, 110	# cycles charged per kind
 	.long 14, 70, 70, 300, 180, 40, 260, 40, 20
 	.long 63, 67, 63, 71			# (sinf / cosf adjust per path)
-	.long 9, 11, 6				# (copies / strcmp: + per byte)
+	.long 9, 11, 6, 12			# (copies / strcmp: + per byte; enqueue + 6 per step)
 	.globl hle_host
 hle_host:	.long 0, 0, 40, 60, 500, 700, 40, 450	# host instructions a call costs
 	.long 12, 50, 50, 220, 140, 60, 120, 40, 20
 	.long 50, 50, 50, 50
-	.long 60, 40, 50
+	.long 60, 40, 50, 30
 	.globl hle_epc_kinds
 hle_epc_kinds:	.long (1 << 9) | (1 << 10) | (1 << 13)	# store hle_epc, may return 2
 					# (estimates; for the profile ratio)
@@ -624,6 +634,76 @@ hle_memcpy:
 	jmp 10f
 9:	xorl %eax, %eax
 10:	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+
+# rd4(eax=guest address) -> CF clear and eax = phys of an aligned RDRAM word
+rd4:
+	testl $3, %eax
+	jnz 9f
+	movl $4, %ecx
+	jmp rd_range
+9:	stc
+	ret
+
+# hle_enqueue -- __osEnqueueThread(a0 = OSThread **queue, a1 = thread):
+# after the last thread of priority >= a1's (the run queues end in the
+# idle thread, priority -1): a1->next = p->next, p->next = a1 (p the
+# queue head first), a1->queue = a0.  12 + 6 per step guest instructions.
+# Every pointer an aligned RDRAM word (else declined, before any store);
+# the stores go through code_write, as the guest's would.
+hle_enqueue:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	pushl %ebp
+	movl gpr+5*8, %eax		# a1: next 0, priority 4, queue 8
+	call rd4
+	jc 9f
+	movl %eax, %edi
+	leal 12(%eax), %edx
+	cmpl rdram_eff, %edx
+	ja 9f
+	movl rdram+4(%edi), %ebp	# its priority
+	movl gpr+4*8, %eax
+	call rd4
+	jc 9f
+	movl %eax, %ebx			# p (phys): the head
+	xorl %esi, %esi			# steps
+1:	movl rdram(%ebx), %eax		# t8 = p->next
+	call rd4
+	jc 9f
+	cmpl %ebp, rdram+4(%eax)	# t8->priority < a1's: here
+	jl 2f
+	movl %eax, %ebx
+	incl %esi
+	cmpl $100000, %esi
+	jb 1b
+	jmp 9f
+2:	leal (%esi,%esi,2), %eax	# 6 per step beyond hle_cyc
+	addl %eax, %eax
+	.ifdef INL_EDGE
+	VERIFY_FIT 12
+	.endif
+	subl %eax, cyc_left
+	movl rdram(%ebx), %eax		# a1->next = p->next
+	movl %eax, rdram(%edi)
+	movl %edi, %eax
+	call code_write
+	movl gpr+5*8, %eax		# p->next = a1
+	movl %eax, rdram(%ebx)
+	movl %ebx, %eax
+	call code_write
+	movl gpr+4*8, %eax		# a1->queue = a0
+	movl %eax, rdram+8(%edi)
+	leal 8(%edi), %eax
+	call code_write
+	movl $1, %eax
+	jmp 10f
+9:	xorl %eax, %eax
+10:	popl %ebp
+	popl %edi
 	popl %esi
 	popl %ebx
 	ret

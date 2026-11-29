@@ -1200,7 +1200,7 @@ inl_match:
 # kind of another native that can be called from the call site (a leaf
 # returning to ra, no thread switch, no entry needed), or 0; inl_cyc, range
 	.section .rodata
-inl_hkinds:	.long (1 << 2) | (1 << 3) | (1 << 11) | (1 << 12) | (1 << 14) | (1 << 15) | (1 << 16) | (15 << 17) | (7 << 21)
+inl_hkinds:	.long (1 << 2) | (1 << 3) | (1 << 11) | (1 << 12) | (1 << 14) | (1 << 15) | (1 << 16) | (15 << 17) | (15 << 21)
 	.text
 inl_hook:
 	.ifdef NO_INL_HOOK
