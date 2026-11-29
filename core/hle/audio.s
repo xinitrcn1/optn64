@@ -786,6 +786,8 @@ ad_book:
 
 # ad_emit -- 16 samples of au_frame to the output
 ad_emit:
+	testl $1, ad_out		# even: sample pairs are words (the first
+	jz 3f				# in the high half)
 	xorl %ecx, %ecx
 1:	movl ad_out, %eax
 	addl %ecx, %eax
@@ -795,6 +797,19 @@ ad_emit:
 	incl %ecx
 	cmpl $16, %ecx
 	jb 1b
+	addl $16, ad_out
+	ret
+3:	movl ad_out, %edx
+	addl %edx, %edx
+	xorl %ecx, %ecx
+4:	andl $0xFFC, %edx
+	movl au_frame(,%ecx,4), %eax
+	roll $16, %eax
+	movl %eax, au_buf(%edx)
+	addl $4, %edx
+	incl %ecx
+	cmpl $8, %ecx
+	jb 4b
 	addl $16, ad_out
 	ret
 
