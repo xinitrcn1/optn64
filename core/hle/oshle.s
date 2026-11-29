@@ -42,13 +42,127 @@ hle_sigs:
 	.long 0x21290001, 0xa0aa0000, 0x1560fffb, 0x20a50001, 0x00084040
 	.long 0x14b8ffe4, 0x20c6ffff, 0x03e00008, 0x00000000, 0x932b0000
 	.long 0x23390001, 0x1000fff2, 0x216b0012
+	# libultra by masked words (kind | 0x80000000: relocations masked,
+	# tools/hlesig.py; one entry per SDK build in the corpus)
+	.long 0x80000008	# osVirtualToPhysical (PM / MP3 SDK), masked
+	.long 21	# words
+	.long 0x27bd0000, 0x3c030000, 0x34630000, 0x3c020000, 0x00821023
+	.long 0x0062102b, 0x1040000a, 0xafbf0000, 0x3c020000, 0x00821021
+	.long 0x0062102b, 0x10400006, 0x00831024, 0x0c000000, 0x00000000
+	.long 0x08000000, 0x00000000, 0x00831024, 0x8fbf0000, 0x03e00008
+	.long 0x27bd0000
+	.long 0x80000008	# osVirtualToPhysical (OoT / Smash SDK), masked
+	.long 31	# words
+	.long 0x27bd0000, 0xafa40000, 0x8fae0000, 0x3c010000, 0xafbf0000
+	.long 0x01c1082b, 0x14200007, 0x3c010000, 0x01c1082b, 0x10200004
+	.long 0x3c010000, 0x34210000, 0x1000000e, 0x01c11024, 0x8faf0000
+	.long 0x3c010000, 0x01e1082b, 0x14200007, 0x3c010000, 0x01e1082b
+	.long 0x10200004, 0x3c010000, 0x34210000, 0x10000003, 0x01e11024
+	.long 0x0c000000, 0x8fa40000, 0x8fbf0000, 0x27bd0000, 0x03e00008
+	.long 0x00000000
+	.long 0x80000009	# osSendMesg (PM / MP3 SDK), masked
+	.long 76	# words
+	.long 0x27bd0000, 0xafb00000, 0x00808021, 0xafb50000, 0x00a0a821
+	.long 0xafb20000, 0x00c09021, 0xafbf0000, 0xafb40000, 0xafb30000
+	.long 0x0c000000, 0xafb10000, 0x8e030000, 0x8e040000, 0x0064182a
+	.long 0x14600012, 0x00408821, 0x24140000, 0x24130000, 0x12540005
+	.long 0x26040000, 0x0c000000, 0x02202021, 0x08000000, 0x24020000
+	.long 0x3c020000, 0x8c420000, 0x0c000000, 0xa4530000, 0x8e020000
+	.long 0x8e030000, 0x0043102a, 0x1040fff2, 0x00000000, 0x8e030000
+	.long 0x8e040000, 0x8e020000, 0x00641821, 0x0062001a, 0x14400002
+	.long 0x00000000, 0x0007000d, 0x24010000, 0x14410004, 0x3c010000
+	.long 0x14610002, 0x00000000, 0x0006000d, 0x00001010, 0x8e030000
+	.long 0x00021080, 0x00431021, 0xac550000, 0x8e020000, 0x8e030000
+	.long 0x24420000, 0xae020000, 0x8c620000, 0x10400005, 0x00000000
+	.long 0x0c000000, 0x02002021, 0x0c000000, 0x00402021, 0x0c000000
+	.long 0x02202021, 0x00001021, 0x8fbf0000, 0x8fb50000, 0x8fb40000
+	.long 0x8fb30000, 0x8fb20000, 0x8fb10000, 0x8fb00000, 0x03e00008
+	.long 0x27bd0000
+	.long 0x80000009	# osSendMesg (OoT / Smash SDK), masked
+	.long 83	# words
+	.long 0x27bd0000, 0xafbf0000, 0xafa40000, 0xafa50000, 0xafa60000
+	.long 0xafb20000, 0xafb10000, 0x0c000000, 0xafb00000, 0x8fae0000
+	.long 0x00408025, 0x8dcf0000, 0x8dd80000, 0x01f8082a, 0x14200018
+	.long 0x00000000, 0x8fb90000, 0x24010000, 0x1721000a, 0x00000000
+	.long 0x3c090000, 0x8d290000, 0x24080000, 0xa5280000, 0x8fa40000
+	.long 0x0c000000, 0x24840000, 0x10000005, 0x00000000, 0x0c000000
+	.long 0x02002025, 0x1000002d, 0x24020000, 0x8faa0000, 0x8d4b0000
+	.long 0x8d4c0000, 0x016c082a, 0x1020ffea, 0x00000000, 0x8fad0000
+	.long 0x8fa80000, 0x8dae0000, 0x8daf0000, 0x8db90000, 0x8da90000
+	.long 0x01cfc021, 0x0319001a, 0x00008810, 0x00115080, 0x012a5821
+	.long 0xad680000, 0x8fac0000, 0x17200002, 0x00000000, 0x0007000d
+	.long 0x24010000, 0x17210004, 0x3c010000, 0x17010002, 0x00000000
+	.long 0x0006000d, 0x8d8e0000, 0x25cf0000, 0xad8f0000, 0x8fb80000
+	.long 0x8f190000, 0x8f2d0000, 0x11a00006, 0x00000000, 0x0c000000
+	.long 0x03002025, 0x00409025, 0x0c000000, 0x02402025, 0x0c000000
+	.long 0x02002025, 0x00001025, 0x8fbf0000, 0x8fb00000, 0x8fb10000
+	.long 0x8fb20000, 0x03e00008, 0x27bd0000
+	.long 0x8000000A	# osRecvMesg (PM / MP3 SDK), masked
+	.long 73	# words
+	.long 0x27bd0000, 0xafb00000, 0x00808021, 0xafb40000, 0x00a0a021
+	.long 0xafb10000, 0x00c08821, 0xafbf0000, 0xafb30000, 0x0c000000
+	.long 0xafb20000, 0x8e030000, 0x1460000f, 0x00409021, 0x24130000
+	.long 0x16200005, 0x02002021, 0x0c000000, 0x02402021, 0x08000000
+	.long 0x24020000, 0x3c020000, 0x8c420000, 0x0c000000, 0xa4530000
+	.long 0x8e020000, 0x1040fff4, 0x00000000, 0x12800007, 0x00000000
+	.long 0x8e020000, 0x8e030000, 0x00021080, 0x00431021, 0x8c420000
+	.long 0xae820000, 0x8e020000, 0x8e030000, 0x24420000, 0x0043001a
+	.long 0x14600002, 0x00000000, 0x0007000d, 0x24010000, 0x14610004
+	.long 0x3c010000, 0x14410002, 0x00000000, 0x0006000d, 0x00002010
+	.long 0x8e020000, 0x8e030000, 0x24420000, 0xae020000, 0xae040000
+	.long 0x8c620000, 0x10400005, 0x00000000, 0x0c000000, 0x26040000
+	.long 0x0c000000, 0x00402021, 0x0c000000, 0x02402021, 0x00001021
+	.long 0x8fbf0000, 0x8fb40000, 0x8fb30000, 0x8fb20000, 0x8fb10000
+	.long 0x8fb00000, 0x03e00008, 0x27bd0000
+	.long 0x8000000A	# osRecvMesg (OoT / Smash SDK), masked
+	.long 78	# words
+	.long 0x27bd0000, 0xafbf0000, 0xafa40000, 0xafa50000, 0xafa60000
+	.long 0xafb10000, 0x0c000000, 0xafb00000, 0x8fae0000, 0x00408025
+	.long 0x8dcf0000, 0x15e00012, 0x00000000, 0x8fb80000, 0x17000005
+	.long 0x00000000, 0x0c000000, 0x02002025, 0x10000036, 0x24020000
+	.long 0x3c080000, 0x8d080000, 0x24190000, 0xa5190000, 0x0c000000
+	.long 0x8fa40000, 0x8fa90000, 0x8d2a0000, 0x1140fff0, 0x00000000
+	.long 0x8fab0000, 0x11600008, 0x00000000, 0x8fac0000, 0x8d8e0000
+	.long 0x8d8d0000, 0x000e7880, 0x01afc021, 0x8f190000, 0xad790000
+	.long 0x8fa80000, 0x8d090000, 0x8d0c0000, 0x252a0000, 0x014c001a
+	.long 0x00007010, 0xad0e0000, 0x8fad0000, 0x15800002, 0x00000000
+	.long 0x0007000d, 0x24010000, 0x15810004, 0x3c010000, 0x15410002
+	.long 0x00000000, 0x0006000d, 0x8daf0000, 0x25f80000, 0xadb80000
+	.long 0x8fb90000, 0x8f2b0000, 0x8d690000, 0x11200006, 0x00000000
+	.long 0x0c000000, 0x27240000, 0x00408825, 0x0c000000, 0x02202025
+	.long 0x0c000000, 0x02002025, 0x00001025, 0x8fbf0000, 0x8fb00000
+	.long 0x8fb10000, 0x03e00008, 0x27bd0000
+	.long 0x8000000B	# guMtxCatF (PM / MP3), masked
+	.long 60	# words
+	.long 0x27bd0000, 0x24820000, 0x24a30000, 0x03a05021, 0x00a03821
+	.long 0xc4840000, 0xc4e60000, 0x46062202, 0xc48a0000, 0xc4f00000
+	.long 0x46105482, 0x46124200, 0xc4840000, 0xc4e60000, 0x46062482
+	.long 0x46124200, 0xc48a0000, 0xc4f00000, 0x46105482, 0x46124200
+	.long 0xe5480000, 0x24e70000, 0x14e3ffee, 0x254a0000, 0x24840000
+	.long 0x1482ffea, 0x00000000, 0xe4c80000, 0x8fa80000, 0x8fa90000
+	.long 0x8faa0000, 0x8fab0000, 0x8fac0000, 0x8fad0000, 0x8fae0000
+	.long 0x8faf0000, 0x8fb80000, 0x8fb90000, 0x8fa20000, 0x8fa30000
+	.long 0x8fa40000, 0x8fa50000, 0x8fa70000, 0xacc80000, 0xacc90000
+	.long 0xacca0000, 0xaccb0000, 0xaccc0000, 0xaccd0000, 0xacce0000
+	.long 0xaccf0000, 0xacd80000, 0xacd90000, 0xacc20000, 0xacc30000
+	.long 0xacc40000, 0xacc50000, 0xacc70000, 0x03e00008, 0x27bd0000
+	.long 0x8000000C	# guMtxF2L (PM / MP3), masked
+	.long 25	# words
+	.long 0x3c010000, 0x44810000, 0x3c190000, 0x24b80000, 0xc4840000
+	.long 0x46002182, 0x4600320d, 0xc48a0000, 0x46005402, 0x4600848d
+	.long 0x44084000, 0x44099000, 0x01195024, 0x00095c02, 0x014b6025
+	.long 0xacac0000, 0x00086c00, 0x312effff, 0x01ae7825, 0xacaf0000
+	.long 0x24a50000, 0x14b8ffee, 0x24840000, 0x03e00008, 0x00000000
 	.long 0
 	.globl hle_fn
 hle_fn:	.long 0, 0, hle_bzero, hle_bcopy, os_dispatch, os_yield, hle_yay0, os_exc	# by kind
+	.long hle_v2p, hle_sendmesg, hle_recvmesg, hle_mtxcatf, hle_mtxf2l
 	.globl hle_cyc
 hle_cyc:	.long 8, 8, 8, 8, 100, 170, 8, 110	# cycles charged per kind
+	.long 14, 70, 70, 300, 180
 	.globl hle_host
 hle_host:	.long 0, 0, 40, 60, 500, 700, 40, 450	# host instructions a call costs
+	.long 12, 50, 50, 220, 140
 					# (estimates; for the profile ratio)
 	.text
 
@@ -1196,6 +1310,293 @@ os_exc:
 	jmp 98f
 99:	xorl %eax, %eax
 98:	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+
+# ------------------------------------------------------------------ libultra
+# Native replacements matched by masked words.  Each returns eax = 1 when it
+# did the call (v0 etc. set), 0 to decline: the guest routine then runs, so
+# whatever needs the thread machinery (blocking, waking a thread, the TLB)
+# is left to it.  Reads are all checked before anything is written.
+
+# set_v0(eax) -- v0 = eax, sign-extended (tag = low: high word valid)
+set_v0:
+	movl %eax, gpr+2*8
+	movl %eax, gpr_tag+2*4
+	sarl $31, %eax
+	movl %eax, gpr+2*8+4
+	movl gpr+2*8, %eax
+	ret
+
+# set_lohi(eax = lo, edx = hi) -- as the guest's DIV leaves them
+set_lohi:
+	movl %eax, r_lo
+	sarl $31, %eax
+	movl %eax, r_lo+4
+	movl %edx, r_hi
+	sarl $31, %edx
+	movl %edx, r_hi+4
+	ret
+
+# hle_v2p -- osVirtualToPhysical(a0): KSEG0 / KSEG1 -> a0 & 0x1FFFFFFF (the
+# TLB case declines: __osProbeTLB)
+hle_v2p:
+	movl gpr+4*8, %eax
+	leal -0x80000000(%eax), %edx
+	cmpl $0x40000000, %edx
+	jae 9f
+	andl $0x1FFFFFFF, %eax
+	call set_v0
+	movl $1, %eax
+	ret
+9:	xorl %eax, %eax
+	ret
+
+# mq_load -- %ebx = host address of the OSMesgQueue at a0 (CF: not RDRAM)
+#   0 mtqueue, 4 fullqueue, 8 validCount, 12 first, 16 msgCount, 20 msg
+mq_load:
+	movl gpr+4*8, %eax
+	movl $24, %ecx
+	call rd_range
+	jc 9f
+	leal rdram(%eax), %ebx
+9:	ret
+
+# q_empty(eax = guest OSThread * queue head) -> CF clear, ZF set if no
+# thread waits (head->next == NULL); CF set: not RDRAM
+q_empty:
+	movl $4, %ecx
+	call rd_range
+	jc 9f
+	cmpl $0, rdram(%eax)
+	clc
+9:	ret
+
+# hle_sendmesg -- osSendMesg(a0 = mq, a1 = msg, a2 = flag)
+hle_sendmesg:
+	pushl %ebx
+	pushl %esi
+	call mq_load
+	jc 8f
+	movl 16(%ebx), %esi		# msgCount
+	movl 8(%ebx), %eax
+	cmpl %esi, %eax			# validCount >= msgCount: full
+	jl 1f
+	cmpl $0, gpr+6*8		# NOBLOCK: -1 (else block: decline)
+	jne 8f
+	movl $-1, %eax
+	call set_v0
+	jmp 7f
+1:	testl %esi, %esi		# (the divide's traps are the guest's)
+	jle 8f
+	movl (%ebx), %eax		# a receiver waits: decline (wakes it)
+	call q_empty
+	jc 8f
+	jnz 8f
+	movl 12(%ebx), %eax		# last = (first + validCount) % msgCount
+	addl 8(%ebx), %eax
+	cltd
+	idivl %esi
+	pushl %edx
+	call set_lohi
+	popl %edx
+	movl 20(%ebx), %eax		# &msg[last]
+	leal (%eax,%edx,4), %eax
+	movl $4, %ecx
+	call rd_range
+	jc 8f				# (nothing written yet but lo / hi)
+	movl gpr+5*8, %ecx
+	movl %ecx, rdram(%eax)
+	incl 8(%ebx)			# validCount++
+	xorl %eax, %eax
+	call set_v0
+7:	movl $1, %eax
+	popl %esi
+	popl %ebx
+	ret
+8:	xorl %eax, %eax
+	popl %esi
+	popl %ebx
+	ret
+
+# hle_recvmesg -- osRecvMesg(a0 = mq, a1 = OSMesg *msg or NULL, a2 = flag)
+hle_recvmesg:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	call mq_load
+	jc 8f
+	cmpl $0, 8(%ebx)		# empty
+	jne 1f
+	cmpl $0, gpr+6*8		# NOBLOCK: -1 (else block: decline)
+	jne 8f
+	movl $-1, %eax
+	call set_v0
+	jmp 7f
+1:	movl 16(%ebx), %esi		# msgCount
+	testl %esi, %esi
+	jle 8f
+	movl 4(%ebx), %eax		# a sender waits: decline (wakes it)
+	call q_empty
+	jc 8f
+	jnz 8f
+	movl 12(%ebx), %eax		# &msg[first]
+	shll $2, %eax
+	addl 20(%ebx), %eax
+	movl $4, %ecx
+	call rd_range
+	jc 8f
+	movl %eax, %edi
+	movl gpr+5*8, %eax		# the destination, if any
+	testl %eax, %eax
+	jz 2f
+	movl $4, %ecx
+	call rd_range
+	jc 8f
+	movl rdram(%edi), %ecx		# *msg = msg[first]
+	movl %ecx, rdram(%eax)
+2:	movl 12(%ebx), %eax		# first = (first + 1) % msgCount
+	incl %eax
+	cltd
+	idivl %esi
+	movl %edx, 12(%ebx)
+	call set_lohi
+	decl 8(%ebx)			# validCount--
+	xorl %eax, %eax
+	call set_v0
+7:	movl $1, %eax
+	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+8:	xorl %eax, %eax
+	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+
+# hle_mtxcatf -- guMtxCatF(a0 = mf, a1 = nf, a2 = res): res = mf * nf, each
+# element ((m0 n0 + m1 n1) + m2 n2) + m3 n3 in single precision as the
+# guest's mul.s / add.s, through the guest's own temporary at sp - 64 (res
+# may be mf or nf)
+hle_mtxcatf:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	pushl %ebp
+	movl gpr+4*8, %eax
+	movl $64, %ecx
+	call rd_range
+	jc 8f
+	leal rdram(%eax), %esi		# mf
+	movl gpr+5*8, %eax
+	movl $64, %ecx
+	call rd_range
+	jc 8f
+	leal rdram(%eax), %edi		# nf
+	movl gpr+6*8, %eax
+	movl $64, %ecx
+	call rd_range
+	jc 8f
+	pushl %eax			# res
+	movl gpr+29*8, %eax
+	subl $64, %eax
+	movl $64, %ecx
+	call rd_range
+	popl %edx
+	jc 8f
+	leal rdram(%eax), %ebp		# temp
+	leal rdram(%edx), %ebx		# res
+	fldcw fpu_cw_s
+	xorl %ecx, %ecx			# i * 16
+1:	xorl %edx, %edx			# j * 4
+2:	flds (%esi,%ecx)
+	fmuls (%edi,%edx)
+	flds 4(%esi,%ecx)
+	fmuls 16(%edi,%edx)
+	faddp
+	flds 8(%esi,%ecx)
+	fmuls 32(%edi,%edx)
+	faddp
+	flds 12(%esi,%ecx)
+	fmuls 48(%edi,%edx)
+	faddp
+	leal (%ecx,%edx), %eax
+	fstps (%ebp,%eax)
+	addl $4, %edx
+	cmpl $16, %edx
+	jb 2b
+	addl $16, %ecx
+	cmpl $64, %ecx
+	jb 1b
+	fldcw fpu_cw
+	xorl %ecx, %ecx			# res = temp
+3:	movl (%ebp,%ecx), %eax
+	movl %eax, (%ebx,%ecx)
+	addl $4, %ecx
+	cmpl $64, %ecx
+	jb 3b
+	movl $1, %eax
+	jmp 9f
+8:	xorl %eax, %eax
+9:	popl %ebp
+	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+
+# hle_mtxf2l -- guMtxF2L(a0 = mf, a1 = m): s15.16 fixed point, the guest's
+# mul.s by 65536 and trunc.w.s (x87: truncating fistp, as the recompiler's)
+	.section .rodata
+f2l_scale:	.float 65536.0
+	.text
+hle_mtxf2l:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	movl gpr+4*8, %eax
+	movl $64, %ecx
+	call rd_range
+	jc 8f
+	leal rdram(%eax), %esi
+	movl gpr+5*8, %eax
+	movl $64, %ecx
+	call rd_range
+	jc 8f
+	leal rdram(%eax), %edi
+	subl $8, %esp
+	xorl %ebx, %ebx			# 8 pairs
+1:	fldcw fpu_cw_s
+	flds (%esi,%ebx,8)
+	fmuls f2l_scale
+	flds 4(%esi,%ebx,8)
+	fmuls f2l_scale
+	fldcw fpu_cw_trunc
+	fistpl 4(%esp)			# e2
+	fistpl (%esp)			# e1
+	movl (%esp), %eax
+	movl 4(%esp), %edx
+	movl %eax, %ecx			# integer parts
+	andl $0xFFFF0000, %ecx
+	pushl %edx
+	shrl $16, %edx
+	orl %edx, %ecx
+	popl %edx
+	movl %ecx, (%edi,%ebx,4)
+	shll $16, %eax			# fractions
+	andl $0xFFFF, %edx
+	orl %edx, %eax
+	movl %eax, 32(%edi,%ebx,4)
+	incl %ebx
+	cmpl $8, %ebx
+	jb 1b
+	addl $8, %esp
+	fldcw fpu_cw
+	movl $1, %eax
+	jmp 9f
+8:	xorl %eax, %eax
+9:	popl %edi
 	popl %esi
 	popl %ebx
 	ret

@@ -783,6 +783,29 @@ hle_emit:
 	popl %eax
 	ret
 
+# rmask(eax=insn) -> eax without what a link changes: j/jal targets,
+# lui/addiu/ori immediates, load/store offsets (tools/hlesig.py agrees)
+rmask:
+	movl %eax, %ecx
+	shrl $26, %ecx
+	cmpl $2, %ecx
+	je 1f
+	cmpl $3, %ecx
+	je 1f
+	cmpl $0x09, %ecx
+	je 2f
+	cmpl $0x0D, %ecx
+	je 2f
+	cmpl $0x0F, %ecx
+	je 2f
+	cmpl $0x20, %ecx
+	jae 2f
+	ret
+1:	andl $0xFC000000, %eax
+	ret
+2:	andl $0xFFFF0000, %eax
+	ret
+
 # hle_match -- the unit's entry starts with a known routine's words?
 hle_match:
 	pushl %esi
@@ -801,13 +824,19 @@ hle_match:
 	cmpl $RDRAM_SIZE, %eax
 	ja 4f
 2:	movl (%edi), %eax
-	cmpl (%edx), %eax
+	testl $0x80000000, (%esi)	# masked entry: relocations ignored
+	jz 3f
+	pushl %ecx
+	call rmask
+	popl %ecx
+3:	cmpl (%edx), %eax
 	jne 4f
 	addl $4, %edi
 	addl $4, %edx
 	decl %ecx
 	jnz 2b
 	movl (%esi), %eax		# match
+	andl $0x7FFFFFFF, %eax
 	movl %eax, hook_kind
 	.ifdef DEBUG
 	incl st_hle

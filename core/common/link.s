@@ -282,6 +282,7 @@ dbg_dump_state:
 	movl $65536*4+4, %ecx
 	call dbg_blob
 	.ifdef PROFILE
+	.ifdef HLE			# (the profile tables are the HLE recompiler's)
 	movb $'r', n_chunk+1		# profNN.bin / plogNN.bin, 4 MiB each
 	movb $'o', n_chunk+2
 	movb $'f', n_chunk+3
@@ -296,6 +297,7 @@ dbg_dump_state:
 	movl plog_n, %ecx
 	shll $2, %ecx
 	call dbg_chunks
+	.endif
 	.endif
 	ret
 
