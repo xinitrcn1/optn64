@@ -234,6 +234,7 @@ rfmt:	.space 4			# result format
 	.text
 
 fp_arith:
+	movl $0, fc_extra
 	call fpu_rm
 	movl $0, f_cause
 	F_RS %edx
@@ -285,6 +286,9 @@ fc_zf:	.space 4			# fs: zero fraction
 fc_ng:	.space 4			# fs: negative
 fc_st:	.space 4			# ft: special
 fc_zt:	.space 4
+fc_extra:	.space 4		# extra cycles charged for this operation
+fc_bad:		.space 4		# an input is subnormal or NaN
+fc_exp:		.space 4		# fs unbiased exponent
 	.text
 fc_class:				# edx:eax raw, fmt -> ecx: 1 special, 2 zero
 	cmpl $1, fmt			# fraction (S/D); ints: 1 when zero
@@ -328,6 +332,42 @@ fc_class:				# edx:eax raw, fmt -> ecx: 1 special, 2 zero
 	jnz 8f
 	movl $1, %ecx
 8:	ret
+fc_bad_exp:				# edx:eax raw (S/D) -> ecx = exponent;
+	cmpl $1, fmt			# fc_bad |= subnormal or NaN
+	je 2f
+	movl %eax, %ecx
+	shrl $23, %ecx
+	andl $0xFF, %ecx
+	andl $0x007FFFFF, %eax
+	cmpl $0xFF, %ecx
+	je 4f
+	testl %ecx, %ecx
+	jnz 5f
+	jmp 3f
+2:	movl %edx, %ecx
+	shrl $20, %ecx
+	andl $0x7FF, %ecx
+	andl $0x000FFFFF, %edx
+	orl %edx, %eax
+	cmpl $0x7FF, %ecx
+	je 4f
+	testl %ecx, %ecx
+	jnz 6f
+3:	testl %eax, %eax		# exponent 0: subnormal unless zero
+	jz 7f
+	movl $1, fc_bad
+	jmp 7f
+4:	testl %eax, %eax		# max exponent: NaN unless infinite
+	jz 8f
+	movl $1, fc_bad
+8:	movl $1024, %ecx
+	ret
+5:	subl $127, %ecx
+	ret
+6:	subl $1023, %ecx
+	ret
+7:	movl $-1024, %ecx
+	ret
 fc_load:				# eax = register field -> edx:eax raw
 	testl $ST_FR, cop0+C0_STATUS*4
 	jnz 1f
@@ -337,6 +377,18 @@ fc_load:				# eax = register field -> edx:eax raw
 	ret
 fp_cost:
 	pushl %esi
+	movl $0, fc_bad
+	movl $0, fc_exp
+	cmpl $2, fmt
+	jae 9f
+	FIELD_FS %eax
+	call fc_load
+	call fc_bad_exp
+	movl %ecx, fc_exp
+	FIELD_FT %eax
+	call fc_load
+	call fc_bad_exp
+9:
 	FIELD_FS %eax
 	call fc_load
 	movl %edx, fc_ng
@@ -444,6 +496,7 @@ fp_cost:
 	jz .Lfc_done
 	movl $1, %esi
 .Lfc_done:
+	movl %esi, fc_extra
 	addl %esi, cyc_lo
 	adcl $0, cyc_hi
 	popl %esi
@@ -452,7 +505,30 @@ fp_cost:
 	.globl c1_unimp
 c1_unimp:				# reserved COP1 encodings (rs field)
 	movl $0, f_cause
+	movl $0, fc_extra
 f_unimp:				# Unimplemented Operation: traps, E only
+	cmpl $2, fmt			# result-driven traps come after the full
+	jae 2f				# latency: underflow, and W conversions of
+	cmpl $0, fc_bad			# 2^31 <= |x| < 2^32; input-driven ones
+	jne 2f				# after the short one (2)
+	movl %ebx, %eax
+	andl $63, %eax
+	cmpl $4, %eax
+	jbe 1f
+	cmpl $32, fc_exp
+	jge 2f
+	cmpl $12, %eax
+	jb 2f
+	cmpl $15, %eax
+	jbe 1f
+	cmpl $36, %eax
+	je 1f
+2:	movl fc_extra, %eax
+	decl %eax
+	jle 1f
+	subl %eax, cyc_lo
+	sbbl $0, cyc_hi
+1:	movl $0, fc_extra
 	movl $F_E, f_cause
 	movl fcr31, %eax
 	andl $~0x0003F000, %eax
