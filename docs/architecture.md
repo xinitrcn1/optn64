@@ -27,10 +27,10 @@ cache, is static `.bss`. Details: [ipc.md](ipc.md).
 | `link.s` | message framing, frame publishing, input |
 | `rom.s` | receives the cartridge, normalises byte order to word-native |
 | memory | RDRAM/ROM/SP memories as word-native images; a 4 KiB page table maps guest virtual pages to host pointers, `NULL` means I/O slow path |
-| CPU | VR4300 dynamic recompiler. Per-instruction x86 is not hand-written into the emitter: `tools/genrec.py` assembles AT&T templates from a spec, finds the operand holes and emits copy-and-patch tables |
+| CPU | VR4300 dynamic recompiler. Per-instruction x86 is not hand-written into the emitter: `tools/genrec.py` assembles AT&T templates from a spec, finds the operand holes and emits copy-and-patch tables. See [cpu.md](cpu.md) |
 | OS HLE | UltraHLE-style: signatures of libultra functions are matched in RDRAM and their entry replaced by native routines |
 | RSP HLE | OSTask inspection on SP start; graphics (F3DEX2) and audio tasks run natively |
-| rasterizer | software, SSE2 fixed/float, writes the game's own colour image in RDRAM so framebuffer effects keep working |
+| rasterizer | software, integer/x87 (Pentium Pro), writes the game's own colour image in RDRAM so framebuffer effects keep working |
 | VI | converts the current RDRAM colour image to XRGB8888 for the shim |
 
 ## Memory representation

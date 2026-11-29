@@ -59,16 +59,10 @@ rom_receive:
 
 .Lv64:	DMSG "rom: v64\n"
 	movl rom_size, %ecx
-	addl $15, %ecx
-	shrl $4, %ecx
-	# rotate every dword by 16, four at a time with SSE2
-3:	movdqa (%esi), %xmm0
-	movdqa %xmm0, %xmm1
-	pslld $16, %xmm0
-	psrld $16, %xmm1
-	por %xmm1, %xmm0
-	movdqa %xmm0, (%esi)
-	addl $16, %esi
+	addl $3, %ecx
+	shrl $2, %ecx
+3:	roll $16, (%esi)		# swap the halfwords of every dword
+	addl $4, %esi
 	decl %ecx
 	jnz 3b
 

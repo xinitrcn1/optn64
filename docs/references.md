@@ -11,6 +11,10 @@
   https://www.usenix.org/legacy/event/usenix05/tech/freenix/full_papers/bellard/bellard.pdf
   — translation blocks, block chaining, invalidation on code writes.
 
+- S. A. Figueroa, "When is Double Rounding Innocuous?", *ACM SIGNUM
+  Newsletter* 30(3), 1995. https://doi.org/10.1145/221332.221334 — why
+  single-precision ops can run on the x87 at 53-bit precision.
+
 ## Hardware and system documentation
 
 - NEC, *VR4300 64-bit Microprocessor User's Manual*.

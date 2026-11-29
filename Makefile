@@ -5,7 +5,7 @@
 #   make clean
 
 DEBUG?=		0
-AS=		as --32
+AS=		as --32 -march=i686
 LD=		ld.lld
 CC=		cc
 PYTHON?=	python3
@@ -16,7 +16,7 @@ CFLAGS=		-std=c23 -Wall -Wextra -Wpedantic ${SDL_CFLAGS}
 ASFLAGS=
 CORE_LDFLAGS=	-m elf_i386_fbsd -static --no-pie -z noexecstack
 
-CORE_SRCS=	main.s plat.s link.s rom.s
+CORE_SRCS=	main.s plat.s link.s rom.s boot.s mem.s rcp.s cpu.s ops.s stubs.s
 
 .if ${DEBUG} != 0
 B=		build/debug
@@ -30,14 +30,22 @@ CORE_LDFLAGS+=	-s
 .endif
 
 GEN=		${B}/gen
-CORE_OBJS=	${CORE_SRCS:%.s=${B}/core/%.o}
-CORE_INCS=	core/defs.inc ${GEN}/layout.inc
+CORE_OBJS=	${CORE_SRCS:%.s=${B}/core/%.o} ${B}/core/rec_gen.o
+CORE_INCS=	core/defs.inc ${GEN}/layout.inc ${GEN}/rec_kinds.inc
 
 all: ${B}/optn64 ${B}/optn64-core
 
 ${GEN}/layout.h ${GEN}/layout.inc: tools/layout.def tools/genlayout.py
 	@mkdir -p ${GEN}
 	${PYTHON} tools/genlayout.py tools/layout.def ${GEN}/layout.h ${GEN}/layout.inc
+
+${GEN}/rec_gen.s ${GEN}/rec_kinds.inc: tools/mips.spec tools/genrec.py
+	@mkdir -p ${GEN}
+	${PYTHON} tools/genrec.py tools/mips.spec ${GEN} ${AS}
+
+${B}/core/rec_gen.o: ${GEN}/rec_gen.s ${CORE_INCS}
+	@mkdir -p ${B}/core
+	${AS} ${ASFLAGS} -I core -I ${GEN} -o ${.TARGET} ${GEN}/rec_gen.s
 
 .for s in ${CORE_SRCS}
 ${B}/core/${s:.s=.o}: core/${s} ${CORE_INCS}

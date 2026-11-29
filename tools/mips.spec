@@ -6,6 +6,9 @@
 # symbols (gpr, r_hi, vtlb_r, ...) stay as link-time constants; PC-relative
 # ones (call helper) are re-patched at emit time.
 #
+# Baseline target is the Pentium Pro (i686): integer ops, CMOV, x87 with
+# FCOMI.  No MMX/SSE in baseline templates.
+#
 # Holes (32-bit unless used in an 8-bit field):
 #   RS RT RD          address of GPR n (low word; +4 = high word)
 #   FS FT FD          address of FPR n, 32-bit view   (honours Status.FR)
@@ -96,67 +99,24 @@
 	orl %eax, fcr31
 	.endm
 
-	# scalar FP helpers, _S single / _D double
-	.macro FOP2_S op, a, b, d
-	movss \a, %xmm0
-	\op\()s \b, %xmm0
-	movss %xmm0, \d
+	# x87 rounding-control override: \cw is a core control-word constant
+	.macro FRC cw
+	fldcw \cw
 	.endm
-	.macro FOP2_D op, a, b, d
-	movsd \a\()D, %xmm0
-	\op\()d \b\()D, %xmm0
-	movsd %xmm0, \d\()D
+	.macro FRC_RESTORE
+	fldcw fpu_cw
 	.endm
-	.macro FOP1_S op, a, d
-	\op\()s \a, %xmm0
-	movss %xmm0, \d
+	.macro FLD_S
+	flds FS
 	.endm
-	.macro FOP1_D op, a, d
-	\op\()d \a\()D, %xmm0
-	movsd %xmm0, \d\()D
+	.macro FLD_D
+	fldl FSD
 	.endm
-	.macro FLOAD_S a
-	movss \a, %xmm0
+	.macro FIST_W
+	fistpl FD
 	.endm
-	.macro FLOAD_D a
-	movsd \a\()D, %xmm0
-	.endm
-	.macro FSTORE_S d
-	movss %xmm0, \d
-	.endm
-	.macro FSTORE_D d
-	movsd %xmm0, \d\()D
-	.endm
-	.macro FAND_S m
-	andps \m\()_s, %xmm0
-	.endm
-	.macro FAND_D m
-	andpd \m\()_d, %xmm0
-	.endm
-	.macro FXOR_S m
-	xorps \m\()_s, %xmm0
-	.endm
-	.macro FXOR_D m
-	xorpd \m\()_d, %xmm0
-	.endm
-	# round with SSE4.1 mode imm (8 nearest, 9 floor, 10 ceil, 11 trunc), to int32
-	.macro FROUNDW_S mode
-	roundss $\mode, FS, %xmm0
-	cvttss2si %xmm0, %eax
-	movl %eax, FD
-	.endm
-	.macro FROUNDW_D mode
-	roundsd $\mode, FSD, %xmm0
-	cvttsd2si %xmm0, %eax
-	movl %eax, FD
-	.endm
-	.macro FCVTW_S
-	cvtss2si FS, %eax
-	movl %eax, FD
-	.endm
-	.macro FCVTW_D
-	cvtsd2si FSD, %eax
-	movl %eax, FD
+	.macro FIST_L
+	fistpll FDD
 	.endm
 %end
 
@@ -979,60 +939,96 @@ op SDC1 primary 0x3D
 end
 
 # ---------------------------------------------------------------- COP1 arithmetic
+# Baseline is x87 (Pentium Pro).  The control word keeps precision at 53
+# bits and rounding = FCR31.RM (fpu_cw, kept by op_ctc1).  Single ops are
+# computed at double precision and rounded once more on store; for + - * /
+# and sqrt that double rounding is innocuous (S. A. Figueroa, "When is
+# Double Rounding Innocuous?", ACM SIGNUM Newsletter 30(3), 1995,
+# https://doi.org/10.1145/221332.221334).  The x87 stack is empty between
+# instructions.
+#
 # %for VAR in a b c ... %end repeats its body with $VAR substituted; the
 # INDEX field may be an expression.
 
-%for F in S D
-op ADD.$F cop1$F 0x00
-	FOP2_$F adds, FS, FT, FD
+op ADD.S cop1S 0x00
+	flds FS
+	fadds FT
+	fstps FD
 end
-op SUB.$F cop1$F 0x01
-	FOP2_$F subs, FS, FT, FD
+op SUB.S cop1S 0x01
+	flds FS
+	fsubs FT
+	fstps FD
 end
-op MUL.$F cop1$F 0x02
-	FOP2_$F muls, FS, FT, FD
+op MUL.S cop1S 0x02
+	flds FS
+	fmuls FT
+	fstps FD
 end
-op DIV.$F cop1$F 0x03
-	FOP2_$F divs, FS, FT, FD
+op DIV.S cop1S 0x03
+	flds FS
+	fdivs FT
+	fstps FD
 end
-op SQRT.$F cop1$F 0x04
-	FOP1_$F sqrts, FS, FD
+op SQRT.S cop1S 0x04
+	flds FS
+	fsqrt
+	fstps FD
 end
-op ABS.$F cop1$F 0x05
-	FLOAD_$F FS
-	FAND_$F fabs_mask
-	FSTORE_$F FD
+op ADD.D cop1D 0x00
+	fldl FSD
+	faddl FTD
+	fstpl FDD
 end
-op NEG.$F cop1$F 0x07
-	FLOAD_$F FS
-	FXOR_$F fneg_mask
-	FSTORE_$F FD
+op SUB.D cop1D 0x01
+	fldl FSD
+	fsubl FTD
+	fstpl FDD
 end
-op ROUND.W.$F cop1$F 0x0C
-	FROUNDW_$F 8
+op MUL.D cop1D 0x02
+	fldl FSD
+	fmull FTD
+	fstpl FDD
 end
-op TRUNC.W.$F cop1$F 0x0D
-	FROUNDW_$F 11
+op DIV.D cop1D 0x03
+	fldl FSD
+	fdivl FTD
+	fstpl FDD
 end
-op CEIL.W.$F cop1$F 0x0E
-	FROUNDW_$F 10
+op SQRT.D cop1D 0x04
+	fldl FSD
+	fsqrt
+	fstpl FDD
 end
-op FLOOR.W.$F cop1$F 0x0F
-	FROUNDW_$F 9
-end
-op CVT.W.$F cop1$F 0x24		# current rounding mode: MXCSR mirrors FCR31.RM
-	FCVTW_$F
-end
-hop ROUND.L.$F cop1$F 0x08 op_fcvt_l
-hop TRUNC.L.$F cop1$F 0x09 op_fcvt_l
-hop CEIL.L.$F cop1$F 0x0A op_fcvt_l
-hop FLOOR.L.$F cop1$F 0x0B op_fcvt_l
-hop CVT.L.$F cop1$F 0x25 op_fcvt_l
-%end
 
+# ABS/NEG/MOV are bit operations (no FPU, NaN payloads kept)
+op ABS.S cop1S 0x05
+	movl FS, %eax
+	andl $0x7FFFFFFF, %eax
+	movl %eax, FD
+end
+op NEG.S cop1S 0x07
+	movl FS, %eax
+	xorl $0x80000000, %eax
+	movl %eax, FD
+end
 op MOV.S cop1S 0x06
 	movl FS, %eax
 	movl %eax, FD
+end
+op ABS.D cop1D 0x05
+	movl FSD, %eax
+	movl FSD+4, %edx
+	andl $0x7FFFFFFF, %edx
+	movl %eax, FDD
+	movl %edx, FDD+4
+end
+op NEG.D cop1D 0x07
+	movl FSD, %eax
+	movl FSD+4, %edx
+	xorl $0x80000000, %edx
+	movl %eax, FDD
+	movl %edx, FDD+4
 end
 op MOV.D cop1D 0x06
 	movl FSD, %eax
@@ -1040,34 +1036,81 @@ op MOV.D cop1D 0x06
 	movl %eax, FDD
 	movl %edx, FDD+4
 end
+
+# conversions between formats
 op CVT.D.S cop1S 0x21
-	cvtss2sd FS, %xmm0
-	movsd %xmm0, FDD
+	flds FS
+	fstpl FDD
 end
 op CVT.S.D cop1D 0x20
-	cvtsd2ss FSD, %xmm0
-	movss %xmm0, FD
+	fldl FSD
+	fstps FD
 end
 op CVT.S.W cop1W 0x20
-	cvtsi2ssl FS, %xmm0
-	movss %xmm0, FD
+	fildl FS
+	fstps FD
 end
 op CVT.D.W cop1W 0x21
-	cvtsi2sdl FS, %xmm0
-	movsd %xmm0, FDD
+	fildl FS
+	fstpl FDD
 end
-hop CVT.S.L cop1L 0x20 op_fcvt_from_l
-hop CVT.D.L cop1L 0x21 op_fcvt_from_l
+op CVT.S.L cop1L 0x20
+	fildll FSD
+	fstps FD
+end
+op CVT.D.L cop1L 0x21
+	fildll FSD
+	fstpl FDD
+end
 
+# float -> integer: CVT uses the current mode, the others force one
+%for F in S D
+%for W in W L
+op CVT.$W.$F cop1$F 0x24+('$W'=='L')
+	FLD_$F
+	FIST_$W
+end
+op ROUND.$W.$F cop1$F 0x0C-4*('$W'=='L')
+	FRC fpu_cw_near
+	FLD_$F
+	FIST_$W
+	FRC_RESTORE
+end
+op TRUNC.$W.$F cop1$F 0x0D-4*('$W'=='L')
+	FRC fpu_cw_trunc
+	FLD_$F
+	FIST_$W
+	FRC_RESTORE
+end
+op CEIL.$W.$F cop1$F 0x0E-4*('$W'=='L')
+	FRC fpu_cw_ceil
+	FLD_$F
+	FIST_$W
+	FRC_RESTORE
+end
+op FLOOR.$W.$F cop1$F 0x0F-4*('$W'=='L')
+	FRC fpu_cw_floor
+	FLD_$F
+	FIST_$W
+	FRC_RESTORE
+end
+%end
+%end
+
+# compares: fucomip sets ZF/PF/CF exactly like ucomiss (PF = unordered)
 %for C in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
 op C.$C.S cop1S 0x30+$C
-	movss FS, %xmm0
-	ucomiss FT, %xmm0
+	flds FT
+	flds FS
+	fucomip %st(1), %st
+	fstp %st(0)
 	FCOND $C
 end
 op C.$C.D cop1D 0x30+$C
-	movsd FSD, %xmm0
-	ucomisd FTD, %xmm0
+	fldl FTD
+	fldl FSD
+	fucomip %st(1), %st
+	fstp %st(0)
 	FCOND $C
 end
 %end
