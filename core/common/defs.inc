@@ -83,12 +83,20 @@
 	.endm
 
 # TSCPROF (OPTDEFS): cumulative rdtsc time of a phase, for machines without a
-# profiler (the DOS bench); never read by emulation
+# profiler (the DOS bench); never read by emulation.  The DOS core reads
+# dos_clock (the TSC, or the PIT on a 486: 1193182 Hz).
+	.macro TSCP_CLK
+	.ifdef DOS
+	call dos_clock
+	.else
+	RDTSC
+	.endif
+	.endm
 	.macro TSCP_BEGIN
 	.ifdef TSCPROF
 	pushl %eax
 	pushl %edx
-	RDTSC
+	TSCP_CLK
 	movl %eax, tscp_t0
 	movl %edx, tscp_t0+4
 	popl %edx
@@ -99,7 +107,7 @@
 	.ifdef TSCPROF
 	pushl %eax
 	pushl %edx
-	RDTSC
+	TSCP_CLK
 	subl tscp_t0, %eax
 	sbbl tscp_t0+4, %edx
 	addl %eax, \cnt
@@ -112,7 +120,7 @@
 	.ifdef TSCPROF
 	pushl %eax
 	pushl %edx
-	RDTSC
+	TSCP_CLK
 	movl %eax, tscp_t1
 	movl %edx, tscp_t1+4
 	popl %edx
@@ -123,7 +131,7 @@
 	.ifdef TSCPROF
 	pushl %eax
 	pushl %edx
-	RDTSC
+	TSCP_CLK
 	subl tscp_t1, %eax
 	sbbl tscp_t1+4, %edx
 	addl %eax, \cnt

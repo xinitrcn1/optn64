@@ -2921,6 +2921,15 @@ raster_texrect:
 	movl tf_row, %ecx
 	call *TP_DEC(%esi)
 	movl %eax, tf_last
+	cmpl tfb_lt, %eax		# the same texel as the last: its COMB
+	jne .Ltfbm\@
+	cmpl $0, tfb_lv
+	je .Ltfbm\@
+	movl tfb_la, %ecx
+	jmp .Ltfbr\@
+.Ltfbm\@:
+	movl %eax, tfb_lt
+	movl $1, tfb_lv
 	shrl $24, %eax			# alpha
 	testl $TFM_AMUL, tf_mode
 	jz .Ltfb2\@
@@ -2946,6 +2955,8 @@ raster_texrect:
 	andl $0x00FFFFFF, %edx
 	orl %edx, %eax
 .Ltfb5\@:	movl %eax, tf_comb
+	movl %ecx, tfb_la
+.Ltfbr\@:
 	cmpl tf_thr, %ecx		# alpha compare
 	jb .Ltfb6\@
 	testl $TFM_BLEND, tf_mode
@@ -3085,6 +3096,9 @@ tf_lidx:	.space 4		# last palette index
 tfb_p:		.space 4		# colour of the blend tables (+ 1 << 24:
 					# none yet)
 tfb_ok:		.space 32		# bit per alpha: tfb_t[a] built
+tfb_lt:		.space 4		# last texel, its alpha (COMB: tf_comb)
+tfb_la:		.space 4
+tfb_lv:		.space 4		# (valid)
 tfb_t:		.space 256*96*2		# [a][R, G, B][m5] -> packed bits
 tf_rgb:		.space 4		# constant R,G,B (TFM_RGBC)
 tf_ac:		.space 4		# the constant factor (TFM_AMUL)
@@ -3098,6 +3112,7 @@ tf_out:		.space 4
 	.text
 tf_check:
 	movl $0, tf_on
+	movl $0, tfb_lv
 	movl $0, tf_mode
 	cmpl $0, pp_cycle
 	jne 9f
