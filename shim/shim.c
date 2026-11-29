@@ -205,6 +205,11 @@ static bool ctl_wait(uint32_t frame)
 	exit(1);
 }
 
+/* The core this shim runs: optn64-core (HLE) or optn64-core-lle (LLE). */
+#ifndef CORE_NAME
+#define CORE_NAME "optn64-core"
+#endif
+
 /* Path of the core binary: next to our own executable. */
 static char *core_path(void)
 {
@@ -214,9 +219,9 @@ static char *core_path(void)
 	if (sysctl(mib, 4, buf, &len, nullptr, 0) != 0)
 		die("sysctl");
 	char *slash = strrchr(buf, '/');
-	if (!slash || (size_t)(slash - buf) + sizeof "/optn64-core" > sizeof buf)
+	if (!slash || (size_t)(slash - buf) + sizeof "/" CORE_NAME > sizeof buf)
 		die("core path");
-	strcpy(slash, "/optn64-core");
+	strcpy(slash, "/" CORE_NAME);
 	return buf;
 }
 
@@ -230,7 +235,7 @@ static void spawn_core(void)
 	posix_spawn_file_actions_init(&fa);
 	posix_spawn_file_actions_adddup2(&fa, sv[1], LINK_FD);
 	char *path = core_path();
-	char *argv[] = { "optn64-core", nullptr };
+	char *argv[] = { CORE_NAME, nullptr };
 	int e = posix_spawn(&core_pid, path, &fa, nullptr, argv, environ);
 	if (e != 0) {
 		errno = e;

@@ -57,9 +57,6 @@ poly_n:		.space 4
 nclip:		.space 4
 fscratch:	.space 16
 	.ifdef DEBUG
-	.globl gfx_trace, gfx_capture
-gfx_trace:	.space 4
-gfx_capture:	.space 4
 gfx_unk:	.space 256		# unknown opcodes already reported
 	.endif
 

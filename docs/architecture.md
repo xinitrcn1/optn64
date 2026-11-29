@@ -15,7 +15,7 @@
 The host has no 32-bit SDL3, so the shim is a native amd64 program. It
 spawns the core, hands it one socket (fd 3), and does all I/O. The core is
 a static i386 ELF whose only OS contact is three calls (read, write, exit)
-in `core/plat.s`, so it can later be hosted by an MS-DOS 32-bit loader by
+in `core/common/plat.s`, so it can later be hosted by an MS-DOS 32-bit loader by
 replacing that one file. All core memory, including the dynarec code
 cache, is static `.bss`. Details: [ipc.md](ipc.md).
 
@@ -40,3 +40,19 @@ All guest memory images are stored word-native: each big-endian 32-bit
 word is one little-endian x86 dword at the same offset. Word accesses are
 plain moves; a guest byte at `a` lives at host `a ^ 3`, a halfword at
 `a ^ 2`. 64-bit accesses load two dwords and swap halves.
+
+## Cores: HLE and LLE
+
+The core comes in two flavours, both i386 assembly for a Pentium Pro:
+
+| | HLE (`optn64` / `optn64-core`) | LLE (`optn64-lle` / `optn64-core-lle`) |
+|---|---|---|
+| goal | speed: the only one fast on a Pentium Pro | accuracy |
+| RSP | tasks recognised and run natively (`core/hle/rsp.s`, `gfx.s`, `audio.s`, `jpeg.s`) | the game's microcode, interpreted (`core/lle/rsp.s`; in progress) |
+| RDP | approximate rasteriser (`core/hle/rdp.s`, `raster.s`) | per the hardware spec (planned; borrows the HLE one meanwhile) |
+| timing | frame-paced, no per-instruction cycle counting (planned) | cycle counting |
+
+`core/common` holds what both share: platform and IPC (`plat.s`, `link.s`),
+ROM and boot, memory map, RCP registers (`rcp.s`), saves, AI output, and
+for now the CPU dynarec. Each core assembles the common sources itself with
+`--defsym HLE=1` or `LLE=1`, and has its own generated recompiler.

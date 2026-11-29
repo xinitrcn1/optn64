@@ -4,7 +4,8 @@ Needs on FreeBSD (amd64 with i386 compat): `as` from binutils (GNU as,
 AT&T syntax), `ld.lld`, `cc` (clang with C23), `pkg-config`, `sdl3`,
 `python3` (build-time generators only).
 
-    make              # build/release/optn64 + optn64-core
+    make              # build/release/: optn64 + optn64-core (HLE)
+                      #                 optn64-lle + optn64-core-lle (LLE)
     make DEBUG=1      # build/debug/...
     make clean
 
@@ -12,7 +13,9 @@ Release takes exactly one argument:
 
     build/release/optn64 ~/mb/papermario.n64
 
-The shim runs `optn64-core` from its own directory.
+Two emulators share one shim: `optn64` runs the HLE core `optn64-core`,
+`optn64-lle` runs the LLE core `optn64-core-lle`, each from its own
+directory. Both take only the game path in release builds.
 
 ## Debug builds
 

@@ -623,6 +623,7 @@ mem_w64:
 	.bss
 ignore_sink:	.space 8
 
+	.text
 	.ifdef DEBUG
 # ISViewer (IS-Viewer 64 debug port, used by libdragon and test ROMs):
 # text is stored at cartridge 0x13FF0020.., then its length at 0x13FF0014.

@@ -25,9 +25,9 @@
 - mupen64plus-rsp-hle, https://github.com/mupen64plus/mupen64plus-rsp-hle
   (GPL-2.0) — semantics of the naudio audio ABI (`alist_naudio.c`,
   `alist.c`, `audio.c`): command fields, ADPCM prediction, the 4-tap
-  resampler table, the envelope mixer. `core/audio.s` is an independent
+  resampler table, the envelope mixer. `core/hle/audio.s` is an independent
   i686 implementation of the same behaviour.  The JPEG task (`jpeg.c`,
-  `jpeg_decode_PS`) is followed the same way by `core/jpeg.s`.
+  `jpeg_decode_PS`) is followed the same way by `core/hle/jpeg.s`.
 - zeldaret/oot decompilation (local copy `~/oot-n64` on the build host) —
   `src/code/z_jpeg.c`: how Ocarina of Time splits JPEG decoding between
   CPU (Huffman) and RSP (dequantise, IDCT, YUV to RGBA16), and how the

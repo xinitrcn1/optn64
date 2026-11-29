@@ -1,6 +1,7 @@
 # optn64 -- BSD make (bmake / FreeBSD make).
 #
-#   make              release build  -> build/release/{optn64,optn64-core}
+#   make              release build  -> build/release/: optn64 + optn64-core (HLE),
+#                                      optn64-lle + optn64-core-lle (LLE)
 #   make DEBUG=1      debug build    -> build/debug/...
 #   make clean
 
@@ -18,15 +19,20 @@ SDL_LIBS!=	pkg-config --libs sdl3
 
 CFLAGS=		-std=c23 -Wall -Wextra -Wpedantic ${SDL_CFLAGS}
 ASFLAGS=
-CORE_LDFLAGS=	-m elf_i386_fbsd -static --no-pie -z noexecstack -T core/core.ld
+CORE_LDFLAGS=	-m elf_i386_fbsd -static --no-pie -z noexecstack -T core/common/core.ld
 
-CORE_SRCS=	main.s plat.s link.s rom.s boot.s mem.s rcp.s cpu.s unit.s opt.s ops.s rdp.s raster.s gfx.s flash.s eeprom.s audio.s jpeg.s
+COMMON_SRCS=	main.s plat.s link.s rom.s boot.s mem.s rcp.s cpu.s unit.s opt.s ops.s flash.s eeprom.s ai.s
+HLE_SRCS=	rsp.s rdp.s raster.s gfx.s audio.s jpeg.s
+LLE_SRCS=	rsp.s
+# until the LLE RDP exists the LLE core draws DP command lists with the HLE one
+LLE_BORROW=	rdp.s raster.s
 
 .if ${DEBUG} != 0
 B=		build/debug
 ASFLAGS+=	--defsym DEBUG=1 -g
 CFLAGS+=	-DOPTN64_DEBUG -g -O1
-CORE_SRCS+=	debug.s replay.s
+COMMON_SRCS+=	debug.s
+HLE_SRCS+=	replay.s
 EXTRA=		${B}/optn64-gfxreplay
 .if ${PROFILE} != 0
 B=		build/prof
@@ -40,37 +46,68 @@ CORE_LDFLAGS+=	-s
 .endif
 
 GEN=		${B}/gen
-CORE_OBJS=	${CORE_SRCS:%.s=${B}/core/%.o} ${B}/core/rec_gen.o
-CORE_INCS=	core/defs.inc core/rdp.inc ${GEN}/layout.inc ${GEN}/rec_kinds.inc
+INCS=		core/common/defs.inc core/hle/rdp.inc ${GEN}/layout.inc
 
-all: ${B}/optn64 ${B}/optn64-core ${EXTRA}
+all: ${B}/optn64 ${B}/optn64-lle ${B}/optn64-core ${B}/optn64-core-lle ${EXTRA}
 
 ${GEN}/layout.h ${GEN}/layout.inc: tools/layout.def tools/genlayout.py
 	@mkdir -p ${GEN}
 	${PYTHON} tools/genlayout.py tools/layout.def ${GEN}/layout.h ${GEN}/layout.inc
 
-${GEN}/rec_gen.s ${GEN}/rec_kinds.inc: tools/mips.spec tools/genrec.py
-	@mkdir -p ${GEN}
-	${PYTHON} tools/genrec.py tools/mips.spec ${GEN} ${AS} ${GENAS}
+# Each core assembles the common sources itself (--defsym HLE / LLE), with
+# its own generated recompiler.
+.for f in hle lle
+F_${f}=		${f:S/hle/HLE/:S/lle/LLE/}
+${GEN}/${f}/rec_gen.s ${GEN}/${f}/rec_kinds.inc: tools/mips.spec tools/genrec.py
+	@mkdir -p ${GEN}/${f}
+	${PYTHON} tools/genrec.py tools/mips.spec ${GEN}/${f} ${AS} ${GENAS} --defsym ${F_${f}}=1
 
-${B}/core/rec_gen.o: ${GEN}/rec_gen.s ${CORE_INCS}
-	@mkdir -p ${B}/core
-	${AS} ${ASFLAGS} -I core -I ${GEN} -o ${.TARGET} ${GEN}/rec_gen.s
+${B}/${f}/rec_gen.o: ${GEN}/${f}/rec_gen.s ${INCS}
+	@mkdir -p ${B}/${f}
+	${AS} ${ASFLAGS} --defsym ${F_${f}}=1 -I core/common -I ${GEN} -I ${GEN}/${f} -o ${.TARGET} ${GEN}/${f}/rec_gen.s
 
-.for s in ${CORE_SRCS}
-${B}/core/${s:.s=.o}: core/${s} ${CORE_INCS}
-	@mkdir -p ${B}/core
-	${AS} ${ASFLAGS} -I core -I ${GEN} -o ${.TARGET} core/${s}
+OBJS_${f}=	${B}/${f}/rec_gen.o
+.for s in ${COMMON_SRCS}
+OBJS_${f}+=	${B}/${f}/common_${s:.s=.o}
+${B}/${f}/common_${s:.s=.o}: core/common/${s} ${INCS} ${GEN}/${f}/rec_kinds.inc
+	@mkdir -p ${B}/${f}
+	${AS} ${ASFLAGS} --defsym ${F_${f}}=1 -I core/common -I ${GEN} -I ${GEN}/${f} -o ${.TARGET} core/common/${s}
+.endfor
 .endfor
 
-${B}/optn64-core: ${CORE_OBJS} core/core.ld
-	${LD} ${CORE_LDFLAGS} -o ${.TARGET} ${CORE_OBJS}
+.for s in ${HLE_SRCS}
+OBJS_hle+=	${B}/hle/${s:.s=.o}
+${B}/hle/${s:.s=.o}: core/hle/${s} ${INCS} ${GEN}/hle/rec_kinds.inc
+	@mkdir -p ${B}/hle
+	${AS} ${ASFLAGS} --defsym HLE=1 -I core/common -I core/hle -I ${GEN} -I ${GEN}/hle -o ${.TARGET} core/hle/${s}
+.endfor
+.for s in ${LLE_SRCS}
+OBJS_lle+=	${B}/lle/${s:.s=.o}
+${B}/lle/${s:.s=.o}: core/lle/${s} ${INCS} ${GEN}/lle/rec_kinds.inc
+	@mkdir -p ${B}/lle
+	${AS} ${ASFLAGS} --defsym LLE=1 -I core/common -I core/lle -I ${GEN} -I ${GEN}/lle -o ${.TARGET} core/lle/${s}
+.endfor
+.for s in ${LLE_BORROW}
+OBJS_lle+=	${B}/lle/hle_${s:.s=.o}
+${B}/lle/hle_${s:.s=.o}: core/hle/${s} ${INCS} ${GEN}/lle/rec_kinds.inc
+	@mkdir -p ${B}/lle
+	${AS} ${ASFLAGS} --defsym LLE=1 -I core/common -I core/hle -I ${GEN} -I ${GEN}/lle -o ${.TARGET} core/hle/${s}
+.endfor
 
-${B}/optn64-gfxreplay: ${CORE_OBJS}
-	${LD} ${CORE_LDFLAGS} -e replay_start -o ${.TARGET} ${CORE_OBJS}
+${B}/optn64-core: ${OBJS_hle} core/common/core.ld
+	${LD} ${CORE_LDFLAGS} -o ${.TARGET} ${OBJS_hle}
+
+${B}/optn64-core-lle: ${OBJS_lle} core/common/core.ld
+	${LD} ${CORE_LDFLAGS} -o ${.TARGET} ${OBJS_lle}
+
+${B}/optn64-gfxreplay: ${OBJS_hle}
+	${LD} ${CORE_LDFLAGS} -e replay_start -o ${.TARGET} ${OBJS_hle}
 
 ${B}/optn64: shim/shim.c ${GEN}/layout.h
-	${CC} ${CFLAGS} -I ${GEN} -o ${.TARGET} shim/shim.c ${SDL_LIBS}
+	${CC} ${CFLAGS} -I ${GEN} -DCORE_NAME='"optn64-core"' -o ${.TARGET} shim/shim.c ${SDL_LIBS}
+
+${B}/optn64-lle: shim/shim.c ${GEN}/layout.h
+	${CC} ${CFLAGS} -I ${GEN} -DCORE_NAME='"optn64-core-lle"' -o ${.TARGET} shim/shim.c ${SDL_LIBS}
 
 clean:
 	rm -rf build

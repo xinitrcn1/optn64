@@ -1,7 +1,7 @@
 # Shim ↔ core link
 
 The core must run later under an MS-DOS 32-bit loader, so its contact
-with any OS is kept to three calls in one file, `core/plat.s`:
+with any OS is kept to three calls in one file, `core/common/plat.s`:
 
 | Call | Use |
 |---|---|
@@ -11,7 +11,7 @@ with any OS is kept to three calls in one file, `core/plat.s`:
 
 There is no `open`, `mmap`, clock or shared memory: the ROM, frames,
 audio and input all travel as messages, and every buffer is static
-`.bss`. A port replaces `core/plat.s` only.
+`.bss`. A port replaces `core/common/plat.s` only.
 
 Protocol constants come from `tools/layout.def`. `tools/genlayout.py`
 makes `layout.h` (shim) and `layout.inc` (core) at build time.
@@ -55,4 +55,4 @@ The core never touches files. The shim reads
 at start and sends them as `L` / `E`. The core sends them back after every
 FlashRAM erase/program or EEPROM block write, and the shim writes them
 atomically (`.tmp` + `rename`). EEPROM size (4 or 16 Kbit) comes from a
-small game-code table in `core/eeprom.s`.
+small game-code table in `core/common/eeprom.s`.

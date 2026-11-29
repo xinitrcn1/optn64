@@ -8,7 +8,7 @@ ops, CMOV, x87 with FCOMI/FUCOMI. Every core file is assembled with
 
 ## Memory layout and registers
 
-`core/core.ld` links RDRAM at host `0x80000000` and SP memory at
+`core/common/core.ld` links RDRAM at host `0x80000000` and SP memory at
 `0xA4000000`, the same addresses as their KSEG0 / KSEG1 guest views. Guest
 memory is word-native (see [architecture.md](architecture.md)), so an
 aligned guest word at a KSEG0 address is the host dword at that address.
@@ -81,7 +81,7 @@ first matching alternate, then the variant for the instruction's binding.
 ## Fused sequences
 
 Before decoding an instruction the unit compiler tries `try_fuse`
-(`core/unit.s`), which maps common multi-instruction patterns onto single
+(`core/common/unit.s`), which maps common multi-instruction patterns onto single
 x86 instructions:
 
 | MIPS | x86 |
@@ -101,7 +101,7 @@ constant loads and ~1900 absolute accesses; Mario Party 3 similar.
 ## Function units
 
 `cpu_run` is the dispatcher. On a miss at a KSEG0 RDRAM address it calls
-`unit_entry` (`core/unit.s`):
+`unit_entry` (`core/common/unit.s`):
 
 1. **Discovery.** A worklist walk from the entry collects block leaders:
    branch targets and fall-throughs, return points after `jal`/`jalr`, the

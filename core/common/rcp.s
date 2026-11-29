@@ -17,7 +17,6 @@
 	# 93.75 MHz CPU clock / 50 or 60 fields.  The clock counts instructions.
 	.set CPU_HZ,		93750000
 	.set VI_CLOCK_PAL,	49656530
-	.set SP_TASK_CYC,	10000		# RSP task latency seen by the game (ticks)
 	# Cartridge DMA time: with the usual domain 1 timings (LAT 0x40, PWD
 	# 0x12, RLS 3, PGS 7) the PI moves about 5 MB/s, ~18 CPU cycles a byte
 	# (PI_CYC_* are in ticks of CPI cycles).
@@ -1094,50 +1093,8 @@ sp_status_w:
 	jz 11f
 	testl $1, %eax
 	jnz 11f
-	jmp sp_task_start
+	jmp rsp_start
 11:	ret
-
-# sp_task_start -- run the OSTask in DMEM at 0xFC0 with HLE
-sp_task_start:
-	movl spmem+0xFC0, %eax		# type
-	cmpl $1, %eax
-	je 1f
-	cmpl $2, %eax
-	je 2f
-	cmpl $4, %eax
-	jne 4f
-	call jpeg_task
-	jmp 3f
-4:	DMSG "sp: task type "
-	DHEX %eax
-	DNL
-	jmp 3f
-1:	.ifdef DEBUG
-	incl st_gfx
-	.endif
-	call gfx_task
-	jmp 3f
-2:	.ifdef DEBUG
-	incl st_aud
-	.endif
-	call audio_task
-3:	movl $EV_SP, %eax
-	movl $SP_TASK_CYC, %edx
-	jmp ev_schedule
-
-# sp_done -- event: the HLE'd task finishes
-	.globl sp_done
-sp_done:
-	orl $0x203, sp_regs+4*4		# halt | broke | signal 2 (task done)
-	testl $0x40, sp_regs+4*4
-	jz 1f
-	movl $MI_SP, %eax
-	call mi_raise
-1:	cmpl $1, spmem+0xFC0
-	jne 2f
-	movl $MI_DP, %eax		# graphics: RDP finished (full sync)
-	call mi_raise
-2:	ret
 
 # ------------------------------------------------------------------ DP
 
@@ -1214,6 +1171,7 @@ rcp_init:
 	.ifdef DEBUG
 # stats_field -- once a second: fields, tasks and DMAs so far
 	.bss
+	.globl st_gfx, st_aud
 st_gfx:	.space 4
 st_aud:	.space 4
 st_pi:	.space 4

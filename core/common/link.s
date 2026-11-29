@@ -225,6 +225,9 @@ wait_input:
 
 	.ifdef DEBUG
 	.bss
+	.globl gfx_trace, gfx_capture
+gfx_trace:	.space 4		# graphics tasks still to trace / capture
+gfx_capture:	.space 4
 dbg_req:	.space 4
 dbg_what:	.space 12
 dbg_hdr:	.space MSG_HDR + 16

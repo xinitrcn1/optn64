@@ -13,7 +13,7 @@ The core is free of any C ABI. Its own convention:
 
 ## Platform layer
 
-`core/plat.s` holds the only three OS entry points (`plat_read`,
+`core/common/plat.s` holds the only three OS entry points (`plat_read`,
 `plat_write`, `plat_exit`); see [ipc.md](ipc.md). Errors come back as
 negative values. On FreeBSD i386 they are `int $0x80` with the number in
 `%eax`, arguments on the stack above a dummy return address, and CF set
