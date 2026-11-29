@@ -51,19 +51,18 @@ dos_early:
 	call o64_call
 	popl %ecx
 	popl %eax
-1:	subl %ebx, %eax
-	subl $3 << 20, %eax
-	jae 2f
+1:	subl %ebx, %eax			# code caches: the rest after RDRAM, the
+	subl $9 << 19, %eax		# core's tables (~4 MiB resident) and
+	jae 2f				# the ROM's pages (evictable)
 	xorl %eax, %eax
-2:	shrl $1, %eax			# code caches
-	cmpl $512 << 10, %eax
+2:	cmpl $2 << 20, %eax		# (each half above JIT_RESERVE)
 	jae 3f
-	movl $512 << 10, %eax
+	movl $2 << 20, %eax
 3:	cmpl $32 << 20, %eax
 	jbe 4f
 	movl $32 << 20, %eax
-4:	movl %eax, %ebx			# main: 3/4, cold: 1/4 (each <= 16 MiB)
-	shrl $2, %ebx
+4:	movl %eax, %ebx			# main 1/2, cold 1/2 (each <= 16 MiB):
+	shrl $1, %ebx			# OoT fills them about equally
 	subl %ebx, %eax
 	cmpl $16 << 20, %eax
 	jbe 5f
