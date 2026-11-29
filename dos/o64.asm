@@ -40,6 +40,14 @@
 ;   O64_ATEXIT(fn) -- fn is called once at the end, still in protected mode
 ;   O64_DUMP(virt, lenp) -- at the end, DUMP.BIN gets [virt, virt + *lenp)
 ;   O64_ENV() -> eax = linear address of the DOS environment block
+;   O64_VBESET(w, h) -> eax = address of {LFB physical (0: banked), pitch,
+;     w, h, bpp, mode, window physical, granularity, window size} (low
+;     memory, identity) after setting a VBE mode w x h, direct colour, 16
+;     bpp (else 15), with a linear framebuffer, or else a 64 KiB window
+;     (VBE 1.2); 0 if there is none (int 10h through rm_call).  Text mode
+;     is restored when the run ends.
+;   O64_VBEBANK(bank) -> eax = VBE status: window A to bank (granularity
+;     units)
 ; Back in real mode: RESULT.TXT (stdout), TIMES.BIN (u64 clock per frame),
 ; FRAME.RAW, LOG.TXT, DUMP.BIN.
 ;
@@ -81,6 +89,8 @@ O64_TRAP	equ 0x6F360009
 O64_ATEXIT	equ 0x6F360010
 O64_DUMP	equ 0x6F360011
 O64_ENV		equ 0x6F360012
+O64_VBESET	equ 0x6F360020		; 0x6F360020-2F: video services
+O64_VBEBANK	equ 0x6F360021
 
 ; regions: 32 bytes each
 RG_START	equ 0
@@ -1350,6 +1360,132 @@ rm_read:
 .e:	mov dword [rmc_ret], 0
 	ret
 
+	bits 16
+; vbe_setbank (real mode) -- window A to bank vbe_bank (granularity units)
+vbe_setbank:
+	mov ax, 0x4F05
+	xor bx, bx
+	mov dx, [vbe_bank]
+	int 0x10
+	movzx eax, ax
+	mov [rm_ret], eax
+	ret
+
+; vbe_set (real mode) -- find a VBE mode vbe_w x vbe_h, direct colour,
+; 16 bpp (else 15), with a linear framebuffer (VBE 2.0) or else a
+; writable 64 KiB window A (VBE 1.2: the S3 and Cirrus BIOSes in 86Box);
+; set it, fill vbe_out; rm_ret = its linear address or 0
+VBE_MI		equ iobuf + 512		; ModeInfoBlock
+vbe_set:
+	mov dword [rm_ret], 0
+	mov word [vbe_best], 0xFFFF
+	mov byte [vbe_rank], 0
+	mov di, iobuf
+	mov dword [di], 'VBE2'
+	mov ax, 0x4F00
+	int 0x10
+	cmp ax, 0x004F
+	jne .r
+	cmp word [iobuf + 4], 0x0102
+	jb .r
+	mov si, [iobuf + 14]		; mode list (far pointer)
+	mov ax, [iobuf + 16]
+	mov [vbe_lseg], ax
+.next:	push es
+	mov es, [vbe_lseg]
+	mov cx, [es:si]
+	pop es
+	cmp cx, 0xFFFF
+	je .set
+	add si, 2
+	push si
+	push cx
+	mov ax, 0x4F01
+	mov di, VBE_MI
+	int 0x10
+	pop cx
+	pop si
+	cmp ax, 0x004F
+	jne .next
+	mov ax, [VBE_MI]		; supported, graphics
+	and ax, 0x0011
+	cmp ax, 0x0011
+	jne .next
+	mov ax, [vbe_w]
+	cmp [VBE_MI + 18], ax
+	jne .next
+	mov ax, [vbe_h]
+	cmp [VBE_MI + 20], ax
+	jne .next
+	cmp byte [VBE_MI + 27], 6	; direct colour
+	jne .next
+	xor dl, dl			; rank: LFB 4, else window 2; 16 bpp +1
+	test byte [VBE_MI], 0x80
+	jz .win
+	cmp dword [VBE_MI + 40], 0
+	je .win
+	mov dl, 4
+	jmp .bpp
+.win:	mov al, [VBE_MI + 2]		; window A: exists, writable
+	and al, 5
+	cmp al, 5
+	jne .next
+	cmp word [VBE_MI + 8], 0xA000
+	jne .next
+	mov dl, 2
+.bpp:	mov al, [VBE_MI + 25]
+	cmp al, 16
+	je .b16
+	cmp al, 15
+	jne .next
+	jmp .rk
+.b16:	inc dl
+.rk:	cmp dl, [vbe_rank]
+	jbe .next
+	mov [vbe_rank], dl
+	mov [vbe_best], cx
+	jmp .next
+.set:	mov cx, [vbe_best]
+	cmp cx, 0xFFFF
+	je .r
+	mov ax, 0x4F01			; its mode info again
+	mov di, VBE_MI
+	int 0x10
+	mov bx, [vbe_best]
+	xor eax, eax
+	cmp byte [vbe_rank], 4
+	jb .s
+	or bx, 0x4000			; with the linear framebuffer
+	mov eax, [VBE_MI + 40]		; PhysBasePtr
+.s:	mov [vbe_out], eax
+	mov ax, 0x4F02
+	int 0x10
+	cmp ax, 0x004F
+	jne .r
+	mov byte [vbe_on], 1
+	movzx eax, word [VBE_MI + 16]	; BytesPerScanLine
+	mov [vbe_out + 4], eax
+	movzx eax, word [vbe_w]
+	mov [vbe_out + 8], eax
+	movzx eax, word [vbe_h]
+	mov [vbe_out + 12], eax
+	movzx eax, byte [VBE_MI + 25]	; bits per pixel
+	mov [vbe_out + 16], eax
+	movzx eax, word [vbe_best]
+	mov [vbe_out + 20], eax
+	movzx eax, word [VBE_MI + 8]	; window A segment, granularity, size
+	shl eax, 4
+	mov [vbe_out + 24], eax
+	movzx eax, word [VBE_MI + 4]
+	shl eax, 10
+	mov [vbe_out + 28], eax
+	movzx eax, word [VBE_MI + 6]
+	shl eax, 10
+	mov [vbe_out + 32], eax
+	mov eax, [seg_lin]
+	add eax, vbe_out
+	mov [rm_ret], eax
+.r:	ret
 	bits 32
 ; ------------------------------------------------------------ syscalls
 
@@ -1408,6 +1544,10 @@ sys80:
 	je sys_dump
 	cmp eax, O64_ENV
 	je sys_env
+	cmp eax, O64_VBESET
+	je sys_vbeset
+	cmp eax, O64_VBEBANK
+	je sys_vbebank
 	mov [r_sys], eax
 	mov dword [r_reason], R_SYS
 	jmp finish
@@ -1444,6 +1584,24 @@ sys_dump:
 
 sys_env:
 	mov eax, [env_lin]
+	jmp sys_ret
+
+; sys_vbeset(w, h) / sys_vbebank(bank) -- int 10h VBE through rm_call
+sys_vbeset:
+	mov eax, [sc_a0]
+	mov [vbe_w], ax
+	mov eax, [sc_a1]
+	mov [vbe_h], ax
+	mov eax, vbe_set
+	call rm_call
+	mov eax, [rm_ret]
+	jmp sys_ret
+sys_vbebank:
+	mov eax, [sc_a0]
+	mov [vbe_bank], ax
+	mov eax, vbe_setbank
+	call rm_call
+	mov eax, [rm_ret]
 	jmp sys_ret
 
 sys_dmabuf:
@@ -1883,6 +2041,10 @@ rm_back:
 	lidt [rm_idtr]
 	call pic_rm
 	sti
+	cmp byte [vbe_on], 0		; back to text mode after O64_VBESET
+	je report
+	mov ax, 0x0003
+	int 0x10
 	jmp report
 
 ; ------------------------------------------------------------ report
@@ -2473,6 +2635,15 @@ dump_virt:	resd 1
 dump_lenp:	resd 1
 dump_len:	resd 1
 nreg:		resw 1
+rm_ret:		resd 1			; VBE routines' result
+vbe_out:	resd 9			; O64_VBESET result
+vbe_w:		resw 1
+vbe_h:		resw 1
+vbe_bank:	resw 1
+vbe_lseg:	resw 1
+vbe_best:	resw 1
+vbe_rank:	resb 1
+vbe_on:		resb 1
 sc_a0:		resd 1
 sc_a1:		resd 1
 sc_a2:		resd 1

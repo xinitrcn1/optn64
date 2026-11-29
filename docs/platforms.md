@@ -117,6 +117,16 @@ Private calls for drivers (`core/dos/dos.inc`, `o64_call` in `dos.s`):
 | `O64_ATEXIT` 0x6F360010 | fn | 0; `fn` (flat, near `ret`, core segments, on the bottom of the core's stack) is called once when the run ends, before the loader leaves protected mode: drivers stop their DMA |
 | `O64_DUMP` 0x6F360011 | virt, lenp | 0; at the end the loader writes `DUMP.BIN` = `[virt, virt + *lenp)` (debug captures) |
 | `O64_ENV` 0x6F360012 | – | linear (= virtual) address of the DOS environment block (`NAME=value` strings, NUL each, an empty one last): `BLASTER`, `ULTRASND`, ... |
+| `O64_VBESET` 0x6F360020 | w, h | address (below 1 MiB, mapped 1:1) of `{LFB physical or 0, pitch, w, h, bpp, mode, window physical, granularity, window size}` (dwords) after setting a VBE mode w×h, direct colour, 16 bpp (else 15), with a linear framebuffer (VBE 2.0) or else a writable 64 KiB window A (VBE 1.2); 0 if none |
+| `O64_VBEBANK` 0x6F360021 | bank | VBE status; window A to `bank` (granularity units, int 10h 4F05) |
+
+The video calls (range 0x6F360020–2F; 0x6F360010–1F is sound's) need real
+mode: the loader leaves the core's protected mode for them (paging off,
+real-mode IDT, the DOS stack), runs the BIOS call and comes back to the
+core's stack frame (`rm_call`); about 10 µs-class on hardware, so a bank
+switch per 64 KiB is cheap.  After `O64_VBESET` the loader restores text
+mode (int 10h AX=3) when the run ends.  86Box's S3 and Cirrus BIOSes are
+VBE 1.2 (no linear framebuffer), hence the window path.
 
 Port I/O is direct (ring 3, IOPL 3). Device IRQs stay masked while the
 core runs, so drivers poll (DMA counters, status ports).
@@ -226,6 +236,64 @@ recording correlate at 0.75-0.99 at offsets that advance in real time;
 the GUS's at up to 0.9997 (86Box mixes GF1 16-bit voices from their high
 bytes only, and falls behind real time with 32 voices, so the recording's
 clock is not the card's).
+
+Display: with the CPU raster kernel, `core/dos/vesa.s` shows the VI's
+image on a VESA 640×480 16 (or 15) bpp mode: each RDRAM row is converted
+once into a line buffer and copied (doubled for 320×240) to the linear
+framebuffer or through the 64 KiB window.  It replaces the kernel's
+presenter (`rk_present`, raster.s), and the `F` message then carries no
+pixels (w = h = 0): the loader still timestamps it, `FRAME.RAW` is empty.
+Without VBE the core runs as before (frames only to the loader).
+
+### The 3dfx kernel (`core/dos/voodoo.s`, `core/dos/vd_kernel.s`)
+
+`dos_init` looks for a 3dfx Voodoo Graphics (121A:0001) or Voodoo 2
+(121A:0002) on PCI bus 0; when there is one it is set up by hand (no
+Glide: reset, 640×480 60 Hz timing and dot-clock PLL, 20 tiles, three
+16-bit buffers 150 pages apart, a linear gamma CLUT, VGA pass-through)
+and becomes the raster kernel and the display; else VESA is used.  86Box:
+`CFG_VIDEO="voodoo = 1"` (add a `[3Dfx Voodoo Graphics]` section with
+`type = voodoo_2` in `CFG_EXTRA` for a Voodoo 2).
+
+What the Voodoo draws: primitives whose colour image is a *screen*
+image: 16/32 bpp, 256–640 wide, as wide as the VI's WIDTH when that is
+set, not the depth image.  Images up to 320 wide are drawn at 2× into
+the 640×480 buffers.  Everything else (render-to-texture, odd buffers)
+goes to the CPU kernel, in RDRAM, unchanged.
+
+| N64 | Voodoo |
+|---|---|
+| triangles, texture/fill rectangles | float triangle setup (plane equations from the vertices, guard-band clipping), `ftriangleCMD` |
+| fill mode | `fastfillCMD` (colour; depth when the colour image is the depth image) |
+| combiner (1/2 cycles) | searched: the CPU kernel's `cc_eval` and 86Box's colour/alpha combine equations agree on four pseudo-random input sets, over every colour-path setting and every placement of PRIM/ENV/white in color0/color1, also with shade pre-multiplied by PRIM or ENV per vertex; cached by the combine words |
+| combiner parts with no shade | baked: run on every texel by the CPU into the texture (first cycle, or both) |
+| textures | the CPU kernel's `texel()` for one wrap period (mirror: two) or the clamp range, power of two up to 256 (8:1 aspect), AI88 / ARGB1555 / ARGB4444 by content; hash of the TMEM bytes read; ring in texture memory; clamped rectangles wider than 128 texels in 120-texel strips |
+| blender | `IN·a + MEM·(1−a)`-style modes → alpha blending; 2-cycle fog blend → fog unit with the shade alpha as factor; alpha compare → alpha test; alpha as coverage → test ≥ 8 + blend |
+| depth | 16-bit, ≤; decal as a −0x200 depth bias; primitive depth as a flat Z |
+
+Fallbacks to the CPU, and their rules:
+
+- not a screen image (above): the CPU kernel, in RDRAM;
+- a combiner nothing matches, even with the unmappable constants (prim
+  LOD fraction, K4/K5, keys, noise) taken as 0: drawn as texel × shade
+  (counted: debug cores print native / baked / approximated counts);
+- framebuffer reads: before a TMEM load from the image the Voodoo is
+  drawing (once per batch of drawing) or showing, it is read back through
+  the LFB into RDRAM (downscaled, 565 → 5551/8888); reads of the image by
+  the game's CPU code are not seen;
+- display: at a VI field the Voodoo swaps when the VI shows the image it
+  drew; shows nothing new if that is in front; else copies the RDRAM image
+  (drawn by the CPU) to the front buffer.  A new screen image while a
+  drawn one is unshown swaps first.  The first images the Voodoo draws
+  after RDRAM-shown frames start from their RDRAM contents (borders the
+  game cleared with its CPU).
+
+Not done: TEXEL1 is taken as TEXEL0 (one TMU; a Voodoo 2's second TMU is
+unused), so detail/LOD multi-texturing (OoT's terrain) shows the first
+tile only; no mipmaps; blend precision differs by about one 5-bit step;
+the DAC PLL is programmed the ICS5342 way 86Box models (other boards'
+DACs differ); no FIFO wrap-around/command FIFO (direct register writes,
+PCI FIFO polled).
 
 ## Measuring on an emulated PC: 86Box
 
