@@ -944,6 +944,18 @@ inl_sins:	.long 0x308effff, 0x000e7902, 0x31f8ffff, 0x33190400, 0xafa40000
 	.long 0x000b6040, 0x3c030000, 0x006c1821, 0x84630000, 0x304d0800
 	.long 0x11a00005, 0x00601025, 0x00031023, 0x00027400, 0x03e00008
 	.long 0x000e1403, 0x03e00008, 0x00000000
+	# __osRestoreInt, __osDisableInt (two SDK generations; the newer
+	# masked: its globals)
+inl_rint:	.long 0x40086000, 0x01044025, 0x40886000, 0x00000000, 0x00000000
+	.long 0x03e00008, 0x00000000
+inl_dint:	.long 0x40086000, 0x2401fffe, 0x01014824, 0x40896000, 0x31020001
+	.long 0x00000000, 0x03e00008, 0x00000000
+inl_dint2:	.long 0x3c0a0000, 0x254a0000, 0x8d4b0000, 0x316bff00, 0x40086000
+	.long 0x24010000, 0x01014824, 0x40896000, 0x31020001, 0x8d480000
+	.long 0x3108ff00, 0x110b000e, 0x3c0a0000, 0x254a0000, 0x8d490000
+	.long 0x312aff00, 0x01485024, 0x3c010000, 0x34210000, 0x01214824
+	.long 0x012a4825, 0x24010000, 0x01214824, 0x40896000, 0x00000000
+	.long 0x00000000, 0x03e00008, 0x00000000
 	# coss: sins (a0 + 0x4000) through a frame (exact words; 6 is the jal)
 inl_coss:	.long 0x27bdffe8, 0xafa40018, 0x00802825, 0x24a44000, 0xafbf0014
 	.long 0x308effff, 0x0c000000, 0x01c02025, 0x8fbf0014, 0x27bd0018
@@ -1067,7 +1079,41 @@ inl_match:
 	call inl_range
 	movl $2, %eax
 	jmp 9f
-3:	cmpl $0xafa40000, (%esi)	# IDO 64-bit shifts
+3:	movl $inl_rint, %edi		# __osRestoreInt
+	movl $7, %ecx
+	xorl %edx, %edx
+	call inl_words
+	jne 33f
+	movl $7, inl_cyc
+	movl $7*4, %ecx
+	movl $11, %eax
+	jmp 35f
+33:	movl $inl_dint, %edi		# __osDisableInt, older SDK
+	movl $8, %ecx
+	xorl %edx, %edx
+	call inl_words
+	jne 34f
+	movl $8, inl_cyc
+	movl $8*4, %ecx
+	movl $10, %eax
+	jmp 35f
+34:	movl $inl_dint2, %edi		# newer: masked (__OSGlobalIntMask,
+	movl $28, %ecx			# __osRunningThread)
+	movl $1, %edx
+	call inl_words
+	jne 36f
+	cmpl $0x2401fffe, 5*4(%esi)	# (addiu at, $0, -2 exactly)
+	jne 36f
+	movl $15, inl_cyc		# (its usual path: the mask unchanged)
+	movl $28*4, %ecx
+	movl $9, %eax
+35:	pushl %eax
+	movl %ecx, %edx
+	movl %esi, %eax
+	call inl_range
+	popl %eax
+	jmp 9f
+36:	cmpl $0xafa40000, (%esi)	# IDO 64-bit shifts
 	jne 4f
 	movl 6*4(%esi), %eax
 	pushl %eax
@@ -1154,7 +1200,7 @@ inl_match:
 # kind of another native that can be called from the call site (a leaf
 # returning to ra, no thread switch, no entry needed), or 0; inl_cyc, range
 	.section .rodata
-inl_hkinds:	.long (1 << 2) | (1 << 3) | (1 << 11) | (1 << 12) | (1 << 14) | (1 << 15) | (1 << 16) | (15 << 17)
+inl_hkinds:	.long (1 << 2) | (1 << 3) | (1 << 11) | (1 << 12) | (1 << 14) | (1 << 15) | (1 << 16) | (15 << 17) | (3 << 21)
 	.text
 inl_hook:
 	.ifdef NO_INL_HOOK
@@ -1184,6 +1230,10 @@ inl_hook:
 	movl $0, inl_ng
 	call inl_range
 	popl %eax
+	.ifdef INL_EDGE			# (verification: natives only at their
+	cmpl $8, %eax			# entries, where they check the slice)
+	jne 8f
+	.endif
 	cmpl $8, %eax
 	.ifdef NO_INL_V2P
 	je 8f
@@ -1276,8 +1326,12 @@ try_inline:
 	call opt_inl_body
 15:	movl inl_cyc, %eax
 	addl %eax, c_n
+	leal 8(%esi), %eax		# (an interrupt to take: leave there)
+	call opt_inl_exit
 	cmpl $2, inl_kind		# results in GPRs: v0 (v1)
 	jb 6f
+	cmpl $11, inl_kind		# (__osRestoreInt: none)
+	je 6f
 	movl $2, %eax
 	call opt_inl_def
 	cmpl $6, inl_kind		# (v1: the 64-bit shifts)

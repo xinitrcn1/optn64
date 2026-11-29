@@ -285,20 +285,35 @@ hle_sigs:
 	.long 0x46200020, 0x08000000, 0x46000007, 0x460c6032, 0x00000000
 	.long 0x45000004, 0x00000000, 0x3c010000, 0x08000000, 0xc4200000
 	.long 0x3c010000, 0xc4200000, 0x03e00008, 0x00000000
+	.long 21, 29	# byte copy a0 -> a1 (Smash), v0 = a0
+	.long 0x00801025, 0x00a01825, 0x18c00018, 0x00003825, 0x30c50003
+	.long 0x10a00009, 0x00a02025, 0x904e0000, 0x24e70001, 0x24630001
+	.long 0x24420001, 0x1487fffb, 0xa06effff, 0x10e6000d, 0x00000000
+	.long 0x904f0000, 0x24e70004, 0x24630004, 0xa06ffffc, 0x90580001
+	.long 0x24420004, 0xa078fffd, 0x9059fffe, 0xa079fffe, 0x9048ffff
+	.long 0x14e6fff5, 0xa068ffff, 0x03e00008, 0x00000000
+	.long 0x80000016	# strcmp (Paper Mario's libc), masked
+	.long 13	# words
+	.long 0x90860000, 0x24840000, 0x90a20000, 0x30c300ff, 0x304200ff
+	.long 0x10620003, 0x24a50000, 0x08000000, 0x00621023, 0x14c0fff6
+	.long 0x00001021, 0x03e00008, 0x00000000
 	.long 0
 	.globl hle_fn
 hle_fn:	.long 0, 0, hle_bzero, hle_bcopy, os_dispatch, os_yield, hle_yay0, os_exc	# by kind
 	.long hle_v2p, hle_sendmesg, hle_recvmesg, hle_mtxcatf, hle_mtxf2l
 	.long hle_setintmask, hle_rotatef, hle_normalize, hle_identf
 	.long hle_sinf_a, hle_cosf_a, hle_sinf_b, hle_cosf_b
+	.long hle_bytecopy, hle_strcmp
 	.globl hle_cyc
 hle_cyc:	.long 8, 8, 8, 8, 100, 170, 8, 110	# cycles charged per kind
 	.long 14, 70, 70, 300, 180, 40, 260, 40, 20
 	.long 63, 67, 63, 71			# (sinf / cosf adjust per path)
+	.long 9, 11				# (byte copy / strcmp: + per byte)
 	.globl hle_host
 hle_host:	.long 0, 0, 40, 60, 500, 700, 40, 450	# host instructions a call costs
 	.long 12, 50, 50, 220, 140, 60, 120, 40, 20
 	.long 50, 50, 50, 50
+	.long 60, 40
 	.globl hle_epc_kinds
 hle_epc_kinds:	.long (1 << 9) | (1 << 10) | (1 << 13)	# store hle_epc, may return 2
 					# (estimates; for the profile ratio)
@@ -421,8 +436,36 @@ hle_bcopy:
 	decl %ecx
 	jnz 1b
 	jmp 7f
-5:	movl %ebx, %edi			# forwards
-	movl %esi, %eax
+5:	call copy_fwd			# forwards
+7:	popl %ecx
+	movl %ebx, %eax
+	pushl %ecx
+	call code_range_written
+	popl %ecx
+	shrl $3, %ecx
+	subl %ecx, cyc_left
+8:	movl $1, %eax
+	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+9:	xorl %eax, %eax
+	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+
+# copy_fwd(esi=src phys, ebx=dst phys, ecx>0 bytes) -- forwards, as byte
+# by byte (dst inside the source: the bytes repeat, as the guest loops)
+copy_fwd:
+	pushl %edi
+	movl %ebx, %edi
+	cmpl %esi, %edi			# dst in (src, src + n): bytes only
+	jbe 1f
+	leal (%esi,%ecx), %eax
+	cmpl %eax, %edi
+	jb 6f
+1:	movl %esi, %eax
 	xorl %edi, %eax
 	testl $3, %eax
 	jnz 6f				# different alignment: bytes
@@ -459,20 +502,140 @@ hle_bcopy:
 	incl %edi
 	decl %ecx
 	jnz 6b
-7:	popl %ecx
-	movl %ebx, %eax
+7:	popl %edi
+	ret
+
+# VERIFY_FIT base -- (INL_EDGE, verification) eax = cycles beyond the
+# kind's hle_cyc 'base': if the guest routine would reach the slice end
+# before its return (an internal edge would yield), decline, giving the
+# hook's charge back, so that the guest code yields where it always did
+	.macro VERIFY_FIT base
+	pushl %eax
+	addl $\base, %eax
+	cmpl cyc_left, %eax
+	popl %eax
+	jl 1234f
+	addl $\base, cyc_left
+	jmp 9f
+1234:
+	.endm
+
+# mc_cyc(ecx = n > 0) -> eax = the byte copy's cycles beyond hle_cyc (9)
+mc_cyc:
 	pushl %ecx
+	movl %ecx, %eax
+	andl $~3, %eax
+	leal (%eax,%eax,2), %eax	# 12 per 4 bytes
+	andl $3, %ecx
+	jz 3f
+	leal (%ecx,%ecx,2), %ecx	# 6 per head byte, + 2
+	leal 2(%eax,%ecx,2), %eax
+3:	popl %ecx
+	ret
+
+# hle_bytecopy -- Smash's byte copy (a0 = src, a1 = dst, a2 = length; bcopy's
+# order, memcpy's v0): v0 = a0 (low word, as its or), the bytes forwards
+# (copy_fwd), charged
+# as its loops run: n <= 0: 6; r = n & 3: 9 + 12 (n - r) / 4, + 6 r + 2
+# more if r (and + 2 - 2 when n = r: its early exit)
+hle_bytecopy:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	movl gpr+6*8, %ecx
+	testl %ecx, %ecx
+	jle 4f
+	cmpl $RDRAM_SIZE, %ecx
+	jae 9f
+	movl gpr+4*8, %eax
+	call rd_range
+	jc 9f
+	movl %eax, %esi			# src phys
+	movl gpr+5*8, %eax
+	call rd_range
+	jc 9f
+	movl %eax, %ebx			# dst phys
+	.ifdef INL_EDGE
+	call mc_cyc
+	VERIFY_FIT 9
+	.endif
+	pushl %ecx
+	call copy_fwd
+	movl (%esp), %ecx
+	movl %ebx, %eax
 	call code_range_written
 	popl %ecx
-	shrl $3, %ecx
-	subl %ecx, cyc_left
-8:	movl $1, %eax
-	popl %edi
+	call mc_cyc
+	subl %eax, cyc_left
+	jmp 5f
+4:
+	.ifdef INL_EDGE
+	movl $-3, %eax
+	VERIFY_FIT 9
+	.endif
+	addl $3, cyc_left		# n <= 0: 6
+5:	movl gpr+4*8, %eax		# v0 = a0
+	movl %eax, gpr+2*8
+	movl $1, %eax
+	jmp 10f
+9:	xorl %eax, %eax
+10:	popl %edi
 	popl %esi
 	popl %ebx
 	ret
+
+# hle_strcmp -- strcmp(a0, a1) of Paper Mario's libc: v0 = c1 - c2 at the
+# first difference (unsigned bytes), 0 at a common end (low word, as its
+# subu / addu); 9 guest instructions per equal byte before that, 11 for
+# the last.  Either string reaching the end of RDRAM: declined.
+hle_strcmp:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	movl gpr+4*8, %eax
+	movl $1, %ecx
+	call rd_range
+	jc 9f
+	movl %eax, %esi
+	movl gpr+5*8, %eax
+	movl $1, %ecx
+	call rd_range
+	jc 9f
+	movl %eax, %edi
+	movl $RDRAM_SIZE, %ebx		# bytes left in RDRAM for both
+	subl %esi, %ebx
+	movl $RDRAM_SIZE, %eax
+	subl %edi, %eax
+	cmpl %eax, %ebx
+	jb 1f
+	movl %eax, %ebx
+1:	xorl %ecx, %ecx			# i
+2:	cmpl %ebx, %ecx
+	jae 9f
+	leal (%esi,%ecx), %edx
+	xorl $3, %edx
+	movzbl rdram(%edx), %eax
+	leal (%edi,%ecx), %edx
+	xorl $3, %edx
+	movzbl rdram(%edx), %edx
+	subl %edx, %eax
+	jnz 3f				# differ: c1 - c2
+	cmpl $0, %edx
+	je 3f				# both end: 0
+	incl %ecx
+	jmp 2b
+3:	leal (%ecx,%ecx,8), %ecx	# 9 i (+ 11 = hle_cyc)
+	.ifdef INL_EDGE
+	xchgl %eax, %ecx
+	VERIFY_FIT 11
+	xchgl %eax, %ecx
+	.endif
+	movl %eax, gpr+2*8
+	subl %ecx, cyc_left
+	movl $1, %eax
+	jmp 10f
 9:	xorl %eax, %eax
-	popl %edi
+10:	popl %edi
 	popl %esi
 	popl %ebx
 	ret
@@ -2308,16 +2471,43 @@ sc_round:
 # sc_store -- f0 = (float) st0, negated (bit) if sc_n is odd (edx += its
 # cycles); charge edx - hle_cyc
 sc_store:
-	fstps fpr
 	testl $1, sc_n
 	jz 1f
-	xorl $0x80000000, fpr
 	addl 20(%ebx), %edx
 1:	subl 8(%ebx), %edx
-	subl %edx, cyc_left
+	.ifdef INL_EDGE
+	call sc_fit
+	jnc 2f
+	fstp %st(0)
+	xorl %eax, %eax
+	popl %ebx
+	ret
+2:
+	.endif
+	fstps fpr
+	testl $1, sc_n
+	jz 3f
+	xorl $0x80000000, fpr
+3:	subl %edx, cyc_left
 	movl $1, %eax
 	popl %ebx
 	ret
+
+	.ifdef INL_EDGE
+# sc_fit(edx = cycles beyond hle_cyc) -> CF set (hook charge given back)
+# if the guest routine would reach the slice end before its return
+sc_fit:
+	movl %edx, %eax
+	addl 8(%ebx), %eax
+	cmpl cyc_left, %eax
+	jl 1f
+	movl 8(%ebx), %eax
+	addl %eax, cyc_left
+	stc
+	ret
+1:	clc
+	ret
+	.endif
 
 sc_sin:
 	pushl %ebx
@@ -2327,8 +2517,7 @@ sc_sin:
 	jae 3f
 	cmpl $230, %edx
 	jae 2f
-	movl %eax, fpr			# |x| < 2^-12: x
-	movl (%ebx), %edx
+	movl (%ebx), %edx		# |x| < 2^-12: x
 	movl $0, sc_n
 	jmp 5f
 2:	flds fpr+12*8			# |x| < 1.5
@@ -2352,6 +2541,13 @@ sc_sin:
 	call sc_poly
 	jmp sc_store
 5:	subl 8(%ebx), %edx		# (tiny path: no store from st0)
+	.ifdef INL_EDGE
+	pushl %eax
+	call sc_fit
+	popl %eax
+	jc 9f
+	.endif
+	movl %eax, fpr
 	subl %edx, cyc_left
 	movl $1, %eax
 	popl %ebx

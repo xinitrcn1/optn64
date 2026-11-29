@@ -4541,16 +4541,20 @@ opt_hle_switch:
 	.section .rodata
 	.balign 4
 	# per kind: start, end, host instructions (usual path), offset of the
-	# patched imm32 or -1, offset of a rel32 to the ordinary call or -1
-sn_tab:	.long 0, 0, 0, -1, -1, 0, 0, 0
-	.long sn_sqrt, sn_get, 3, -1, -1, 0, 0, 0		# 1 sqrtf
-	.long sn_get, sn_ushr, 2, SN_GET_A, -1, 0, 0, 0	# 2 lui v0 ; jr ra ; lw v0
-	.long sn_ushr, sn_sshr, 20, -1, -1, 0, 0, 0	# 3 __ull_rshift
-	.long sn_sshr, sn_shl, 20, -1, -1, 0, 0, 0	# 4 __ll_rshift
-	.long sn_shl, sn_sins, 20, -1, -1, 0, 0, 0	# 5 __ll_lshift
-	.long sn_sins, sn_coss, 14, SN_SINS_T, -1, 0, 0, 0	# 6 sins
-	.long sn_coss, sn_v2p, 19, SN_COSS_T, -1, 0, 0, 0	# 7 coss
-	.long sn_v2p, sn_end, 8, -1, SN_V2P_J, 0, 0, 0	# 8 osVirtualToPhysical
+	# patched imm32 or -1, offset of a rel32 to the ordinary call or -1,
+	# offset of a rel32 to "charge, leave at the return point" or -1
+sn_tab:	.long 0, 0, 0, -1, -1, -1, 0, 0
+	.long sn_sqrt, sn_get, 3, -1, -1, -1, 0, 0		# 1 sqrtf
+	.long sn_get, sn_ushr, 2, SN_GET_A, -1, -1, 0, 0	# 2 lui v0 ; jr ra ; lw v0
+	.long sn_ushr, sn_sshr, 20, -1, -1, -1, 0, 0	# 3 __ull_rshift
+	.long sn_sshr, sn_shl, 20, -1, -1, -1, 0, 0	# 4 __ll_rshift
+	.long sn_shl, sn_sins, 20, -1, -1, -1, 0, 0	# 5 __ll_lshift
+	.long sn_sins, sn_coss, 14, SN_SINS_T, -1, -1, 0, 0	# 6 sins
+	.long sn_coss, sn_v2p, 19, SN_COSS_T, -1, -1, 0, 0	# 7 coss
+	.long sn_v2p, sn_dis, 8, -1, SN_V2P_J, -1, 0, 0	# 8 osVirtualToPhysical
+	.long sn_dis, sn_res, 7, -1, -1, -1, 0, 0		# 9 __osDisableInt
+	.long sn_dis, sn_res, 7, -1, -1, -1, 0, 0		# 10 (older SDK)
+	.long sn_res, sn_end, 12, -1, SN_RES_J, SN_RES_X, 0, 0	# 11 __osRestoreInt
 	# sqrtf: jr ra ; sqrt.s f0, f12 (the SQRT.S template: blocks run at
 	# single precision)
 sn_sqrt:
@@ -4661,6 +4665,40 @@ sn_v2p:
 	movl %eax, gpr+2*8
 	movl %eax, gpr_tag+2*4
 	movl $0, gpr+2*8+4
+	# __osDisableInt: v0 = Status & IE (low word, as andi), Status &= ~IE.
+	# Only IE changes, so no interrupt can follow: unlike its mtc0 (which
+	# ends a block) it needs no trip through the dispatcher.  (The newer
+	# SDKs' re-check of __OSGlobalIntMask after the mtc0 has nothing to
+	# see here: nothing runs in between.)
+sn_dis:
+	movl cop0+12*4, %eax
+	movl %eax, %edx
+	andl $1, %eax
+	movl %eax, gpr+2*8
+	andl $~1, %edx
+	movl %edx, cop0+12*4
+	movl $1, irq_check
+	# __osRestoreInt (a0 = 0 or 1, else the ordinary call): Status |= a0;
+	# an interrupt it makes deliverable (the dispatcher's test) is taken
+	# at the return point (charge, leave), the guest's own nops and jr
+	# being all that is left of the routine
+sn_res:
+	movl gpr+4*8, %eax
+	testl $~1, %eax
+	jnz .+0x7FFFFFFF
+	.set SN_RES_J, . - 4 - sn_res
+	orl cop0+12*4, %eax
+	movl %eax, cop0+12*4
+	movl $1, irq_check
+	testl $6, %eax			# EXL ERL
+	jnz 1f
+	testl $1, %eax			# IE
+	jz 1f
+	andl cop0+13*4, %eax		# IM & IP
+	testl $0xFF00, %eax
+	jnz .+0x7FFFFFFF
+	.set SN_RES_X, . - 4 - sn_res
+1:
 sn_end:
 	.text
 
@@ -4668,6 +4706,7 @@ sn_end:
 	.bss
 	.globl inl_gp
 inl_gp:	.space 4		# rel32 of the jump to the ordinary call, or 0
+inl_gx:	.space 4		# rel32 of the jump to leave at the return point
 	.text
 	.globl opt_inl_body
 opt_inl_body:
@@ -4689,9 +4728,14 @@ opt_inl_body:
 1:	movl 16(%ebx), %ecx		# its jump to the ordinary call
 	testl %ecx, %ecx
 	js 3f
+	leal (%eax,%ecx), %edx
+	movl %edx, inl_gp
+3:	movl 20(%ebx), %ecx		# its jump to leave at the return point
+	testl %ecx, %ecx
+	js 4f
 	addl %ecx, %eax
-	movl %eax, inl_gp
-3:	movl %edi, jit_ptr
+	movl %eax, inl_gx
+4:	movl %edi, jit_ptr
 	cmpl $0, in_stub
 	jne 2f
 	movl 8(%ebx), %eax
@@ -4736,6 +4780,23 @@ opt_inl_edge:
 	popl %eax
 	call exit_pc
 	jmp cold_off
+
+# opt_inl_exit(eax=return point) -- after the body (c_n final): the cold
+# "charge and leave at the return point" a snippet may jump to
+	.globl opt_inl_exit
+opt_inl_exit:
+	cmpl $0, inl_gx
+	je 9f
+	pushl %eax
+	call cold_on
+	movl inl_gx, %eax
+	call patch_here
+	movl $0, inl_gx
+	call charge
+	popl %eax
+	call exit_pc
+	jmp cold_off
+9:	ret
 
 # opt_inl_slow -> eax = 0 if no check jumps here, else 1 (placed)
 opt_inl_slow:
