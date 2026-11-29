@@ -28,8 +28,22 @@ Debug builds add stderr diagnostics in the core (`DMSG`/`DHEX` macros in
 | `--nopace` | do not throttle to the VI rate (also toggled at run time with **Tab**) |
 | `--state-at N` | after frame N the core sends RDRAM, CPU (gpr, hi, lo, fpr, cop0, pc) and SP memory; written as `sNNNNNN_rdram.bin` etc. into the `--dump` directory; repeatable; read with `tools/n64state.py` |
 | `--dl-at N` | the next two graphics tasks after frame N log every display-list command (`dl ADDR W0 W1`) to stderr; decode with `tools/f3dlog.py` |
+| `--gfx-at N` | the next two graphics tasks after frame N dump RDRAM and SP memory as they see them (`sNNNNNN_gfxA_rdram.bin`, `..._gfxB_...`) for `tools/gfxreplay.py` |
 | `--press F:HEX[:N]` | hold controller word `HEX` (`BTN_*<<16`, PIF format) for N frames from frame F; repeatable |
 
 Keep dumps and logs under `work/` (gitignored), e.g.
 
     build/debug/optn64 --headless --frames 300 --every 50 --dump work/f game.n64
+
+## Graphics replay
+
+Debug builds also produce `build/debug/optn64-gfxreplay`: the same core
+objects with another entry point. It loads a `--gfx-at` capture, runs that
+one graphics task and writes the colour image. Iterating on the
+rasterizer then takes seconds instead of replaying the game:
+
+    build/debug/optn64 --headless --frames N+2 --dump work/x --gfx-at N ... game.n64
+    tools/gfxreplay.py work/x/sNNNNNN_gfxB_ out.png [FLAGS]
+
+FLAGS (hex) turn pipeline stages off to bisect a problem: 1 alpha-coverage
+discard, 2 culling, 4 depth test, 8 blending.

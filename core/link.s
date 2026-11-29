@@ -180,7 +180,11 @@ wait_input:
 	jne 6f
 	movl $2, gfx_trace		# next two graphics tasks log their commands
 	jmp 1b
-6:	movl $1, dbg_req
+6:	cmpl $3, dbg_what
+	jne 8f
+	movl $2, gfx_capture		# next two graphics tasks dump their inputs
+	jmp 1b
+8:	movl $1, dbg_req
 	jmp 1b
 5:
 	.endif

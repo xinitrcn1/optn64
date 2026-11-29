@@ -36,6 +36,7 @@ map_range:
 	subl %eax, %ebx			# entry value
 	shrl $12, %eax
 	shrl $12, %ecx
+	jz 3f				# nothing to map
 1:	movl %ebx, vtlb_r(,%eax,4)
 	cmpl $0, 12(%esp)
 	je 2f
@@ -43,7 +44,7 @@ map_range:
 2:	incl %eax
 	decl %ecx
 	jnz 1b
-	popl %esi
+3:	popl %esi
 	popl %ebx
 	ret
 

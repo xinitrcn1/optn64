@@ -57,8 +57,9 @@ poly_n:		.space 4
 nclip:		.space 4
 fscratch:	.space 16
 	.ifdef DEBUG
-	.globl gfx_trace
+	.globl gfx_trace, gfx_capture
 gfx_trace:	.space 4
+gfx_capture:	.space 4
 gfx_unk:	.space 256		# unknown opcodes already reported
 	.endif
 
@@ -204,6 +205,24 @@ gfx_task:
 	pushl %esi
 	pushl %edi
 	pushl %ebp
+	.ifdef DEBUG
+	cmpl $0, gfx_capture		# --gfx-at: RDRAM + SP memory as the task sees them
+	je 1f
+	movl $'C', %eax
+	subl gfx_capture, %eax		# 'A' for the first task, 'B' for the second
+	movb %al, n_gfxr+3
+	movb %al, n_gfxs+3
+	movl $n_gfxr, %eax
+	movl $rdram, %edx
+	movl $0x00800000, %ecx
+	call dbg_blob
+	movl $n_gfxs, %eax
+	movl $spmem, %edx
+	movl $0x2000, %ecx
+	call dbg_blob
+	decl gfx_capture
+1:
+	.endif
 	movl $0, dl_sp
 	movl $0, mv_sp
 	movl $1, mvp_dirty
@@ -873,11 +892,10 @@ project:
 	sahf
 	jae 1f
 	movl $1, V_FLAGS(%edi)
-1:	fcoms f_eps
-	fnstsw %ax
+1:	fcoms f_eps			# (only z + w decides clipping; a tiny w
+	fnstsw %ax			# just keeps the division finite)
 	sahf
 	jae 2f
-	movl $1, V_FLAGS(%edi)
 	fstp %st(0)
 	flds f_eps
 2:	fdivrs f_1			# q = 1/w
@@ -1054,11 +1072,16 @@ draw_tri:
 	ret
 
 # cull_test(eax, edx, ecx) -> CF set to drop the triangle
-# area > 0 on screen (y down) is front facing.
+# area < 0 on screen (y down) is front facing (counter-clockwise in the
+# y-up clip space); verified against Paper Mario's back-culled models.
 cull_test:
 	movl geom, %ebx
 	andl $G_CULL_FRONT|G_CULL_BACK, %ebx
 	jz 9f
+	.ifdef DEBUG
+	testl $2, gfx_dbg_flags		# GFXDBG_NOCULL
+	jnz 9f
+	.endif
 	flds V_RV+RV_X(%edx)
 	fsubs V_RV+RV_X(%eax)
 	flds V_RV+RV_Y(%ecx)
@@ -1075,11 +1098,11 @@ cull_test:
 	fnstsw %ax
 	sahf
 	popl %eax
-	jb 1f				# area < 0: back
-	testl $G_CULL_FRONT, %ebx
+	jb 1f				# area < 0: front
+	testl $G_CULL_BACK, %ebx
 	jnz 8f
 	jmp 9f
-1:	testl $G_CULL_BACK, %ebx
+1:	testl $G_CULL_FRONT, %ebx
 	jnz 8f
 9:	clc
 	ret
@@ -1174,3 +1197,9 @@ clip_edge:
 	popl %edi
 	popl %ebx
 	ret
+
+	.ifdef DEBUG
+	.data
+n_gfxr:	.asciz "gfxA_rdram.bin"
+n_gfxs:	.asciz "gfxA_spmem.bin"
+	.endif

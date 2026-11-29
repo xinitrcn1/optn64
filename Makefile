@@ -22,7 +22,8 @@ CORE_SRCS=	main.s plat.s link.s rom.s boot.s mem.s rcp.s cpu.s ops.s rdp.s raste
 B=		build/debug
 ASFLAGS+=	--defsym DEBUG=1 -g
 CFLAGS+=	-DOPTN64_DEBUG -g -O1
-CORE_SRCS+=	debug.s
+CORE_SRCS+=	debug.s replay.s
+EXTRA=		${B}/optn64-gfxreplay
 .else
 B=		build/release
 CFLAGS+=	-O2 -DNDEBUG
@@ -33,7 +34,7 @@ GEN=		${B}/gen
 CORE_OBJS=	${CORE_SRCS:%.s=${B}/core/%.o} ${B}/core/rec_gen.o
 CORE_INCS=	core/defs.inc core/rdp.inc ${GEN}/layout.inc ${GEN}/rec_kinds.inc
 
-all: ${B}/optn64 ${B}/optn64-core
+all: ${B}/optn64 ${B}/optn64-core ${EXTRA}
 
 ${GEN}/layout.h ${GEN}/layout.inc: tools/layout.def tools/genlayout.py
 	@mkdir -p ${GEN}
@@ -55,6 +56,9 @@ ${B}/core/${s:.s=.o}: core/${s} ${CORE_INCS}
 
 ${B}/optn64-core: ${CORE_OBJS}
 	${LD} ${CORE_LDFLAGS} -o ${.TARGET} ${CORE_OBJS}
+
+${B}/optn64-gfxreplay: ${CORE_OBJS}
+	${LD} ${CORE_LDFLAGS} -e replay_start -o ${.TARGET} ${CORE_OBJS}
 
 ${B}/optn64: shim/shim.c ${GEN}/layout.h
 	${CC} ${CFLAGS} -I ${GEN} -o ${.TARGET} shim/shim.c ${SDL_LIBS}

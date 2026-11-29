@@ -15,7 +15,14 @@
 
 	.bss
 	.balign 64
-	.globl zbuf, rgba16_lut
+	.globl zbuf, rgba16_lut, gfx_dbg_flags
+	# debug-only switches (optn64-gfxreplay): 1 keep alpha-coverage pixels,
+	# 2 no culling (gfx.s), 4 no depth test, 8 no blending
+	.set GFXDBG_NOCVG, 1
+	.set GFXDBG_NOCULL, 2
+	.set GFXDBG_NOZ, 4
+	.set GFXDBG_NOBLEND, 8
+gfx_dbg_flags:	.space 4
 zbuf:		.space 640*480*2	# own 16-bit depth, smaller = nearer
 rgba16_lut:	.space 65536*4		# RGBA5551 -> bytes R,G,B,A
 
@@ -804,6 +811,10 @@ fb_write:
 pp_pixel:
 	cmpl $0, pp_zcmp
 	je 1f
+	.ifdef DEBUG
+	testl $GFXDBG_NOZ, gfx_dbg_flags
+	jnz 1f
+	.endif
 	movl pix_z, %eax
 	cmpl $0, pp_zprim
 	je 2f
@@ -854,6 +865,10 @@ pp_pixel:
 	testl %eax, %eax
 	jz .Lreject_esi
 7:	movl $0, pp_cvgmix
+	.ifdef DEBUG
+	testl $GFXDBG_NOCVG, gfx_dbg_flags
+	jnz 8f
+	.endif
 	cmpl $0, pp_cvgsel		# alpha-derived coverage without FORCE_BL:
 	je 8f				# no coverage -> nothing written, partial
 	cmpl $0, pp_force		# coverage -> edge blend with memory
@@ -870,6 +885,10 @@ pp_pixel:
 	call fb_read
 	movl %eax, mem_c
 9:	movl px+S_COMB*4, %eax		# blender
+	.ifdef DEBUG
+	testl $GFXDBG_NOBLEND, gfx_dbg_flags
+	jnz 11f
+	.endif
 	cmpl $0, pp_two
 	je 10f
 	movl $pp_bl, %esi		# 2-cycle: first blend always (fog)
@@ -1226,6 +1245,8 @@ f_eight:	.float 8.0
 f_65536:	.float 65536.0
 f_256:		.float 256.0
 f_tiny:		.float 0.000001
+f_big:		.float 10000000.0
+f_nbig:		.float -10000000.0
 	.text
 
 # raster_tri(eax, edx, ecx = vertex pointers)
@@ -1473,7 +1494,19 @@ slope:
 
 # ceil_half(st0 = v) -> eax = ceil(v - 0.5), pops.  (CW rounds down.)
 ceil_half:
-	fsubs f_half
+	fcoms f_big			# keep the integer conversion in range:
+	fnstsw %ax			# edges beyond +-1e7 px are off screen anyway
+	sahf
+	jbe 1f
+	fstp %st(0)
+	flds f_big
+1:	fcoms f_nbig
+	fnstsw %ax
+	sahf
+	jae 2f
+	fstp %st(0)
+	flds f_nbig
+2:	fsubs f_half
 	fchs
 	fistpl tri_f			# floor(-(v-0.5))
 	movl tri_f, %eax
