@@ -332,7 +332,9 @@ call32:
 ohome:	.space 4		# host registers that are homes (mask)
 	.globl hdef
 hdef:	.space 4		# guest registers written in the unit (mask)
-ucnt:	.space 32*4		# guest register uses in the unit
+	.globl ucnt, ent_live
+ucnt:	.space 32*4		# guest register uses in the unit (loop-weighted)
+ent_live:	.space 4	# entry stub being made: registers live there
 home_unit:	.space 4
 	.section .rodata
 home_regs:	.long EBX, ESI, EDI
@@ -800,6 +802,8 @@ load_homes:
 1:	btl %ebx, ohome
 	jnc 2f
 	movl hg(,%ebx,4), %edx
+	btl %edx, ent_live		# dead on entry: no load
+	jnc 2f
 	movl %ebx, %eax
 	call load_g
 2:	incl %ebx
@@ -2557,8 +2561,11 @@ opt_entry:
 	movl $1, %eax
 	xorl %ecx, %ecx
 1:	btl %ecx, ohome
+	jnc 2f
+	movl hg(,%ecx,4), %edx
+	btl %edx, ent_live
 	adcl $0, %eax
-	incl %ecx
+2:	incl %ecx
 	cmpl $8, %ecx
 	jb 1b
 	call prof_end
@@ -3011,3 +3018,105 @@ opt_dead:
 	ret
 8:	clc
 9:	ret
+
+# ------------------------------------------------------------------ templates
+# A template that calls no core helper cannot raise an exception or look at
+# guest state other than its own fields, so the cache stays: registers it
+# reads are written back (kept), %ecx (template scratch) is evicted, and
+# registers it writes are dropped (homes reloaded) afterwards.
+
+# opt_tpl_before -- for the current instruction (c_insn)
+	.globl opt_tpl_before, opt_tpl_after
+opt_tpl_before:
+	pushl %ebx
+	pushl %esi
+	movl $ECX, %eax			# template scratch
+	call h_evict
+	call cu1_pre			# a COP1 template's CU1 check, done here (cold)
+	movl c_insn, %eax
+	call insn_ud
+	movl %eax, %esi			# registers read
+	xorl %ebx, %ebx
+1:	cmpl $ESP, %ebx
+	je 2f
+	cmpl $EBP, %ebx
+	je 2f
+	movl hg(,%ebx,4), %edx
+	testl %edx, %edx
+	js 2f
+	btl %edx, %esi
+	jnc 2f
+	cmpl $0, gk(,%edx,4)		# (stale home under a constant: below)
+	jne 2f
+	cmpl $0, hd(,%ebx,4)
+	je 2f
+	movl %ebx, %eax
+	call store_g
+	movl $0, hd(,%ebx,4)
+2:	incl %ebx
+	cmpl $8, %ebx
+	jb 1b
+	movl $1, %ebx			# constants it reads
+3:	btl %ebx, %esi
+	jnc 4f
+	cmpl $0, gkd(,%ebx,4)
+	je 4f
+	cmpl $29, %ebx
+	je 4f
+	cmpl $30, %ebx
+	je 4f
+	movl %ebx, %eax
+	movl gv(,%ebx,4), %edx
+	call storei_g
+	movl $0, gkd(,%ebx,4)
+4:	incl %ebx
+	cmpl $32, %ebx
+	jb 3b
+	popl %esi
+	popl %ebx
+	ret
+
+# opt_tpl_after -- the template wrote its destination registers in gpr[]
+opt_tpl_after:
+	pushl %ebx
+	pushl %esi
+	movl c_insn, %eax
+	call insn_ud
+	andl $~(3 << 29), %edx		# $sp / $fp live in their host registers
+	movl %edx, %esi
+1:	bsfl %esi, %ebx
+	jz 9f
+	btrl %ebx, %esi
+	btrl %ebx, gok
+	movl $0, gk(,%ebx,4)
+	movl $0, gkd(,%ebx,4)
+	movl gh(,%ebx,4), %eax
+	testl %eax, %eax
+	js 1b
+	movl $0, hd(,%eax,4)
+	btl %eax, ohome
+	jc 2f
+	movl $-1, hg(,%eax,4)		# cached copy is stale: drop it
+	movl $-1, gh(,%ebx,4)
+	jmp 1b
+2:	movl %ebx, %edx			# a home: reload
+	call load_g
+	jmp 1b
+9:	popl %esi
+	popl %ebx
+	ret
+
+# cu1_pre -- before a COP1-class template: the CU1 check (emit_cur would
+# otherwise emit one that raises with the cache not written back)
+cu1_pre:
+	movl c_insn, %eax
+	shrl $26, %eax
+	cmpl $0x11, %eax		# COP1
+	je cu1_check
+	movl %eax, %ecx
+	andl $0x37, %ecx		# lwc1 ldc1 swc1 sdc1
+	cmpl $0x31, %ecx
+	je cu1_check
+	cmpl $0x35, %ecx
+	je cu1_check
+	ret

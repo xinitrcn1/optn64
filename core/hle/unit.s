@@ -47,6 +47,7 @@ blk_gen:	.space MAXL*4
 blk_kill:	.space MAXL*4
 blk_s1:		.space MAXL*4		# successors: leader index, -1 exit, -2 none
 blk_s2:		.space MAXL*4
+blk_depth:	.space MAXL*4		# loop nesting (from back edges)
 	.set BWMAX, 1024
 bw_use:		.space BWMAX*4		# one block walk: per instruction
 bw_def:		.space BWMAX*4
@@ -678,6 +679,76 @@ unit_liveness:
 	popl %ebx
 	ret
 
+# unit_weights -- loop depth per block (a back edge s -> t, t <= s, nests
+# blocks t..s), then per register: uses and definitions weighted 4^depth
+# (into ucnt, which picks the homes)
+unit_weights:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	xorl %edi, %edi
+1:	cmpl nlead, %edi
+	jae 2f
+	movl $0, blk_depth(,%edi,4)
+	incl %edi
+	jmp 1b
+2:	xorl %edi, %edi			# back edges
+3:	cmpl nlead, %edi
+	jae 6f
+	movl blk_s1(,%edi,4), %eax
+	call nest
+	movl blk_s2(,%edi,4), %eax
+	call nest
+	incl %edi
+	jmp 3b
+6:	xorl %ecx, %ecx
+7:	movl $0, ucnt(,%ecx,4)
+	incl %ecx
+	cmpl $32, %ecx
+	jb 7b
+	xorl %edi, %edi			# weighted counts
+8:	cmpl nlead, %edi
+	jae 12f
+	movl %edi, %eax
+	call bwalk
+	movl blk_depth(,%edi,4), %ecx
+	cmpl $4, %ecx
+	jbe 9f
+	movl $4, %ecx
+9:	addl %ecx, %ecx
+	movl $1, %esi
+	shll %cl, %esi			# weight
+	xorl %ebx, %ebx
+10:	cmpl bw_n, %ebx
+	jae 11f
+	movl bw_use(,%ebx,4), %edx
+	orl bw_def(,%ebx,4), %edx
+	andl $-2, %edx
+13:	bsfl %edx, %ecx
+	jz 14f
+	btrl %ecx, %edx
+	addl %esi, ucnt(,%ecx,4)
+	jmp 13b
+14:	incl %ebx
+	jmp 10b
+11:	incl %edi
+	jmp 8b
+12:	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+# nest(eax=successor of block edi) -- a back edge nests blocks eax..edi
+nest:
+	testl %eax, %eax
+	js 2f
+	cmpl %edi, %eax
+	ja 2f
+1:	incl blk_depth(,%eax,4)
+	incl %eax
+	cmpl %edi, %eax
+	jbe 1b
+2:	ret
+
 # block_la(eax=leader index) -- live-after set of each instruction
 block_la:
 	pushl %ebx
@@ -1298,6 +1369,43 @@ emit_insn:
 # emit_tpl_insn -- the current instruction's template, cache written back
 # before and a home it writes reloaded after
 emit_tpl_insn:
+	.ifndef TPL_FULL
+	movl c_op, %eax			# no helper call: only what it touches
+	testb $1, 12(%eax)
+	jnz 1f
+	cmpb $OK_NORMAL, 8(%eax)	# branches: the old path needs gpr[] whole
+	jne 1f
+	.ifdef TPL_FPONLY		# debugging: COP1 arithmetic only
+	movl c_insn, %eax
+	shrl $26, %eax
+	cmpl $0x11, %eax
+	jne 1f
+	movl c_insn, %eax
+	testl $0x02000000, %eax
+	jz 1f
+	.endif
+	.ifdef TPL_PLO			# debugging: non-COP1 opcodes [PLO, PHI) only
+	movl c_insn, %eax
+	shrl $26, %eax
+	cmpl $0x11, %eax
+	je 2f
+	cmpl $TPL_PLO, %eax
+	jb 1f
+	cmpl $TPL_PHI, %eax
+	jae 1f
+2:
+	.endif
+	.ifdef TPL_NOFP
+	movl c_insn, %eax
+	shrl $26, %eax
+	cmpl $0x11, %eax
+	je 1f
+	.endif
+	call opt_tpl_before
+	call emit_cur
+	jmp opt_tpl_after
+1:
+	.endif
 	call opt_flush
 	call emit_cur
 	jmp opt_after_tpl
@@ -1608,8 +1716,9 @@ unit_compile:
 	movl work(,%ecx,4), %eax
 	call scan
 	jmp 3b
-4:	call opt_pick_homes
-	call unit_liveness
+4:	call unit_liveness
+	call unit_weights
+	call opt_pick_homes
 	movl nlead, %eax		# emission
 	movl %eax, nlbl
 	movl $0, nfx
@@ -1649,6 +1758,8 @@ unit_compile:
 8:	xorl %ebx, %ebx			# entry stubs (cold): header word, jmp body
 15:	cmpl nlead, %ebx
 	jae 16f
+	movl blk_in(,%ebx,4), %eax	# homes live there are loaded
+	movl %eax, ent_live
 	movl lead(,%ebx,4), %eax
 	movl lbl_code(,%ebx,4), %edx
 	call opt_entry

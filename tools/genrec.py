@@ -365,6 +365,7 @@ def main():
            '\t.include "rec_kinds.inc"', '\t.section .rodata', '\t.balign 4']
     total = 0
     helpers = set()
+    calls = set()      # template labels that call a core helper
     for label, sec, _ in units:
         data, relocs = elf.section(sec)
         if len(data) > 0xFFFF:
@@ -391,6 +392,7 @@ def main():
                 inline[off] = nm
             elif typ == R_386_PC32:
                 helpers.add(nm)                 # call helper -> call its thunk
+                calls.add(label)
                 patches.append((off, 0, 4, 'th_' + nm))
             else:
                 die(f'{label}: narrow relocation against core symbol {nm}')
@@ -419,7 +421,9 @@ def main():
         total += len(data)
 
     # 3. variant tables, alternates, op descriptors
-    #    op_tab entry (16 bytes): .long vtab, alts; .byte kind, dest, target, nalts; .long 0
+    #    op_tab entry (16 bytes): .long vtab, alts; .byte kind, dest, target, nalts;
+    #    .long flags (bit 0: some variant calls a core helper, i.e. may raise
+    #    an exception or read guest state behind the template)
     ops_sorted = sorted(ops, key=lambda e: e['name'] != 'RESERVED')
     if ops_sorted[0]['name'] != 'RESERVED':
         die('spec needs a RESERVED op')
@@ -437,9 +441,11 @@ def main():
     for e in ops_sorted:
         s = sym(e['name'])
         alts = f'alts_{s}' if e['alts'] else '0'
+        labels = set(e['vt']) | {l for a in e['alts'] for l in a['vt']}
+        flags = 1 if labels & calls else 0
         out.append(f'\t.long vt_{s}, {alts}\n\t.byte {OPKINDS[e["kind"]]}, '
                    f'{DESTS[e["dest"]]}, {TARGETS[e["target"]]}, {len(e["alts"])}\n'
-                   f'\t.long 0')
+                   f'\t.long {flags}')
     out.append(f'\t.set OP_COUNT, {len(ops_sorted)}')
 
     # 4. decoder tables
