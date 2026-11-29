@@ -183,17 +183,30 @@ hle_sigs:
 	.long 0xe6000000, 0xe6060000, 0xe6180000, 0x8fbf0000, 0x8fb00000
 	.long 0xd7be0000, 0xd7bc0000, 0xd7ba0000, 0xd7b80000, 0xd7b60000
 	.long 0xd7b40000, 0x03e00008, 0x27bd0000
+	.long 0x8000000F	# guNormalize (PM / MP3), masked
+	.long 21	# words
+	.long 0xc4840000, 0xc4a60000, 0xc4c80000, 0x46042282, 0x3c080000
+	.long 0x46063402, 0x46105480, 0x46084402, 0x46128280, 0x44889000
+	.long 0x46005404, 0x46109283, 0x460a2402, 0x00000000, 0x460a3482
+	.long 0x00000000, 0x460a4102, 0xe4900000, 0xe4b20000, 0x03e00008
+	.long 0xe4c40000
+	.long 0x80000010	# guMtxIdentF (PM / MP3), masked
+	.long 18	# words
+	.long 0x3c080000, 0xac880000, 0xac800000, 0xac800000, 0xac800000
+	.long 0xac800000, 0xac880000, 0xac800000, 0xac800000, 0xac800000
+	.long 0xac800000, 0xac880000, 0xac800000, 0xac800000, 0xac800000
+	.long 0xac800000, 0x03e00008, 0xac880000
 	.long 0
 	.globl hle_fn
 hle_fn:	.long 0, 0, hle_bzero, hle_bcopy, os_dispatch, os_yield, hle_yay0, os_exc	# by kind
 	.long hle_v2p, hle_sendmesg, hle_recvmesg, hle_mtxcatf, hle_mtxf2l
-	.long hle_setintmask, hle_rotatef
+	.long hle_setintmask, hle_rotatef, hle_normalize, hle_identf
 	.globl hle_cyc
 hle_cyc:	.long 8, 8, 8, 8, 100, 170, 8, 110	# cycles charged per kind
-	.long 14, 70, 70, 300, 180, 40, 260
+	.long 14, 70, 70, 300, 180, 40, 260, 40, 20
 	.globl hle_host
 hle_host:	.long 0, 0, 40, 60, 500, 700, 40, 450	# host instructions a call costs
-	.long 12, 50, 50, 220, 140, 60, 120
+	.long 12, 50, 50, 220, 140, 60, 120, 40, 20
 	.globl hle_epc_kinds
 hle_epc_kinds:	.long (1 << 9) | (1 << 10) | (1 << 13)	# store hle_epc, may return 2
 					# (estimates; for the profile ratio)
@@ -2017,6 +2030,76 @@ hle_rotatef:
 	ROTO rot_y, rot_z, rot_x, 36, 24	# [2][1] = bc - xs, [1][2] = bc + xs
 	ROTO rot_z, rot_x, rot_y, 8, 32		# [0][2] = ca - ys, [2][0] = ca + ys
 	ROTO rot_x, rot_y, rot_z, 16, 4		# [1][0] = ab - zs, [0][1] = ab + zs
+	movl $1, %eax
+	popl %edi
+	ret
+8:	xorl %eax, %eax
+	popl %edi
+	ret
+
+# hle_normalize -- guNormalize(a0 = &x, a1 = &y, a2 = &z): each times
+# 1 / |v| (x87 precision, stored as singles)
+hle_normalize:
+	pushl %esi
+	pushl %edi
+	movl gpr+4*8, %eax
+	movl $4, %ecx
+	call rd_range
+	jc 8f
+	leal rdram(%eax), %esi
+	movl gpr+5*8, %eax
+	movl $4, %ecx
+	call rd_range
+	jc 8f
+	leal rdram(%eax), %edi
+	movl gpr+6*8, %eax
+	movl $4, %ecx
+	call rd_range
+	jc 8f
+	leal rdram(%eax), %edx
+	flds (%esi)
+	fmul %st(0), %st
+	flds (%edi)
+	fmul %st(0), %st
+	faddp
+	flds (%edx)
+	fmul %st(0), %st
+	faddp
+	fsqrt
+	fld1
+	fdiv %st(1), %st		# 1 / |v|
+	fstp %st(1)
+	flds (%esi)
+	fmul %st(1), %st
+	fstps (%esi)
+	flds (%edi)
+	fmul %st(1), %st
+	fstps (%edi)
+	fmuls (%edx)
+	fstps (%edx)
+	movl $1, %eax
+	jmp 9f
+8:	xorl %eax, %eax
+9:	popl %edi
+	popl %esi
+	ret
+
+# hle_identf -- guMtxIdentF(a0 = mf): the 4x4 identity (exact)
+hle_identf:
+	pushl %edi
+	movl gpr+4*8, %eax
+	movl $64, %ecx
+	call rd_range
+	jc 8f
+	leal rdram(%eax), %edi
+	xorl %eax, %eax
+	movl $16, %ecx
+	rep stosl
+	movl rot_one, %eax
+	movl %eax, -64(%edi)
+	movl %eax, -44(%edi)
+	movl %eax, -24(%edi)
+	movl %eax, -4(%edi)
 	movl $1, %eax
 	popl %edi
 	ret
