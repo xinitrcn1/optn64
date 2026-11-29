@@ -335,6 +335,8 @@ a_mixer:
 1:	movl %esi, %eax
 	SPTR %eax
 	movswl (%eax), %eax
+	testl %eax, %eax		# a zero sample adds nothing
+	jz 2f
 	imull %ebp, %eax
 	sarl $15, %eax
 	movl %edi, %edx
@@ -343,7 +345,7 @@ a_mixer:
 	addl %ebx, %eax
 	CLAMP16
 	movw %ax, (%edx)
-	incl %esi
+2:	incl %esi
 	incl %edi
 	decl %ecx
 	jnz 1b
@@ -481,9 +483,12 @@ resample_run:
 	leal \i(%esi), %eax
 	SPTR %eax
 	movswl (%eax), %eax
+	testl %eax, %eax		# (a zero sample adds nothing)
+	jz .Lrz\i
 	movswl \i*2(%ebx), %ecx
 	imull %ecx, %eax
 	addl %eax, %edx
+.Lrz\i:
 	.endr
 	movl %edx, %eax
 	sarl $15, %eax
@@ -765,15 +770,19 @@ ad_half:
 	movl %eax, ah_l1
 	movl %edx, ah_l2
 	xorl %ecx, %ecx			# acc[i] = src[i] << 11 + book1[i]*l1
-1:	movswl (%esi,%ecx,2), %ebp	#   + book2[i]*l2
+1:	movswl (%esi,%ecx,2), %ebp	#   + book2[i]*l2 (l = 0: nothing)
 	shll $11, %ebp
+	cmpl $0, ah_l1
+	je 2f
 	movswl (%ebx,%ecx,2), %eax
 	imull ah_l1, %eax
 	addl %eax, %ebp
+2:	cmpl $0, ah_l2
+	je 2f
 	movswl 16(%ebx,%ecx,2), %eax
 	imull ah_l2, %eax
 	addl %eax, %ebp
-	movl %ebp, ah_acc(,%ecx,4)
+2:	movl %ebp, ah_acc(,%ecx,4)
 	incl %ecx
 	cmpl $8, %ecx
 	jb 1b
@@ -974,14 +983,17 @@ a_envmix:
 	movl em_step, %eax		# both ramps done: the values (and the
 	orl em_step+4, %eax		# gains) stay as they are to the end
 	jz .Lem_flat
-	EMGAINS
 	leal MAIN/2(%ebp), %eax		# input sample
 	SPTR %eax
 	movswl (%eax), %esi
+	testl %esi, %esi		# zero: adds nothing (the gains are only
+	jz .Lem_z			# used here)
+	EMGAINS
 	EMIXNZ DRY_L/2, em_gain
 	EMIXNZ DRY_R/2, em_gain+4
 	EMIXNZ WET_L/2, em_gain+8
 	EMIXNZ WET_R/2, em_gain+12
+.Lem_z:
 	incl %ebp
 	cmpl $COUNT/2, %ebp
 	jb .Lem
@@ -994,11 +1006,13 @@ a_envmix:
 1:	leal MAIN/2(%ebp), %eax		# input sample
 	SPTR %eax
 	movswl (%eax), %esi
+	testl %esi, %esi
+	jz 2f
 	EMIXNZ DRY_L/2, em_gain
 	EMIXNZ DRY_R/2, em_gain+4
 	EMIXNZ WET_L/2, em_gain+8
 	EMIXNZ WET_R/2, em_gain+12
-	incl %ebp
+2:	incl %ebp
 	cmpl $COUNT/2, %ebp
 	jb 1b
 .Lem_save:
