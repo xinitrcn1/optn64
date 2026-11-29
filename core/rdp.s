@@ -292,6 +292,8 @@ rc_loadblock:
 	pushl %edx			# 4(%esp): w1, later dxt
 	pushl %eax			# (%esp): w0
 	call set_rect
+	cmpl $3, timg_size
+	je .Lblock32
 	movl (%esp), %eax
 	movl %eax, %esi			# source = timg + (ult*w + uls) << size >> 1
 	andl $0xFFF, %esi		# ult
@@ -345,6 +347,60 @@ rc_loadblock:
 	popl %ebx
 	jmp dirty
 
+# 32-bit LOADBLOCK: texel i (R,G,B,A) goes to the split TMEM layout,
+# RG at tmem + 2i, BA at 0x800 + tmem + 2i; odd lines (by dxt per 64-bit
+# word of a half) are word-swapped.
+.Lblock32:
+	movl (%esp), %eax
+	movl %eax, %esi			# source texel index = ult*w + uls
+	andl $0xFFF, %esi
+	imull timg_w, %esi
+	movl %eax, %ebx
+	shrl $12, %ebx
+	andl $0xFFF, %ebx
+	addl %ebx, %esi
+	shll $2, %esi
+	addl timg_addr, %esi
+	movl 4(%esp), %ebp		# texels = lrs - uls + 1
+	shrl $12, %ebp
+	andl $0xFFF, %ebp
+	subl %ebx, %ebp
+	incl %ebp
+	andl $0xFFF, 4(%esp)		# dxt
+	movl 8(%esp), %ecx
+	movl T_TMEM(%ecx), %edi
+	xorl %ebx, %ebx			# texel index
+1:	cmpl %ebp, %ebx
+	jae 9b
+	movl %ebx, %eax			# line of this half-word: ((i/4) * dxt) >> 11
+	shrl $2, %eax
+	imull 4(%esp), %eax
+	shrl $11, %eax
+	andl $1, %eax
+	shll $2, %eax
+	leal (%edi,%ebx,2), %ecx
+	xorl %eax, %ecx
+	movl %esi, %eax
+	andl $RDRAM_MASK & ~3, %eax
+	movl rdram(%eax), %eax		# R<<24 | G<<16 | B<<8 | A
+	call put32
+	addl $4, %esi
+	incl %ebx
+	jmp 1b
+
+# put32(ecx=low-half byte offset, eax=texel) -- split RG / BA store
+put32:
+	andl $0x7FE, %ecx
+	roll $8, %eax			# G B A R
+	movb %al, tmem(%ecx)		# R
+	roll $8, %eax			# B A R G
+	movb %al, tmem+1(%ecx)		# G
+	roll $8, %eax			# A R G B
+	movb %al, tmem+0x800(%ecx)	# B
+	roll $8, %eax			# R G B A
+	movb %al, tmem+0x801(%ecx)	# A
+	ret
+
 # LOADTILE: rectangle [uls..lrs] x [ult..lrt] of TIMG into TMEM rows of
 # tile.line bytes; odd rows word-swapped.
 rc_loadtile:
@@ -391,6 +447,8 @@ rc_loadtile:
 	movl %edi, %eax
 	andl $1, %eax
 	shll $2, %eax			# odd row: swap 32-bit words
+	cmpl $3, timg_size
+	je .Lrow32
 	xorl %ecx, %ecx
 2:	cmpl 4(%esp), %ecx
 	jae 3f
@@ -411,6 +469,29 @@ rc_loadtile:
 	incl %edi
 	decl (%esp)
 	jmp 1b
+.Lrow32:				# 32-bit: texel s -> RG at row + 2s, BA in the high half
+	pushl %ebx
+	movl %edx, %ebx			# row base in the low half
+	xorl %ecx, %ecx			# byte index in the source row
+4:	cmpl 8(%esp), %ecx
+	jae 5f
+	pushl %ecx
+	pushl %eax
+	movl %ecx, %edx			# tmem offset = row + (byte/4)*2, swapped
+	shrl $1, %edx
+	addl %ebx, %edx
+	xorl %eax, %edx
+	leal (%esi,%ecx), %eax
+	andl $RDRAM_MASK & ~3, %eax
+	movl rdram(%eax), %eax
+	movl %edx, %ecx
+	call put32
+	popl %eax
+	popl %ecx
+	addl $4, %ecx
+	jmp 4b
+5:	popl %ebx
+	jmp 3b
 9:	addl $8, %esp
 	popl %ebp
 	popl %edi
