@@ -55,7 +55,6 @@ pix_zi:		.space 4		# index into zbuf
 pix_z:		.space 4
 pix_s:		.space 4		# 16.16 texels
 pix_t:		.space 4
-cc_tmp:		.space 4
 mem_c:		.space 4
 
 	.text
@@ -64,6 +63,7 @@ mem_c:		.space 4
 
 	.globl raster_init
 raster_init:
+	call bl_recip_init
 	pushl %ebx
 	xorl %ebx, %ebx
 1:	movl %ebx, %eax			# r
@@ -323,17 +323,23 @@ texel:
 	movl %ecx, %esi
 	movzbl T_CMS(%esi), %ebx
 	movzbl T_MASKS(%esi), %edi
-	pushl T_CLAMPS(%esi)
+	movl T_CLAMPS(%esi), %ecx
 	call wrap
-	popl %ebx			# discard
 	xchgl %eax, %edx
 	movzbl T_CMT(%esi), %ebx
 	movzbl T_MASKT(%esi), %edi
-	pushl T_CLAMPT(%esi)
+	movl T_CLAMPT(%esi), %ecx
 	call wrap
-	popl %ebx
 	xchgl %eax, %edx		# eax = s, edx = t
-	movl %edx, %ebx			# row address
+	jmp .Ltraw
+
+# texel_raw(ecx=tile, eax=s, edx=t already wrapped) -> eax = R,G,B,A
+texel_raw:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	movl %ecx, %esi
+.Ltraw:	movl %edx, %ebx			# row address
 	imull T_LINE(%esi), %ebx
 	addl T_TMEM(%esi), %ebx
 	andl $1, %edx			# odd rows: 32-bit words swapped
@@ -406,8 +412,9 @@ texel:
 	addl $0x800, %ecx
 	andl $0xFFF, %ecx
 	movzbl tmem(%ecx), %eax
+	movzbl tmem+1(%ecx), %edx
 	shll $8, %eax
-	movb tmem+1(%ecx), %al
+	orl %edx, %eax
 	cmpl $3, pp_tlut
 	je .Lia16
 	movl rgba16_lut(,%eax,4), %eax
@@ -416,8 +423,9 @@ texel:
 	xorl %edx, %ecx
 	andl $0xFFF, %ecx
 	movzbl tmem(%ecx), %eax
+	movzbl tmem+1(%ecx), %edx
 	shll $8, %eax
-	movb tmem+1(%ecx), %al
+	orl %edx, %eax
 	cmpb $3, T_FMT(%esi)
 	je .Lia16
 	movl rgba16_lut(,%eax,4), %eax
@@ -447,7 +455,12 @@ texel:
 	popl %ebx
 	ret
 
-# wrap(eax=coord, ebx=cm, edi=mask, [esp+4]=clamp limit) -> eax
+# wrap(eax=coord, ebx=cm, edi=mask, ecx=clamp limit) -> eax (only eax
+# changes)
+	.section .rodata
+wrap_mask:	.long 0, 1, 3, 7, 0xF, 0x1F, 0x3F, 0x7F, 0xFF, 0x1FF, 0x3FF
+	.long 0x7FF, 0xFFF, 0x1FFF, 0x3FFF, 0x7FFF
+	.text
 wrap:
 	testl $2, %ebx
 	jnz 1f
@@ -456,9 +469,8 @@ wrap:
 1:	testl %eax, %eax		# clamp to [0, limit]
 	jns 2f
 	xorl %eax, %eax
-2:	cmpl 4(%esp), %eax
-	jle 3f
-	movl 4(%esp), %eax
+2:	cmpl %ecx, %eax
+	cmovgl %ecx, %eax
 3:	testl %edi, %edi
 	jz 5f
 	testl $1, %ebx			# mirror on odd repeats
@@ -466,11 +478,7 @@ wrap:
 	btl %edi, %eax
 	jnc 4f
 	notl %eax
-4:	movl %edi, %ecx
-	movl $1, %ebx
-	shll %cl, %ebx
-	decl %ebx
-	andl %ebx, %eax
+4:	andl wrap_mask(,%edi,4), %eax
 5:	ret
 
 # shiftc(eax=coord 16.16, ecx=shift) -> shifted coord
@@ -483,6 +491,27 @@ shiftc:
 	addl $16, %ecx
 	shll %cl, %eax
 	ret
+
+# TSCH -- one channel of the 3-point mix (see .Lmix); shifts the colours on
+	.macro TSCH
+	movzbl %bl, %esi
+	movzbl %cl, %eax
+	subl %esi, %eax
+	imull ts_wp, %eax
+	movl %eax, %edi
+	movzbl %dl, %eax
+	subl %esi, %eax
+	imull ts_wq, %eax
+	addl %edi, %eax
+	sarl $5, %eax
+	addl %esi, %eax
+	shll $24, %eax
+	shrl $8, %ebp
+	orl %eax, %ebp
+	shrl $8, %ebx
+	shrl $8, %ecx
+	shrl $8, %edx
+	.endm
 
 # tex_sample(ecx=tile, eax=s, edx=t 16.16) -> eax = R,G,B,A
 	.bss
@@ -521,28 +550,55 @@ tex_sample:
 	ret
 
 # N64 3-point filter: the triangle of texels nearer the sample point.
+# The four coordinates are wrapped once (each wraps on its own).
+	.bss
+ts_ws:		.space 8		# wrapped s0, s0 + 1
+ts_wt:		.space 8		# wrapped t0, t0 + 1
+ts_wp:		.space 4		# weights of P, Q
+ts_wq:		.space 4
+	.text
 .Lbilerp:
 	pushl %esi
 	pushl %edi
-	movl ts_s, %esi
-	sarl $16, %esi			# s0
-	movl ts_t, %edi
-	sarl $16, %edi			# t0
-	movl %esi, %eax
-	movl %edi, %edx
-	movl ts_tile, %ecx
-	call texel
-	movl %eax, ts_c			# c00
-	leal 1(%esi), %eax
-	movl %edi, %edx
-	movl ts_tile, %ecx
-	call texel
-	movl %eax, ts_c+4		# c10
-	movl %esi, %eax
-	leal 1(%edi), %edx
-	movl ts_tile, %ecx
-	call texel
-	movl %eax, ts_c+8		# c01
+	pushl %ebp
+	movl ts_tile, %esi
+	movzbl T_CMS(%esi), %ebx
+	movzbl T_MASKS(%esi), %edi
+	movl T_CLAMPS(%esi), %ecx
+	movl ts_s, %ebp
+	sarl $16, %ebp
+	movl %ebp, %eax
+	call wrap
+	movl %eax, ts_ws
+	leal 1(%ebp), %eax
+	call wrap
+	movl %eax, ts_ws+4
+	movzbl T_CMT(%esi), %ebx
+	movzbl T_MASKT(%esi), %edi
+	movl T_CLAMPT(%esi), %ecx
+	movl ts_t, %ebp
+	sarl $16, %ebp
+	movl %ebp, %eax
+	call wrap
+	movl %eax, ts_wt
+	leal 1(%ebp), %eax
+	call wrap
+	movl %eax, ts_wt+4
+	movl ts_ws, %eax		# c00
+	movl ts_wt, %edx
+	movl %esi, %ecx
+	call texel_raw
+	movl %eax, ts_c
+	movl ts_ws+4, %eax		# c10
+	movl ts_wt, %edx
+	movl %esi, %ecx
+	call texel_raw
+	movl %eax, ts_c+4
+	movl ts_ws, %eax		# c01
+	movl ts_wt+4, %edx
+	movl %esi, %ecx
+	call texel_raw
+	movl %eax, ts_c+8
 	movl ts_s, %ebx
 	shrl $11, %ebx
 	andl $31, %ebx			# fs
@@ -552,53 +608,33 @@ tex_sample:
 	leal (%ebx,%ecx), %eax
 	cmpl $32, %eax
 	jae .Lupper
-	# c00 + (c10 - c00) * fs + (c01 - c00) * ft
-	movl $ts_c, %esi		# base c00
-	movl $ts_c+4, %edi
-	movl $ts_c+8, %edx
+	movl %ebx, ts_wp		# c00 + (c10 - c00)*fs + (c01 - c00)*ft
+	movl %ecx, ts_wq
+	movl ts_c, %ebx
+	movl ts_c+4, %ecx
+	movl ts_c+8, %edx
 	jmp .Lmix
-.Lupper:
-	pushl %ebx
-	pushl %ecx
-	leal 1(%esi), %eax
-	leal 1(%edi), %edx
-	movl ts_tile, %ecx
-	call texel
-	movl %eax, ts_c+12		# c11
-	popl %ecx
-	popl %ebx
-	negl %ebx			# 32 - fs, 32 - ft; base c11
+.Lupper:				# c11 + (c01 - c11)*(32-fs) + (c10 - c11)*(32-ft)
+	negl %ebx
 	addl $32, %ebx
+	movl %ebx, ts_wp
 	negl %ecx
 	addl $32, %ecx
-	xchgl %ebx, %ecx		# (c01 - c11)*(32-fs) + (c10 - c11)*(32-ft)
-	movl $ts_c+12, %esi
-	movl $ts_c+4, %edi		# weighted by ebx = 32-ft
-	movl $ts_c+8, %edx		# weighted by ecx = 32-fs
-	xchgl %ebx, %ecx
-	xchgl %edi, %edx
-.Lmix:	# result = base + (P - base)*ebx/32 + (Q - base)*ecx/32, P=(edi) Q=(edx)
-	pushl %ebp
-	xorl %ebp, %ebp			# channel
-	subl $4, %esp
-1:	movzbl (%esi,%ebp), %eax
-	pushl %eax
-	movzbl (%edi,%ebp), %eax
-	subl (%esp), %eax
-	imull %ebx, %eax
-	pushl %eax
-	movzbl (%edx,%ebp), %eax
-	subl 4(%esp), %eax
-	imull %ecx, %eax
-	addl (%esp), %eax
-	sarl $5, %eax
-	addl 4(%esp), %eax
-	addl $8, %esp
-	movb %al, (%esp,%ebp)
-	incl %ebp
-	cmpl $4, %ebp
-	jb 1b
-	popl %eax
+	movl %ecx, ts_wq
+	movl ts_ws+4, %eax
+	movl ts_wt+4, %edx
+	movl %esi, %ecx
+	call texel_raw
+	movl %eax, %ebx
+	movl ts_c+8, %ecx
+	movl ts_c+4, %edx
+.Lmix:	# per channel: base + ((P - base)*wp + (Q - base)*wq) >> 5; base %ebx,
+	# P %ecx, Q %edx; the result gathers in %ebp from the top
+	TSCH
+	TSCH
+	TSCH
+	TSCH
+	movl %ebp, %eax
 	popl %ebp
 	popl %edi
 	popl %esi
@@ -607,7 +643,8 @@ tex_sample:
 
 # ------------------------------------------------------------------ combiner
 
-# cc_eval(esi=&pp_cc[8 pointers]) -- COMB = (A-B)*C+D per channel
+# cc_eval(esi=&pp_cc[8 pointers]) -- COMB = (A-B)*C+D per channel, clamped
+# to 0..255 (cmov); the channels gather in %edi, alpha first.
 	.macro CCCH ch, off
 	movl \off(%esi), %eax
 	movzbl \ch(%eax), %eax
@@ -623,33 +660,59 @@ tex_sample:
 	sarl $8, %eax
 	movl \off+12(%esi), %edx
 	movzbl \ch(%edx), %edx
+	movl $0, %ecx
 	addl %edx, %eax
-	jns 1f
-	xorl %eax, %eax
-1:	cmpl $255, %eax
-	jbe 2f
-	movl $255, %eax
-2:	movb %al, cc_tmp+\ch
+	cmovsl %ecx, %eax
+	movl $255, %ecx
+	cmpl %ecx, %eax
+	cmoval %ecx, %eax
 	.endm
 
 cc_eval:
-	CCCH 0, 0
-	CCCH 1, 0
-	CCCH 2, 0
+	pushl %edi
 	CCCH 3, 16
-	movl cc_tmp, %eax
-	movl %eax, px+S_COMB*4
-	shrl $24, %eax
-	imull $0x01010101, %eax
-	movl %eax, px+S_CMBA*4
+	movl %eax, %edi
+	CCCH 2, 0
+	shll $8, %edi
+	orl %eax, %edi
+	CCCH 1, 0
+	shll $8, %edi
+	orl %eax, %edi
+	CCCH 0, 0
+	shll $8, %edi
+	orl %eax, %edi
+	movl %edi, px+S_COMB*4		# (after all reads: cycle 2 may read
+	shrl $24, %edi			# cycle 1's COMB / CMBA)
+	imull $0x01010101, %edi
+	movl %edi, px+S_CMBA*4
+	popl %edi
 	ret
 
 # ------------------------------------------------------------------ blender
 
+# BLCH sh -- %ecx = (P.ch * a + M.ch * b) / d for the channel at bit sh
+# (P in %ebx, M in %edi, m in %ebp)
+	.macro BLCH sh
+	movl %ebx, %eax
+	.if \sh
+	shrl $\sh, %eax
+	.endif
+	movzbl %al, %ecx
+	imull bl_a, %ecx
+	movl %edi, %eax
+	.if \sh
+	shrl $\sh, %eax
+	.endif
+	movzbl %al, %eax
+	imull bl_b, %eax
+	addl %ecx, %eax
+	mull %ebp
+	movl %edx, %ecx
+	.endm
+
 # blend(esi=&pp_bl cycle, eax=input colour) -> eax
 	.bss
 bl_in:	.space 4
-bl_out:	.space 4
 	.text
 blend:
 	pushl %ebx
@@ -690,52 +753,59 @@ blend:
 	movl $255, %edx
 	jmp 8f
 7:	xorl %edx, %edx
-8:	leal (%ecx,%edx), %eax		# a + b
-	testl %eax, %eax
-	jnz 9f
-	movl %ebx, %eax			# nothing weighted: P
-	jmp .Lbldone
-9:	pushl %ebp
-	pushl %eax			# (%esp) = a+b
-	xorl %ebp, %ebp
-10:	pushl %edx
-	movl %ebx, %eax
-	pushl %ecx
-	movl %ebp, %ecx
-	shll $3, %ecx
-	shrl %cl, %eax
-	andl $0xFF, %eax
-	popl %ecx
-	imull %ecx, %eax		# P*a
-	pushl %eax
-	movl %edi, %eax
-	pushl %ecx
-	movl %ebp, %ecx
-	shll $3, %ecx
-	shrl %cl, %eax
-	andl $0xFF, %eax
-	popl %ecx
-	imull 4(%esp), %eax		# M*b
-	addl (%esp), %eax
-	addl $4, %esp
-	xorl %edx, %edx
-	divl 4(%esp)
-	popl %edx
-	movb %al, bl_out(%ebp)
-	incl %ebp
-	cmpl $3, %ebp
-	jb 10b
-	popl %eax
+8:	leal (%ecx,%edx), %eax		# d = a + b
+	cmpl $1, %eax
+	jbe 20f
+	pushl %esi
+	pushl %ebp
+	movl %ecx, bl_a
+	movl %edx, bl_b
+	movl bl_recip(,%eax,4), %ebp	# (x * m) >> 32 = x / d exactly
+	BLCH 16				# channels 2, 1, 0 into %esi
+	movl %ecx, %esi
+	BLCH 8
+	shll $8, %esi
+	orl %ecx, %esi
+	BLCH 0
+	shll $8, %esi
+	orl %ecx, %esi
+	movl bl_in, %eax		# alpha passes through
+	andl $0xFF000000, %eax
+	orl %esi, %eax
 	popl %ebp
-	movl bl_out, %eax
-	andl $0x00FFFFFF, %eax
-	movl bl_in, %ecx		# alpha passes through
+	popl %esi
+	jmp .Lbldone
+20:	movl %ebx, %eax			# d = 0: P whole
+	jb .Lbldone
+	testl %ecx, %ecx		# d = 1: P (a = 1) or M (b = 1), input alpha
+	jnz 21f
+	movl %edi, %eax
+21:	andl $0x00FFFFFF, %eax
+	movl bl_in, %ecx
 	andl $0xFF000000, %ecx
 	orl %ecx, %eax
 .Lbldone:
 	popl %edi
 	popl %ebx
 	ret
+
+# bl_recip_init -- bl_recip[d] = floor(2^32 / d) + 1, d = 2..510
+bl_recip_init:
+	movl $2, %ecx
+1:	movl $1, %edx
+	xorl %eax, %eax
+	divl %ecx
+	incl %eax
+	movl %eax, bl_recip(,%ecx,4)
+	incl %ecx
+	cmpl $511, %ecx
+	jb 1b
+	ret
+	.bss
+bl_a:		.space 4
+bl_b:		.space 4
+bl_recip:	.space 511*4
+	.text
 
 # bl_color(eax=selector) -> eax = colour (0 input, 1 memory, 2 blend, 3 fog)
 bl_color:
