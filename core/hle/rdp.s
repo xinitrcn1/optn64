@@ -44,6 +44,8 @@ timg_w:		.space 4
 rdp_half1:	.space 4		# texture rectangle s/t and ds/dt words
 rdp_half2:	.space 4
 pp_dirty:	.space 4		# pixel pipeline must be re-derived
+	.globl tmem_gen
+tmem_gen:	.space 4		# TMEM loads so far (raster.s's palette)
 	.globl fog_c, blend_c, timg_addr
 
 	.text
@@ -284,6 +286,7 @@ rc_tilesize:
 # tile.tmem; every 64-bit word w is on line (w*dxt)>>11, odd lines swapped.
 rc_loadblock:
 	call *rk_tload			# raster kernel: TMEM about to load from TIMG
+	incl tmem_gen
 	pushl %ebx
 	pushl %esi
 	pushl %edi
@@ -430,6 +433,7 @@ put32:
 # tile.line bytes; odd rows word-swapped.
 rc_loadtile:
 	call *rk_tload
+	incl tmem_gen
 	TILEPTR %edx
 	pushl %ebx
 	pushl %esi
@@ -554,6 +558,7 @@ rc_loadtile:
 # entry per 64-bit word (the hardware quadruples them; we keep the first).
 rc_loadtlut:
 	call *rk_tload
+	incl tmem_gen
 	TILEPTR %edx
 	pushl %ebx
 	pushl %esi

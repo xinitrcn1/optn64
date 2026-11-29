@@ -746,15 +746,60 @@ tp_prep:
 	jmp 3f
 2:	cmpl $2, %eax
 	jne 3f
-	orl $1, %ecx
+	movl $1, %eax			# CI: by an RGBA16 TLUT, or IA16
 	cmpl $3, pp_tlut
-	jne 3f
-	orl $2, %ecx
+	jne 4f
+	movl $2, %eax
+4:	orl %eax, %ecx
+	call pal_check			# the decoded palette
 3:	movl tp_dec_tab(,%ecx,4), %eax
 	movl %eax, TP_DEC(%edi)
 	movl tp_raw_tab(,%ecx,4), %eax
 	movl %eax, TP_RAW(%edi)
 	popl %esi
+	popl %ebx
+	ret
+
+# The TLUT decoded (256 entries at 0x800 + i*8, RGBA16 or IA16 by pp_tlut)
+# into pal_tab, again only after a TMEM load (tmem_gen) or a mode change:
+# CI texels are then one 1 KiB table read instead of two TMEM bytes and
+# a read of the 256 KiB rgba16_lut.
+	.bss
+	.balign 4
+pal_tab:	.space 256*4
+pal_gen:	.space 4
+pal_mode:	.space 4		# pp_tlut it was decoded for, + 1
+	.text
+pal_check:				# (keeps ecx, edx, esi, edi)
+	movl pp_tlut, %eax
+	incl %eax
+	cmpl pal_mode, %eax
+	jne 1f
+	movl tmem_gen, %eax
+	cmpl pal_gen, %eax
+	jne 1f
+	ret
+1:	pushl %ebx
+	pushl %ecx
+	pushl %edx
+	movl pp_tlut, %eax
+	incl %eax
+	movl %eax, pal_mode
+	movl tmem_gen, %eax
+	movl %eax, pal_gen
+	xorl %ebx, %ebx
+2:	movl %ebx, %ecx
+	cmpl $4, pal_mode		# pp_tlut 3: IA16
+	je 3f
+	call tlut_rgba
+	jmp 4f
+3:	call tlut_ia
+4:	movl %eax, pal_tab(,%ebx,4)
+	incl %ebx
+	cmpl $256, %ebx
+	jb 2b
+	popl %edx
+	popl %ecx
 	popl %ebx
 	ret
 
@@ -1049,12 +1094,11 @@ dec_ia4:
 1:	andl $15, %ecx
 	movl ia4_tab(,%ecx,4), %eax
 	ret
-dec_ci4:
-	call ci4_index
-	jmp tlut_rgba
+dec_ci4:				# (either TLUT mode: pal_tab)
 dec_ci4ia:
 	call ci4_index
-	jmp tlut_ia
+	movl pal_tab(,%ecx,4), %eax
+	ret
 ci4_index:				# -> ecx = palette << 4 | index
 	movl %eax, %edx
 	shrl $1, %edx
@@ -1068,9 +1112,12 @@ ci4_index:				# -> ecx = palette << 4 | index
 	orl TP_PAL(%esi), %ecx
 	ret
 dec_ci8:
+dec_ci8ia:
 	addl %eax, %ecx
 	andl $0xFFF, %ecx
 	movzbl tmem(%ecx), %ecx
+	movl pal_tab(,%ecx,4), %eax
+	ret
 tlut_rgba:				# TLUT entry ecx at 0x800 + i*8 (big-endian)
 	movzbl tmem+0x800(,%ecx,8), %eax
 	movzbl tmem+0x801(,%ecx,8), %edx
@@ -1078,10 +1125,6 @@ tlut_rgba:				# TLUT entry ecx at 0x800 + i*8 (big-endian)
 	orl %edx, %eax
 	movl rgba16_lut(,%eax,4), %eax
 	ret
-dec_ci8ia:
-	addl %eax, %ecx
-	andl $0xFFF, %ecx
-	movzbl tmem(%ecx), %ecx
 tlut_ia:
 	movzbl tmem+0x800(,%ecx,8), %eax
 	movzbl tmem+0x801(,%ecx,8), %edx
