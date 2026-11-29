@@ -53,6 +53,10 @@ The core comes in two flavours, both i386 assembly for a Pentium Pro:
 | timing | frame-paced, no per-instruction cycle counting (planned) | cycle counting |
 
 `core/common` holds what both share: platform and IPC (`plat.s`, `link.s`),
-ROM and boot, memory map, RCP registers (`rcp.s`), saves, AI output, and
-for now the CPU dynarec. Each core assembles the common sources itself with
+ROM and boot, memory map, RCP registers (`rcp.s`), saves, AI output, the
+template block recompiler and dispatcher (`cpu.s`) and compiled-code
+tracking (`codetrack.s`). The HLE core adds the speed-only CPU parts in
+`core/hle`: function units (`unit.s`) and the optimizing code generator
+(`opt.s`: register cache, liveness, fused branches, base-register checks),
+plus idle-loop skipping; the LLE core runs the plain per-block recompiler. Each core assembles the common sources itself with
 `--defsym HLE=1` or `LLE=1`, and has its own generated recompiler.

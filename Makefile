@@ -21,8 +21,8 @@ CFLAGS=		-std=c23 -Wall -Wextra -Wpedantic ${SDL_CFLAGS}
 ASFLAGS=
 CORE_LDFLAGS=	-m elf_i386_fbsd -static --no-pie -z noexecstack -T core/common/core.ld
 
-COMMON_SRCS=	main.s plat.s link.s rom.s boot.s mem.s rcp.s cpu.s unit.s opt.s ops.s flash.s eeprom.s ai.s
-HLE_SRCS=	rsp.s rdp.s raster.s gfx.s audio.s jpeg.s
+COMMON_SRCS=	main.s plat.s link.s rom.s boot.s mem.s rcp.s cpu.s codetrack.s ops.s flash.s eeprom.s ai.s
+HLE_SRCS=	unit.s opt.s rsp.s rdp.s raster.s gfx.s audio.s jpeg.s
 LLE_SRCS=	rsp.s
 # until the LLE RDP exists the LLE core draws DP command lists with the HLE one
 LLE_BORROW=	rdp.s raster.s

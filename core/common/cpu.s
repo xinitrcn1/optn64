@@ -255,7 +255,9 @@ timer_fire:
 	.globl cpu_run
 cpu_run:
 	movl $jit, jit_ptr
+	.ifdef HLE
 	call opt_cold_reset
+	.endif
 	call timer_resched
 	call reschedule
 	movl %esp, disp_esp
@@ -290,11 +292,13 @@ cpu_run:
 	jmp .Lloop
 
 .Lcompile:
+	.ifdef HLE
 	leal -0x80000000(%eax), %ecx	# KSEG0 RDRAM: compile the whole function
 	cmpl $RDRAM_SIZE, %ecx
 	jae 1f
 	call unit_entry
 	jmp 2f
+	.endif
 1:	call rec_block			# eax=vaddr edx=phys -> eax=code
 2:	movl %eax, %ecx
 	.ifdef DEBUG
@@ -441,10 +445,12 @@ emit_tpl:
 	jz 6f
 	andl $K_RELFLAG-1, %eax
 	movl fv(,%eax,4), %eax
+	.ifdef HLE
 	cmpl $0x10000, %eax		# a unit label: resolved when the unit is done
 	jae 7f
 	call fixup_add
 	jmp 5f
+	.endif
 7:	addl (%edi), %eax
 	subl %edi, %eax
 	movl %eax, (%edi)
@@ -796,8 +802,13 @@ rec_block:
 	movl %eax, %esi			# esi = vaddr
 	movl %edx, %edi			# edi = phys
 	movl jit_ptr, %eax
+	.ifdef LLE
+	cmpl $0, jit_full		# range registry full (HLE: unit_entry checks)
+	jne 2f
+	.endif
 	cmpl $jit_end - JIT_SLACK, %eax
 	jb 1f
+2:	movl $0, jit_full
 	call jit_flush
 	movl jit_ptr, %eax
 1:	movl %esi, (%eax)		# header: vaddr
@@ -857,7 +868,9 @@ rec_block:
 	jmp .Ldone
 
 .Lbranch:
+	.ifdef HLE
 	# idle loop: "beq r0, r0, ." / "b ." with a nop in the delay slot
+	# burns the rest of the slice (a speed shortcut: HLE core only)
 	cmpl $0x1000FFFF, c_insn
 	jne 1f
 	movl c_pc, %eax
@@ -870,7 +883,9 @@ rec_block:
 	movl $tpl_X_IDLE, %eax
 	call emit_tpl
 	jmp .Ldone
-1:	movl c_op, %eax
+1:
+	.endif
+	movl c_op, %eax
 	pushl %eax			# branch op
 	pushl fv+K_TARGET*4		# its target
 	pushl c_pc			# its address
@@ -933,8 +948,10 @@ jit_flush:
 	pushl %edi
 	DMSG "cpu: code cache flush jit "
 	DHEX jit_ptr
+	.ifdef HLE
 	DMSG " cold "
 	DHEX cold_ptr
+	.endif
 	DMSG " units "
 	DHEX nunits
 	DMSG " full "
@@ -958,7 +975,9 @@ jit_flush:
 	jb 1b
 	call unit_reset
 	movl $jit, jit_ptr
+	.ifdef HLE
 	call opt_cold_reset
+	.endif
 	popl %edi
 	ret
 

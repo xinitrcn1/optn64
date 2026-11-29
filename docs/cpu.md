@@ -81,7 +81,7 @@ first matching alternate, then the variant for the instruction's binding.
 ## Fused sequences
 
 Before decoding an instruction the unit compiler tries `try_fuse`
-(`core/common/unit.s`), which maps common multi-instruction patterns onto single
+(`core/hle/unit.s`), which maps common multi-instruction patterns onto single
 x86 instructions:
 
 | MIPS | x86 |
@@ -101,7 +101,7 @@ constant loads and ~1900 absolute accesses; Mario Party 3 similar.
 ## Function units
 
 `cpu_run` is the dispatcher. On a miss at a KSEG0 RDRAM address it calls
-`unit_entry` (`core/common/unit.s`):
+`unit_entry` (`core/hle/unit.s`):
 
 1. **Discovery.** A worklist walk from the entry collects block leaders:
    branch targets and fall-throughs, return points after `jal`/`jalr`, the
