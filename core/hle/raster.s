@@ -72,6 +72,13 @@ mem_c:		.space 4
 raster_init:
 	call bl_recip_init
 	call cc_tab_init
+	pushl %esi
+	pushl %edi
+	movl $bl_cvgmix, %esi
+	movl $bx_cvg, %edi
+	call bx_build
+	popl %edi
+	popl %esi
 	pushl %ebx
 	xorl %ebx, %ebx
 1:	movl %ebx, %eax			# r
@@ -301,6 +308,12 @@ pp_setup:
 	movl $pp_bl+16, %esi
 	call bl_uses_mem
 1:	movl %ecx, pp_memrd
+	movl $pp_bl, %esi		# the per-pixel form
+	movl $pp_bx, %edi
+	call bx_build
+	movl $pp_bl+16, %esi
+	movl $pp_bx+BX_SZ, %edi
+	call bx_build
 
 	movl pp_tile, %eax		# tile pointers
 	shll $6, %eax
@@ -1284,35 +1297,133 @@ cx_a_copy:
 	movl %edx, %ecx
 	.endm
 
-# blend(esi=&pp_bl cycle, eax=input colour) -> eax
+# blend(esi=&pp_bx cycle, eax=input colour) -> eax
+#
+# pp_setup prepares each cycle's blender (bx_build): the P and M colours'
+# and the A byte's addresses, and the code: with B = 1 - A (the usual
+# alpha and fog blends) the divisor is always 255, so per channel
+# (P - M) * a by quarter squares + 255 * M, divided by 255 as
+# (x + 1 + (x >> 8)) >> 8 (exact for x <= 255 * 255, as the reciprocal
+# multiply was); other B take the general path.
+	.set BX_CODE,	0
+	.set BX_P,	4	# &colour
+	.set BX_M,	8
+	.set BX_A,	12	# &alpha byte
+	.set BX_B,	16	# 0 1-A, 1 memory alpha, 2 one, 3 zero
+	.set BX_SZ,	20
 	.bss
+	.balign 4
 bl_in:	.space 4
+bl_out:	.space 4
+pp_bx:	.space 2*BX_SZ
+bx_cvg:	.space BX_SZ
+	.section .rodata
+	.balign 4
+bx_col:	.long bl_in, mem_c, blend_c, fog_c
+bx_alpha: .long px+S_COMB*4+3, fog_c+3, px+S_SHADE*4+3, px+S_ZERO*4
 	.text
+
+# bx_build(esi=&P A M B, edi=&bx)
+bx_build:
+	movl (%esi), %eax
+	movl bx_col(,%eax,4), %eax
+	movl %eax, BX_P(%edi)
+	movl 8(%esi), %eax
+	movl bx_col(,%eax,4), %eax
+	movl %eax, BX_M(%edi)
+	movl 4(%esi), %eax
+	movl bx_alpha(,%eax,4), %eax
+	movl %eax, BX_A(%edi)
+	movl 12(%esi), %eax
+	movl %eax, BX_B(%edi)
+	movl $bx_inv, BX_CODE(%edi)
+	testl %eax, %eax
+	jz 1f
+	movl $bx_p, BX_CODE(%edi)	# B = 0: d = a, P (whole when a = 0)
+	cmpl $3, %eax
+	je 1f
+	movl $bx_gen, BX_CODE(%edi)
+	cmpl $2, %eax
+	jne 1f
+	cmpl $3, 4(%esi)
+	jne 1f
+	movl $bx_m, BX_CODE(%edi)	# A = 0, B = 1: M * 255 / 255
+1:	ret
+
+bx_m:					# M, input alpha
+	movl BX_M(%esi), %eax
+	movl (%eax), %eax
+	andl $0x00FFFFFF, %eax
+	movl bl_in, %edx
+	andl $0xFF000000, %edx
+	orl %edx, %eax
+	ret
+bx_p:					# a = 0: P whole, else P, input alpha
+	movl BX_P(%esi), %eax
+	movl (%eax), %eax
+	movl BX_A(%esi), %ecx
+	cmpb $0, (%ecx)
+	je 1f
+	andl $0x00FFFFFF, %eax
+	movl bl_in, %edx
+	andl $0xFF000000, %edx
+	orl %edx, %eax
+1:	ret
+
 blend:
+	movl %eax, bl_in
+	jmp *BX_CODE(%esi)
+
+# BXCH ch -- bl_out byte ch = ((P - M) * a + 255 * M) / 255 (P %ebx, M %edi,
+# a %ecx)
+	.macro BXCH ch
+	movzbl \ch(%ebx), %eax
+	movzbl \ch(%edi), %edx
+	subl %edx, %eax
+	leal (%eax,%ecx), %ebp
+	subl %ecx, %eax
+	movl qsq(,%ebp,4), %ebp
+	subl qsq(,%eax,4), %ebp
+	movl %edx, %eax
+	shll $8, %eax
+	subl %edx, %eax
+	addl %eax, %ebp
+	movl %ebp, %eax
+	shrl $8, %eax
+	leal 1(%ebp,%eax), %eax
+	shrl $8, %eax
+	movb %al, bl_out+\ch
+	.endm
+
+bx_inv:
 	pushl %ebx
 	pushl %edi
-	movl %eax, bl_in
-	movl (%esi), %eax		# P
-	call bl_color
-	movl %eax, %ebx
-	movl 8(%esi), %eax		# M
-	call bl_color
-	movl %eax, %edi
-	movl 4(%esi), %eax		# A
-	testl %eax, %eax
-	jne 1f
-	movzbl px+S_COMB*4+3, %ecx
-	jmp 4f
-1:	cmpl $1, %eax
-	jne 2f
-	movzbl fog_c+3, %ecx
-	jmp 4f
-2:	cmpl $2, %eax
-	jne 3f
-	movzbl px+S_SHADE*4+3, %ecx
-	jmp 4f
-3:	xorl %ecx, %ecx
-4:	movl 12(%esi), %eax		# B
+	pushl %ebp
+	movl BX_P(%esi), %ebx
+	movl BX_M(%esi), %edi
+	movl BX_A(%esi), %ecx
+	movzbl (%ecx), %ecx
+	BXCH 0
+	BXCH 1
+	BXCH 2
+	movb bl_in+3, %al		# alpha passes through
+	movb %al, bl_out+3
+	movl bl_out, %eax
+	popl %ebp
+	popl %edi
+	popl %ebx
+	ret
+
+bx_gen:
+	pushl %ebx
+	pushl %edi
+	movl BX_P(%esi), %ebx
+	movl (%ebx), %ebx
+	movl BX_M(%esi), %edi
+	movl (%edi), %edi
+	movl BX_A(%esi), %ecx
+	movzbl (%ecx), %ecx
+	movl BX_B(%esi), %eax		# B
 	testl %eax, %eax
 	jne 5f
 	movl $255, %edx
@@ -1381,22 +1492,6 @@ bl_b:		.space 4
 bl_recip:	.space 511*4
 	.text
 
-# bl_color(eax=selector) -> eax = colour (0 input, 1 memory, 2 blend, 3 fog)
-bl_color:
-	testl %eax, %eax
-	jne 1f
-	movl bl_in, %eax
-	ret
-1:	cmpl $1, %eax
-	jne 2f
-	movl mem_c, %eax
-	ret
-2:	cmpl $2, %eax
-	jne 3f
-	movl blend_c, %eax
-	ret
-3:	movl fog_c, %eax
-	ret
 
 # ------------------------------------------------------------------ framebuffer
 
@@ -1526,20 +1621,20 @@ pp_pixel:
 	.endif
 	cmpl $0, pp_two
 	je 10f
-	movl $pp_bl, %esi		# 2-cycle: first blend always (fog)
+	movl $pp_bx, %esi		# 2-cycle: first blend always (fog)
 	call blend
 	cmpl $0, pp_force
 	je 11f
-	movl $pp_bl+16, %esi
+	movl $pp_bx+BX_SZ, %esi
 	call blend
 	jmp 11f
 10:	cmpl $0, pp_force
 	je 11f
-	movl $pp_bl, %esi
+	movl $pp_bx, %esi
 	call blend
 11:	cmpl $0, pp_cvgmix
 	je 13f
-	movl $bl_cvgmix, %esi		# IN * a + MEM * (1 - a)
+	movl $bx_cvg, %esi		# IN * a + MEM * (1 - a)
 	call blend
 13:	popl %esi
 	call fb_write
