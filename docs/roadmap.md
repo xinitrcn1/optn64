@@ -13,7 +13,7 @@ Target: `papermario.n64` (NMQP, PAL, v64 byte order, CIC-6103, entry
 | M5 | RSP HLE task dispatch; F3DEX2 + RDP command subset, software rasterizer | done — intro logos and prologue render |
 | M6 | Paper Mario title screen | done — prologue, title, file select |
 | M7 | libultra signature matching and native replacements (UltraHLE-style) | |
-| M8 | Audio HLE → SDL3 audio stream | |
+| M8 | Audio HLE → SDL3 audio stream | done — naudio ABI, 32 kHz stereo |
 | M8b | Optional SSE template variants selected by CPUID | |
 | M9 | FlashRAM saves; in game, playable | saves done; in game (Mario's house) |
 

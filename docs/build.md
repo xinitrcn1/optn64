@@ -23,7 +23,7 @@ Debug builds add stderr diagnostics in the core (`DMSG`/`DHEX` macros in
 |---|---|
 | `--headless` | SDL dummy video driver, no window, no pacing |
 | `--frames N` | stop after N frames |
-| `--dump DIR` | write each frame as `DIR/fNNNNNN.ppm` |
+| `--dump DIR` | write each frame as `DIR/fNNNNNN.ppm`, and all audio as `DIR/audio.s16` (s16le stereo) |
 | `--every N` | dump only every Nth frame |
 | `--nopace` | do not throttle to the VI rate (also toggled at run time with **Tab**) |
 | `--state-at N` | after frame N the core sends RDRAM, CPU (gpr, hi, lo, fpr, cop0, pc) and SP memory; written as `sNNNNNN_rdram.bin` etc. into the `--dump` directory; repeatable; read with `tools/n64state.py` |

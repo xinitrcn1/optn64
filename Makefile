@@ -16,7 +16,7 @@ CFLAGS=		-std=c23 -Wall -Wextra -Wpedantic ${SDL_CFLAGS}
 ASFLAGS=
 CORE_LDFLAGS=	-m elf_i386_fbsd -static --no-pie -z noexecstack
 
-CORE_SRCS=	main.s plat.s link.s rom.s boot.s mem.s rcp.s cpu.s ops.s rdp.s raster.s gfx.s flash.s stubs.s
+CORE_SRCS=	main.s plat.s link.s rom.s boot.s mem.s rcp.s cpu.s ops.s rdp.s raster.s gfx.s flash.s audio.s
 
 .if ${DEBUG} != 0
 B=		build/debug

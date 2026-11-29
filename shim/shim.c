@@ -321,8 +321,10 @@ int main(int argc, char **argv)
 		usage();
 	if (dbg.every < 1)
 		dbg.every = 1;
-	if (dbg.headless)
+	if (dbg.headless) {
 		SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+		SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
+	}
 #else
 	if (argc != 2) {
 		fprintf(stderr, "usage: optn64 game.n64\n");
@@ -335,7 +337,7 @@ int main(int argc, char **argv)
 	send_rom(rom);
 	save_init(rom);
 
-	if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
+	if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) {
 		fprintf(stderr, "optn64: SDL_Init: %s\n", SDL_GetError());
 		kill(core_pid, SIGKILL);
 		return 1;
@@ -349,7 +351,11 @@ int main(int argc, char **argv)
 	}
 	SDL_SetRenderLogicalPresentation(ren, 640, 480, SDL_LOGICAL_PRESENTATION_LETTERBOX);
 	SDL_Texture *tex = nullptr;
-	uint32_t tw = 0, th = 0, vi_hz = 60;
+	uint32_t tw = 0, th = 0, vi_hz = 60, audio_hz = 0;
+	SDL_AudioStream *astream = nullptr;
+#ifdef OPTN64_DEBUG
+	FILE *araw = nullptr;
+#endif
 	[[maybe_unused]] uint32_t frame = 0;
 	SDL_Gamepad *pad = nullptr;
 	uint8_t *payload = malloc(16 + 0x00800000); /* largest: a debug RDRAM dump */
@@ -408,7 +414,39 @@ int main(int argc, char **argv)
 			save_write(payload, len);
 			continue;
 		}
+		if (hdr[0] == MSG_AUDIO) {
+			/* s16 stereo, host order; drop when > 250 ms is queued */
+			if (astream && SDL_GetAudioStreamQueued(astream) < (int)(audio_hz))
+				SDL_PutAudioStreamData(astream, payload, (int)len);
+#ifdef OPTN64_DEBUG
+			if (dbg.dump) {
+				if (!araw) {
+					char path[1024];
+					snprintf(path, sizeof path, "%s/audio.s16", dbg.dump);
+					araw = fopen(path, "wb");
+				}
+				if (araw)
+					fwrite(payload, 1, len, araw);
+			}
+#endif
+			continue;
+		}
 		if (hdr[0] == MSG_RATE && len == 8) {
+			uint32_t hz;
+			memcpy(&hz, payload, 4);
+			if (hz >= 4000 && hz <= 96000 && hz != audio_hz) {
+				audio_hz = hz;
+				if (astream)
+					SDL_DestroyAudioStream(astream);
+				SDL_AudioSpec spec = { SDL_AUDIO_S16, 2, (int)hz };
+				astream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
+				    &spec, nullptr, nullptr);
+				if (astream)
+					SDL_ResumeAudioStreamDevice(astream);
+#ifdef OPTN64_DEBUG
+				fprintf(stderr, "optn64: audio %u Hz\n", hz);
+#endif
+			}
 			memcpy(&vi_hz, payload + 4, 4);
 			if (vi_hz < 10 || vi_hz > 120)
 				vi_hz = 60;
@@ -485,6 +523,12 @@ int main(int argc, char **argv)
 	}
 
 	send_msg(MSG_EXIT, nullptr, 0);
+	if (astream)
+		SDL_DestroyAudioStream(astream);
+#ifdef OPTN64_DEBUG
+	if (araw)
+		fclose(araw);
+#endif
 	int ws;
 	for (int i = 0; i < 50; i++) {
 		if (waitpid(core_pid, &ws, WNOHANG) == core_pid)
