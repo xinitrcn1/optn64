@@ -1893,7 +1893,11 @@ fp_direct:
 	leal gpr_tag(,%eax,4), %eax
 	movl %eax, xa
 	call E_RA
-	movl $0x0F44, xo		# cmove gpr hi[rt], %eax
+	movl $0x75, xo			# jne +6 ; movl gpr hi[rt], %eax (P5: no cmov)
+	call e_op
+	movl $6, %eax
+	OB
+	movl $0x8B, xo
 	movl $EAX, xr
 	movl o_rt, %eax
 	leal gpr+4(,%eax,8), %eax
@@ -4765,7 +4769,8 @@ fpcw_tab:	.long fpu_cw_near, fpu_cw_trunc, fpu_cw_ceil, fpu_cw_floor
 	call lz_forget
 	jmp .Lyes
 
-# .Lfpcmp -- c.cond.s fs, ft: fucomip, then FCR31 bit 23 like FCOND
+# .Lfpcmp -- c.cond.s fs, ft: fucomp, fnstsw %ax, sahf (P5: no fucomip; the
+# same ZF/PF/CF), then FCR31 bit 23 like FCOND
 .Lfpcmp:
 	call fp_pre
 	movl o_rd, %eax			# (fs's value stays: a copy to compare)
@@ -4777,12 +4782,12 @@ fpcw_tab:	.long fpu_cw_near, fpu_cw_trunc, fpu_cw_ceil, fpu_cw_floor
 	call fp_find
 	testl %eax, %eax
 	js 1f
-	movl fpn, %ecx			# ft in a slot: fucomip %st(i) (pops the copy)
+	movl fpn, %ecx			# ft in a slot: fucomp %st(i) (pops the copy)
 	subl %eax, %ecx			# (one deeper: the copy)
-	leal 0xDFE8(%ecx), %eax
+	leal 0xDDE8(%ecx), %eax
 	call fp_x
 	jmp 5f
-1:	movl fv+K_FT*4, %eax		# else ft pushed: fxch, fucomip st(1), fstp
+1:	movl fv+K_FT*4, %eax		# else ft pushed: fxch, fucomp st(1), fstp
 	call lz_find
 	testl %eax, %eax
 	js 2f
@@ -4798,11 +4803,15 @@ fpcw_tab:	.long fpu_cw_near, fpu_cw_trunc, fpu_cw_ceil, fpu_cw_floor
 	call E_RA
 3:	movl $0xD9C9, %eax		# fxch %st(1): fs copy on top
 	call fp_x
-	movl $0xDFE9, %eax		# fucomip %st(1)
+	movl $0xDDE9, %eax		# fucomp %st(1)
 	call fp_x
 	movl $0xDDD8, %eax		# fstp %st(0)
 	call fp_x
-5:	movl %edi, %eax			# FCOND (c & 7), with %dl as scratch
+5:	movl $0xDFE0, %eax		# fnstsw %ax ; sahf
+	call fp_x
+	movl $0x9E, xo
+	call e_op
+	movl %edi, %eax			# FCOND (c & 7), with %dl as scratch
 	andl $7, %eax
 	jmp *fcond_tab(,%eax,4)
 	.section .rodata

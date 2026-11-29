@@ -91,7 +91,9 @@
 	sarl $31, \dst
 	movl \lo, %ecx
 	cmpl \tag, %ecx
-	cmovel \hi, \dst
+	jne .Lgethi\@			# (P5: no cmov)
+	movl \hi, \dst
+.Lgethi\@:
 	.endm
 
 	# effective address base+SIMM -> eax, page entry -> edx; ZF clear: slow
@@ -116,7 +118,7 @@
 	movl %edx, r_hi+4
 	.endm
 
-	# FPU compare: fucomip done; al = result for cond c (0..7)
+	# FPU compare: flags set (fucomp/fnstsw/sahf); al = result for cond c
 	.macro FCOND c
 	.if (\c & 7) == 0
 	xorl %eax, %eax
@@ -1527,19 +1529,24 @@ end
 %end
 %end
 
-# compares: fucomip sets ZF/PF/CF exactly like ucomiss (PF = unordered)
+# compares: fucomp + fnstsw/sahf set ZF/PF/CF like ucomiss (PF =
+# unordered; P5 has no fucomip)
 %for C in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
 op C.$C.S cop1S 0x30+$C
 	flds FT
 	flds FS
-	fucomip %st(1), %st
+	fucomp %st(1)
+	fnstsw %ax
+	sahf
 	fstp %st(0)
 	FCOND $C
 end
 op C.$C.D cop1D 0x30+$C
 	fldl FTD
 	fldl FSD
-	fucomip %st(1), %st
+	fucomp %st(1)
+	fnstsw %ax
+	sahf
 	fstp %st(0)
 	FCOND $C
 end

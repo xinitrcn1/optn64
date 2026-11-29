@@ -52,7 +52,8 @@ pp_t1:		.space 4
 	# per-pixel inputs
 pix_addr:	.space 4		# guest byte address in the colour image
 pix_zi:		.space 4		# index into zbuf
-pix_step:	.space 4		# bytes per pixel (pix_at)
+pix_step:	.space 4
+fr_x:		.space 4		# fill: high ^ low half		# bytes per pixel (pix_at)
 pix_z:		.space 4
 pix_s:		.space 4		# 16.16 texels
 pix_t:		.space 4
@@ -471,7 +472,8 @@ wrap:
 	jns 2f
 	xorl %eax, %eax
 2:	cmpl %ecx, %eax
-	cmovgl %ecx, %eax
+	jle 3f
+	movl %ecx, %eax
 3:	testl %edi, %edi
 	jz 5f
 	testl $1, %ebx			# mirror on odd repeats
@@ -645,7 +647,8 @@ ts_wq:		.space 4
 # ------------------------------------------------------------------ combiner
 
 # cc_eval(esi=&pp_cc[8 pointers]) -- COMB = (A-B)*C+D per channel, clamped
-# to 0..255 (cmov); the channels gather in %edi, alpha first.
+# to 0..255 without branches (masks; P5 has no cmov); the channels gather
+# in %edi, alpha first.
 	.macro CCCH ch, off
 	movl \off(%esi), %eax
 	movzbl \ch(%eax), %eax
@@ -661,12 +664,17 @@ ts_wq:		.space 4
 	sarl $8, %eax
 	movl \off+12(%esi), %edx
 	movzbl \ch(%edx), %edx
-	movl $0, %ecx
 	addl %edx, %eax
-	cmovsl %ecx, %eax
-	movl $255, %ecx
-	cmpl %ecx, %eax
-	cmoval %ecx, %eax
+	movl %eax, %ecx			# < 0: 0
+	sarl $31, %ecx
+	notl %ecx
+	andl %ecx, %eax
+	cmpl $256, %eax			# > 255: 255 (ecx = -1 if in range)
+	sbbl %ecx, %ecx
+	andl %ecx, %eax
+	notl %ecx
+	andl $255, %ecx
+	orl %ecx, %eax
 	.endm
 
 cc_eval:
@@ -1086,6 +1094,9 @@ raster_fillrect:
 2:	movl fill_color, %esi		# 16 bpp: even x takes the high half
 	movl %esi, %edi
 	shrl $16, %edi
+	movl %esi, %eax			# fr_x = hi ^ lo (odd x: masked in)
+	xorl %edi, %eax
+	movl %eax, fr_x
 	movl rc_y0, %ebp
 3:	cmpl rc_y1, %ebp
 	jge 9f
@@ -1101,9 +1112,11 @@ raster_fillrect:
 4:	movl %edx, %eax
 	xorl $2, %eax
 	andl $RDRAM_MASK, %eax
-	movl %esi, %ecx
-	testl $1, %ebx
-	cmovzl %edi, %ecx
+	movl %ebx, %ecx			# hi ^ ((hi ^ lo) & -(x & 1))
+	andl $1, %ecx
+	negl %ecx
+	andl fr_x, %ecx
+	xorl %edi, %ecx
 	movw %cx, rdram(%eax)
 	addl $2, %edx
 	incl %ebx

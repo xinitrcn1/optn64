@@ -10,7 +10,11 @@ PROFILE?=	0
 .if ${PROFILE} != 0
 DEBUG=		1
 .endif
-AS=		as --32 -march=i686
+# HLE core: Pentium (P5) baseline, no cmov/fcomi (DOS target: Pentium,
+# 64 MiB); LLE core: i686 and up (Core 2 Duo, 512 MiB)
+AS_hle=		as --32 -march=i586
+AS_lle=		as --32 -march=i686
+AS=		${AS_hle}
 LD=		ld.lld
 CC=		cc
 PYTHON?=	python3
@@ -78,11 +82,11 @@ ${GEN}/layout.h ${GEN}/layout.inc: tools/layout.def tools/genlayout.py
 F_${f}=		${f:S/hle/HLE/:S/lle/LLE/}
 ${GEN}/${f}/rec_gen.s ${GEN}/${f}/rec_kinds.inc: tools/mips.spec tools/genrec.py
 	@mkdir -p ${GEN}/${f}
-	${PYTHON} tools/genrec.py tools/mips.spec ${GEN}/${f} ${AS} ${GENAS} --defsym ${F_${f}}=1
+	${PYTHON} tools/genrec.py tools/mips.spec ${GEN}/${f} ${AS_${f}} ${GENAS} --defsym ${F_${f}}=1
 
 ${B}/${f}/rec_gen.o: ${GEN}/${f}/rec_gen.s ${INCS}
 	@mkdir -p ${B}/${f}
-	${AS} ${ASFLAGS} --defsym ${F_${f}}=1 -I core/common -I ${GEN} -I ${GEN}/${f} -o ${.TARGET} ${GEN}/${f}/rec_gen.s
+	${AS_${f}} ${ASFLAGS} --defsym ${F_${f}}=1 -I core/common -I ${GEN} -I ${GEN}/${f} -o ${.TARGET} ${GEN}/${f}/rec_gen.s
 
 OBJS_${f}=
 .endfor
@@ -98,7 +102,7 @@ F_COMMON=	${LLE_COMMON}
 OBJS_${f}+=	${B}/${f}/common_${s:.s=.o}
 ${B}/${f}/common_${s:.s=.o}: core/common/${s} ${INCS} ${GEN}/hle/rec_kinds.inc
 	@mkdir -p ${B}/${f}
-	${AS} ${ASFLAGS} --defsym ${F_${f}}=1 -I core/common -I ${GEN} -I ${GEN}/${f} -o ${.TARGET} core/common/${s}
+	${AS_${f}} ${ASFLAGS} --defsym ${F_${f}}=1 -I core/common -I ${GEN} -I ${GEN}/${f} -o ${.TARGET} core/common/${s}
 .endfor
 .endfor
 
@@ -106,13 +110,13 @@ ${B}/${f}/common_${s:.s=.o}: core/common/${s} ${INCS} ${GEN}/hle/rec_kinds.inc
 OBJS_hle+=	${B}/hle/${s:.s=.o}
 ${B}/hle/${s:.s=.o}: core/hle/${s} ${INCS} ${GEN}/hle/rec_kinds.inc
 	@mkdir -p ${B}/hle
-	${AS} ${ASFLAGS} --defsym HLE=1 -I core/common -I core/hle -I ${GEN} -I ${GEN}/hle -o ${.TARGET} core/hle/${s}
+	${AS_hle} ${ASFLAGS} --defsym HLE=1 -I core/common -I core/hle -I ${GEN} -I ${GEN}/hle -o ${.TARGET} core/hle/${s}
 .endfor
 .for s in ${LLE_SRCS}
 OBJS_lle+=	${B}/lle/${s:.s=.o}
 ${B}/lle/${s:.s=.o}: core/lle/${s} core/lle/lle.inc ${INCS} ${GEN}/rsptab.inc ${GEN}/rdptab.inc
 	@mkdir -p ${B}/lle
-	${AS} ${ASFLAGS} --defsym LLE=1 -I core/common -I core/lle -I ${GEN} -o ${.TARGET} core/lle/${s}
+	${AS_lle} ${ASFLAGS} --defsym LLE=1 -I core/common -I core/lle -I ${GEN} -o ${.TARGET} core/lle/${s}
 .endfor
 
 ${B}/optn64-core: ${OBJS_hle} core/common/core.ld
