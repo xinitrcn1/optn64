@@ -754,6 +754,35 @@ em_gain: .space 16
 	movw %ax, (%edx)
 	.endm
 
+.macro EMGAINS
+	movswl em_val+2, %ebx		# l_vol = value0 >> 16
+	movswl em_val+6, %edi		# r_vol
+	movl %ebx, %eax			# gains: l*dry r*dry l*wet r*wet
+	imull em_dry, %eax
+	addl $0x4000, %eax		# gain = clamp((x + 0x4000) >> 15)
+	sarl $15, %eax
+	CLAMP16
+	movl %eax, em_gain
+	movl %edi, %eax
+	imull em_dry, %eax
+	addl $0x4000, %eax		# gain = clamp((x + 0x4000) >> 15)
+	sarl $15, %eax
+	CLAMP16
+	movl %eax, em_gain+4
+	movl %ebx, %eax
+	imull em_wet, %eax
+	addl $0x4000, %eax		# gain = clamp((x + 0x4000) >> 15)
+	sarl $15, %eax
+	CLAMP16
+	movl %eax, em_gain+8
+	movl %edi, %eax
+	imull em_wet, %eax
+	addl $0x4000, %eax		# gain = clamp((x + 0x4000) >> 15)
+	sarl $15, %eax
+	CLAMP16
+	movl %eax, em_gain+12
+.endm
+
 a_envmix:
 	movswl au_w0, %eax
 	movl %eax, au_vol+4
@@ -820,32 +849,10 @@ a_envmix:
 	incl %ecx
 	cmpl $2, %ecx
 	jb 4b
-	movswl em_val+2, %ebx		# l_vol = value0 >> 16
-	movswl em_val+6, %edi		# r_vol
-	movl %ebx, %eax			# gains: l*dry r*dry l*wet r*wet
-	imull em_dry, %eax
-	addl $0x4000, %eax		# gain = clamp((x + 0x4000) >> 15)
-	sarl $15, %eax
-	CLAMP16
-	movl %eax, em_gain
-	movl %edi, %eax
-	imull em_dry, %eax
-	addl $0x4000, %eax		# gain = clamp((x + 0x4000) >> 15)
-	sarl $15, %eax
-	CLAMP16
-	movl %eax, em_gain+4
-	movl %ebx, %eax
-	imull em_wet, %eax
-	addl $0x4000, %eax		# gain = clamp((x + 0x4000) >> 15)
-	sarl $15, %eax
-	CLAMP16
-	movl %eax, em_gain+8
-	movl %edi, %eax
-	imull em_wet, %eax
-	addl $0x4000, %eax		# gain = clamp((x + 0x4000) >> 15)
-	sarl $15, %eax
-	CLAMP16
-	movl %eax, em_gain+12
+	movl em_step, %eax		# both ramps done: the values (and the
+	orl em_step+4, %eax		# gains) stay as they are to the end
+	jz .Lem_flat
+	EMGAINS
 	leal MAIN/2(%ebp), %eax		# input sample
 	SPTR %eax
 	movswl (%eax), %esi
@@ -856,6 +863,31 @@ a_envmix:
 	incl %ebp
 	cmpl $COUNT/2, %ebp
 	jb .Lem
+	jmp .Lem_save
+# The rest with fixed gains (a step of 0 keeps a value, or sets it to a
+# target it is below, which was done for this sample): a gain of 0 adds
+# nothing to an s16 sample, so that mix is skipped.
+.Lem_flat:
+	EMGAINS
+1:	leal MAIN/2(%ebp), %eax		# input sample
+	SPTR %eax
+	movswl (%eax), %esi
+	cmpl $0, em_gain
+	je 2f
+	EMIX DRY_L/2, em_gain
+2:	cmpl $0, em_gain+4
+	je 2f
+	EMIX DRY_R/2, em_gain+4
+2:	cmpl $0, em_gain+8
+	je 2f
+	EMIX WET_L/2, em_gain+8
+2:	cmpl $0, em_gain+12
+	je 2f
+	EMIX WET_R/2, em_gain+12
+2:	incl %ebp
+	cmpl $COUNT/2, %ebp
+	jb 1b
+.Lem_save:
 	movl em_state, %esi		# save
 	movl em_wet, %eax
 	movl %eax, rdram(%esi)
