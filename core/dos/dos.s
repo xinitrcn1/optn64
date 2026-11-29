@@ -84,10 +84,17 @@ dos_early:
 	ret
 
 # dos_init -- called once from _start before emulation (drivers hook in here)
+# Display: a 3dfx Voodoo (its own raster kernel, the card scans out), or
+# else VESA for the CPU kernel's frames.
 	.globl dos_init
 dos_init:
 	call clock_init
-	jmp snd_init
+	call snd_init
+	call voodoo_init
+	testl %eax, %eax
+	jnz 1f
+	call vesa_init
+1:	ret
 
 # clock_init -- dos_clock's source: the TSC if the CPU has one (cpu_tsc),
 # else the loader's IRQ0 tick count plus PIT channel 0 (1193182 Hz)

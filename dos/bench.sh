@@ -5,8 +5,8 @@
 #   ppro: Intel AP440FX, Pentium Pro 200 MHz
 #   486:  Intel Classic/PCI (i420TX), i486DX2-66 (no TSC), 16 MiB by default
 # Memory: $MEM KiB (default 262144; the target is 65536).  Hardware:
-# $GFXCARD (the VGA card, default the board's own: on p5 an S3 ViRGE/DX
-# whose BIOS has no VBE 2.0 LFB; stealth3d_2000_pci has one), $CFG_VIDEO (lines added to [Video], e.g. "voodoo = 1"), $CFG_SOUND (lines
+# $GFXCARD (the VGA card, default the board's own: on p5 an S3 ViRGE/DX,
+# VBE 1.2), $CFG_VIDEO (lines added to [Video], e.g. "voodoo = 1"), $CFG_SOUND (lines
 # of a [Sound] section, e.g. "sndcard = sb16"), $CFG_EXTRA (raw sections
 # appended, e.g. a device's own settings), $DOSENV (SET lines for RUN.BAT,
 # ';'-separated, e.g. "BLASTER=A220 I5 D1 H5 T6").  Needs 86Box with

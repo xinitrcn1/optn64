@@ -15,3 +15,5 @@
 	.set O64_ATEXIT,	0x6F360010	# (fn) called once at the end of the run
 	.set O64_DUMP,		0x6F360011	# (virt, lenp) -> DUMP.BIN at the end
 	.set O64_ENV,		0x6F360012	# () -> eax DOS environment block
+	.set O64_VBESET,	0x6F360020	# (w, h) -> eax &{LFB phys, pitch, w, h, bpp, mode} or 0
+	.set O64_VBEBANK,	0x6F360021	# (bank) -> eax VBE status (window A, granularity units)
