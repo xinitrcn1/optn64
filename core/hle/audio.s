@@ -220,6 +220,10 @@ a_clear:
 	movl au_w1, %ecx
 	andl $0xFFF, %ecx
 	jz 2f
+	movl %edx, %eax			# whole words: a word at a time (the
+	orl %ecx, %eax			# bytes of a word stay in it)
+	testl $3, %eax
+	jz 3f
 1:	movl %edx, %eax
 	xorl $3, %eax
 	andl $0xFFF, %eax
@@ -228,6 +232,13 @@ a_clear:
 	decl %ecx
 	jnz 1b
 2:	ret
+3:	shrl $2, %ecx
+4:	andl $0xFFC, %edx
+	movl $0, au_buf(%edx)
+	addl $4, %edx
+	decl %ecx
+	jnz 4b
+	ret
 
 # DMEMMOVE: in = (u16)w0 + MAIN, out = (w1>>16) + MAIN, count = (u16)w1 rounded to 4
 a_move:
@@ -240,6 +251,10 @@ a_move:
 	addl $3, %ecx
 	andl $~3, %ecx
 	jz 2f
+	movl %esi, %eax			# both word-aligned: words (forward, as
+	orl %edi, %eax			# the bytes go)
+	testl $3, %eax
+	jz 3f
 1:	movl %esi, %eax
 	xorl $3, %eax
 	andl $0xFFF, %eax
@@ -253,6 +268,16 @@ a_move:
 	decl %ecx
 	jnz 1b
 2:	ret
+3:	shrl $2, %ecx
+4:	andl $0xFFC, %esi
+	andl $0xFFC, %edi
+	movl au_buf(%esi), %eax
+	movl %eax, au_buf(%edi)
+	addl $4, %esi
+	addl $4, %edi
+	decl %ecx
+	jnz 4b
+	ret
 
 # LOADBUFF / SAVEBUFF: count = (w0>>12)&0xfff, dmem = (w0&0xfff)+MAIN, addr = w1
 # Both sides word-native and 4-aligned: copy dwords.
