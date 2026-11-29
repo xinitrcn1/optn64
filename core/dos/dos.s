@@ -43,12 +43,14 @@ dos_early:
 	jae 1f
 	movl $0x00400000, %ebx
 	movl %ebx, rdram_eff
-	pushl %ecx			# RDRAM above it: nothing may touch it
+	pushl %eax			# RDRAM above it: nothing may touch it
+	pushl %ecx
 	movl $O64_TRAP, %eax
 	movl $rdram + 0x00400000, %edx
 	movl $0x00400000, %ecx
 	call o64_call
 	popl %ecx
+	popl %eax
 1:	subl %ebx, %eax
 	subl $3 << 20, %eax
 	jae 2f

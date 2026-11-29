@@ -862,7 +862,15 @@ rec_block:
 	jne 2f
 	.endif
 	cmpl jit_lim_slack, %eax
+	jae 2f
+	.ifdef HLE			# the cold area too (blocks emit stubs
+	movl cold_ptr, %eax		# there; a small machine sizes it)
+	cmpl cold_lim_res, %eax
+	movl jit_ptr, %eax
 	jb 1f
+	.else
+	jmp 1f
+	.endif
 2:	movl $0, jit_full
 	call jit_flush
 	movl jit_ptr, %eax
