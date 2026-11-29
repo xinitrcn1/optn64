@@ -616,7 +616,7 @@ ts_x1:	.space 4
 ts_r0:	.space 4
 ts_wp:	.space 4			# weights of P, Q
 ts_wq:	.space 4
-ts_tmp:	.space 4
+ts_w0:	.space 4
 
 	.section .rodata
 	.balign 4
@@ -868,35 +868,6 @@ ts_run:
 	jmp .Lts_shb
 	.popsection
 
-# TSCH -- one channel of the 3-point mix (see .Lmix); shifts the colours on
-	.macro TSCH
-	movzbl %bl, %esi
-	movzbl %cl, %eax
-	subl %esi, %eax
-	movl %eax, %edi			# (P - base) * wp by quarter squares
-	addl ts_wp, %eax
-	subl ts_wp, %edi
-	movl qsq(,%eax,4), %eax
-	subl qsq(,%edi,4), %eax
-	movl %eax, ts_tmp
-	movzbl %dl, %eax
-	subl %esi, %eax
-	movl %eax, %edi			# (Q - base) * wq
-	addl ts_wq, %eax
-	subl ts_wq, %edi
-	movl qsq(,%eax,4), %eax
-	subl qsq(,%edi,4), %eax
-	addl ts_tmp, %eax
-	sarl $5, %eax
-	addl %esi, %eax
-	shll $24, %eax
-	shrl $8, %ebp
-	orl %eax, %ebp
-	shrl $8, %ebx
-	shrl $8, %ecx
-	shrl $8, %edx
-	.endm
-
 # N64 3-point filter: the triangle of texels nearer the sample point.
 # The four coordinates are wrapped once (each wraps on its own).
 .Lts_bil:
@@ -990,13 +961,41 @@ ts_run:
 	movl TP_C11(%esi), %ebx
 	movl TP_C01(%esi), %ecx
 	movl TP_C10(%esi), %edx
-.Lmix:	# per channel: base + ((P - base)*wp + (Q - base)*wq) >> 5; base %ebx,
-	# P %ecx, Q %edx; the result gathers in %ebp from the top
-	TSCH
-	TSCH
-	TSCH
-	TSCH
-	movl %ebp, %eax
+.Lmix:	# per channel base + ((P - base)*wp + (Q - base)*wq) >> 5, which is
+	# (base*w0 + P*wp + Q*wq) >> 5 with w0 = 32 - wp - wq >= 0: two
+	# channels at a time in 16-bit lanes (at most 255 * 32, no carries),
+	# R,B then G,A; base %ebx, P %ecx, Q %edx
+	movl $32, %eax
+	subl ts_wp, %eax
+	subl ts_wq, %eax
+	movl %eax, ts_w0
+	movl %ebx, %eax
+	andl $0x00FF00FF, %eax
+	imull ts_w0, %eax
+	movl %ecx, %esi
+	andl $0x00FF00FF, %esi
+	imull ts_wp, %esi
+	addl %esi, %eax
+	movl %edx, %esi
+	andl $0x00FF00FF, %esi
+	imull ts_wq, %esi
+	addl %esi, %eax
+	shrl $5, %eax
+	andl $0x00FF00FF, %eax		# R, B
+	shrl $8, %ebx
+	andl $0x00FF00FF, %ebx
+	imull ts_w0, %ebx
+	shrl $8, %ecx
+	andl $0x00FF00FF, %ecx
+	imull ts_wp, %ecx
+	addl %ecx, %ebx
+	shrl $8, %edx
+	andl $0x00FF00FF, %edx
+	imull ts_wq, %edx
+	addl %edx, %ebx
+	shll $3, %ebx			# (>> 5) << 8
+	andl $0xFF00FF00, %ebx		# G, A
+	orl %ebx, %eax
 	popl %esi
 	popl %ebp
 	popl %edi
