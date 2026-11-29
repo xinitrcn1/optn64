@@ -35,6 +35,8 @@ extern char **environ;
 static int sock = -1;
 static pid_t core_pid = -1;
 
+static bool send_msg(uint8_t tag, const void *payload, uint32_t len);
+
 #ifdef OPTN64_DEBUG
 static struct {
 	bool headless;
@@ -46,9 +48,12 @@ static struct {
 	int nstate;
 	long dl_at;      /* log the display list of the task after this frame */
 	long gfx_at;     /* capture the inputs of the graphics tasks after this frame */
+	bool ctl;        /* interactive control on stdin */
+	long ctl_run;    /* frames left before the next command */
+	uint32_t ctl_hold, ctl_tap; /* held word, and a word held for ctl_run frames */
 	struct { uint32_t at, word, len; } press[1024];
 	int npress;
-} dbg = { .every = 1 };
+} dbg = { .every = 0 };
 
 /* Scripted input: OR in the controller words scheduled for frame n. */
 static uint32_t scripted(uint32_t n, uint32_t word)
@@ -64,17 +69,18 @@ static void usage(void)
 	fprintf(stderr,
 	    "usage: optn64 [--headless] [--frames N] [--dump DIR] [--every N]\n"
 	    "              [--nopace] [--press FRAME:HEXWORD[:LEN]]... [--state-at N]\n"
-	    "              [--dl-at N] [--gfx-at N]\n"
+	    "  --dump DIR is where captures go; frames are written only with --every N\n"
+	    "              [--dl-at N] [--gfx-at N] [--ctl]\n"
+	    "  --ctl reads commands on stdin between frames (emulation waits):\n"
+	    "    run N | hold HEX | tap HEX N | shot FILE.ppm | state | dl | gfx | quit\n"
 	    "              game.n64\n"
 	    "  --press holds controller word bits (layout.def BTN_* << 16) for LEN\n"
 	    "  frames (default 5) starting at FRAME\n");
 	exit(2);
 }
 
-static void dump_frame(uint32_t n, const uint8_t *fb, uint32_t w, uint32_t h)
+static void write_ppm(const char *path, const uint8_t *fb, uint32_t w, uint32_t h)
 {
-	char path[1024];
-	snprintf(path, sizeof path, "%s/f%06u.ppm", dbg.dump, n);
 	FILE *f = fopen(path, "wb");
 	if (!f) {
 		perror(path);
@@ -87,6 +93,59 @@ static void dump_frame(uint32_t n, const uint8_t *fb, uint32_t w, uint32_t h)
 		fwrite(rgb, 1, 3, f);
 	}
 	fclose(f);
+}
+
+static void dump_frame(uint32_t n, const uint8_t *fb, uint32_t w, uint32_t h)
+{
+	char path[1024];
+	snprintf(path, sizeof path, "%s/f%06u.ppm", dbg.dump, n);
+	write_ppm(path, fb, w, h);
+}
+
+/* --ctl: read commands until one lets frames run; returns false on quit */
+static uint8_t *ctl_fb;
+static uint32_t ctl_w, ctl_h;
+static bool ctl_wait(uint32_t frame)
+{
+	char line[1100];
+	while (dbg.ctl_run <= 0) {
+		printf("ready %u\n", frame);
+		fflush(stdout);
+		if (!fgets(line, sizeof line, stdin))
+			return false;
+		char cmd[16], arg[1024] = "";
+		unsigned long n = 0, word = 0;
+		if (sscanf(line, "%15s %1023s", cmd, arg) < 1)
+			continue;
+		if (!strcmp(cmd, "run")) {
+			dbg.ctl_run = atol(arg);
+			dbg.ctl_tap = 0;
+		} else if (!strcmp(cmd, "hold")) {
+			dbg.ctl_hold = (uint32_t)strtoul(arg, nullptr, 16);
+		} else if (!strcmp(cmd, "tap") && sscanf(line, "%*s %lx %lu", &word, &n) == 2) {
+			dbg.ctl_tap = (uint32_t)word;
+			dbg.ctl_run = (long)n;
+		} else if (!strcmp(cmd, "shot") && arg[0] && ctl_fb) {
+			write_ppm(arg, ctl_fb, ctl_w, ctl_h);
+			printf("wrote %s\n", arg);
+		} else if (!strcmp(cmd, "state")) {
+			send_msg(MSG_DBGREQ, &(uint32_t){ 1 }, 4);
+			printf("state requested\n");
+		} else if (!strcmp(cmd, "dl")) {
+			send_msg(MSG_DBGREQ, &(uint32_t){ 2 }, 4);
+			printf("display list trace requested\n");
+		} else if (!strcmp(cmd, "gfx")) {
+			send_msg(MSG_DBGREQ, &(uint32_t){ 3 }, 4);
+			printf("graphics capture requested\n");
+		} else if (cmd[0] == '#') {
+			continue;
+		} else if (!strcmp(cmd, "quit")) {
+			return false;
+		} else {
+			printf("? %s", line);
+		}
+	}
+	return true;
 }
 #endif
 
@@ -313,6 +372,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "--every") && i + 1 < argc) dbg.every = atol(argv[++i]);
 		else if (!strcmp(a, "--dl-at") && i + 1 < argc) dbg.dl_at = atol(argv[++i]);
 		else if (!strcmp(a, "--gfx-at") && i + 1 < argc) dbg.gfx_at = atol(argv[++i]);
+		else if (!strcmp(a, "--ctl")) dbg.ctl = true;
 		else if (!strcmp(a, "--state-at") && i + 1 < argc && dbg.nstate < 16)
 			dbg.state_at[dbg.nstate++] = atol(argv[++i]);
 		else if (!strcmp(a, "--press") && i + 1 < argc && dbg.npress < 1024) {
@@ -329,8 +389,8 @@ int main(int argc, char **argv)
 	}
 	if (!rom)
 		usage();
-	if (dbg.every < 1)
-		dbg.every = 1;
+	if (dbg.every < 0)
+		dbg.every = 0;
 	if (dbg.headless) {
 		SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
 		SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
@@ -489,8 +549,15 @@ int main(int argc, char **argv)
 		if (w && h && w <= FB_MAX_W && h <= FB_MAX_H && len == 4u + w * h * 4u) {
 			const uint8_t *fb = payload + 4;
 #ifdef OPTN64_DEBUG
-			if (dbg.dump && frame % (uint32_t)dbg.every == 0)
+			if (dbg.dump && dbg.every && frame % (uint32_t)dbg.every == 0)
 				dump_frame(frame, fb, w, h);
+			if (dbg.ctl) {
+				static uint8_t keep[FB_MAX_W * FB_MAX_H * 4];
+				memcpy(keep, fb, (size_t)w * h * 4);
+				ctl_fb = keep;
+				ctl_w = w;
+				ctl_h = h;
+			}
 #endif
 			if (!tex || w != tw || h != th) {
 				if (tex)
@@ -521,6 +588,12 @@ int main(int argc, char **argv)
 		SDL_PumpEvents();
 		uint32_t in = read_input(pad);
 #ifdef OPTN64_DEBUG
+		if (dbg.ctl) {
+			if (!ctl_wait(frame))
+				break;
+			in |= dbg.ctl_hold | dbg.ctl_tap;
+			dbg.ctl_run--;
+		}
 		in = scripted(frame, in);
 		for (int k = 0; k < dbg.nstate; k++)
 			if (frame == (uint32_t)dbg.state_at[k])
