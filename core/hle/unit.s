@@ -1367,7 +1367,9 @@ try_inline:
 # and its delay slot; nothing writes $fp or $ra, $sp only by addiu
 # $sp, $sp, imm summing to 0 (a trivial frame).  Its range is the
 # dependency (inl_range).
+	.ifndef INL_LEAFN
 	.set INL_LEAFN, 16
+	.endif
 inl_leaf:
 	pushl %ebx
 	pushl %esi
