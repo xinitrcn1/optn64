@@ -119,14 +119,65 @@ mwr:	cmpl $0, xa_cached
 	popl %edx
 	popl %ecx
 	popl %eax
-	andl $~3, %eax
 	cmpl $RDRAM_SIZE, %eax
-	jae bus_w32			# RCP bus: the whole word
+	jae 2f
+	testl $0x80, mi_regs		# MI init (repeat) mode: a burst
+	jz 3f
+	movl %edx, rp_hi
+	movl %edx, rp_lo
+	jmp rdram_repeat
+2:	andl $~3, %eax
+	jmp bus_w32			# RCP bus: the whole word
+3:	andl $~3, %eax
 	andl %ecx, %edx			# RDRAM: only the lanes written
 	notl %ecx
 	andl rdram(%eax), %ecx
 	orl %ecx, %edx
 	movl %edx, rdram(%eax)
+	ret
+
+# rdram_repeat(eax = start): MI init ("repeat") mode makes the next RDRAM
+# write a burst: the bus doubleword rp_hi:rp_lo fills the bytes from the
+# start to (start & ~7) + length, by byte lane, wrapping within the 2 KiB
+# block; the mode then ends (n64-systemtest tests/mi/repeat.rs).
+	.bss
+rp_hi:	.space 4
+rp_lo:	.space 4
+	.text
+rdram_repeat:
+	pushl %esi
+	pushl %edi
+	movl mi_regs, %edi
+	andl $0x7F, %edi
+	incl %edi
+	movl %eax, %esi
+	andl $~7, %esi
+	addl %esi, %edi			# end
+	movl %eax, %esi			# x
+	movl %eax, %edx
+	andl $~0x7FF, %edx		# block
+1:	cmpl %edi, %esi
+	jae 2f
+	movl %esi, %ecx			# lane x & 7 of the big-endian doubleword
+	andl $7, %ecx
+	movl rp_hi, %eax
+	cmpl $4, %ecx
+	jb 3f
+	movl rp_lo, %eax
+3:	andl $3, %ecx
+	xorl $3, %ecx
+	shll $3, %ecx
+	shrl %cl, %eax
+	movl %esi, %ecx
+	andl $0x7FF, %ecx
+	orl %edx, %ecx
+	xorl $3, %ecx
+	movb %al, rdram(%ecx)
+	incl %esi
+	jmp 1b
+2:	andl $~0x80, mi_regs
+	popl %edi
+	popl %esi
 	ret
 
 # ------------------------------------------------------------------ loads
@@ -237,7 +288,21 @@ op_sw:	EA 3, ACC_STORE, 4
 	jmp mwr
 op_sd:	call need64
 	EA 7, ACC_STORE
+	cmpl $0, xa_cached		# uncached RDRAM in MI repeat mode
+	jne 4f
+	cmpl $RDRAM_SIZE, ph
+	jae 4f
+	testl $0x80, mi_regs
+	jz 4f
 	F_RT %ecx
+	movl gpr+4(,%ecx,8), %edx
+	movl %edx, rp_hi
+	movl gpr(,%ecx,8), %edx
+	movl %edx, rp_lo
+	call uc_charge
+	movl ph, %eax
+	jmp rdram_repeat
+4:	F_RT %ecx
 	movl gpr+4(,%ecx,8), %edx
 	movl $-1, %ecx
 	movl ph, %eax
