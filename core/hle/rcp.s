@@ -48,6 +48,7 @@ field_start:	.space 4
 field_cyc:	.space 4		# clock ticks per VI field
 pi_busy:	.space 4		# a cartridge DMA is in flight
 pi_len:		.space 4		# its length in bytes
+	.globl field_no
 field_no:	.space 4
 ai_busy:	.space 4		# buffers in the AI FIFO (0..2)
 ai_next_len:	.space 4

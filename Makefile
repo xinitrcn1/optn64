@@ -140,7 +140,7 @@ ${B}/dos/${s:.s=.o}: core/hle/${s} ${INCS} ${GEN}/hle/rec_kinds.inc
 .endfor
 .for s in ${DOS_SRCS}
 OBJS_dos+=	${B}/dos/dos_${s:.s=.o}
-${B}/dos/dos_${s:.s=.o}: core/dos/${s} core/dos/dos.inc ${INCS} ${GEN}/hle/rec_kinds.inc
+${B}/dos/dos_${s:.s=.o}: core/dos/${s} core/dos/dos.inc core/dos/voodoo.inc ${INCS} ${GEN}/hle/rec_kinds.inc
 	@mkdir -p ${B}/dos
 	${AS_hle} ${ASFLAGS} --defsym HLE=1 --defsym DOS=1 -I core/common -I core/hle -I core/dos -I ${GEN} -I ${GEN}/hle -o ${.TARGET} core/dos/${s}
 .endfor

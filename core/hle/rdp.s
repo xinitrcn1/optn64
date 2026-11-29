@@ -44,7 +44,7 @@ timg_w:		.space 4
 rdp_half1:	.space 4		# texture rectangle s/t and ds/dt words
 rdp_half2:	.space 4
 pp_dirty:	.space 4		# pixel pipeline must be re-derived
-	.globl fog_c, blend_c
+	.globl fog_c, blend_c, timg_addr
 
 	.text
 

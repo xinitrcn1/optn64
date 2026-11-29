@@ -26,6 +26,11 @@ gfx_dbg_flags:	.space 4
 zbuf:		.space 640*480*2	# own 16-bit depth, smaller = nearer
 rgba16_lut:	.space 65536*4		# RGBA5551 -> bytes R,G,B,A
 
+	# derived pipeline state (pp_setup); global for the DOS core's 3dfx
+	# kernel, which maps it to the hardware and calls texel / cc_eval
+	.globl pp_cc, pp_cycle, pp_two, pp_tex0, pp_tex1, pp_filt, pp_tlut
+	.globl pp_zcmp, pp_zupd, pp_zdecal, pp_zprim, pp_acmp, pp_cvgsel
+	.globl pp_force, pp_bl, pp_memrd, pp_t0, pp_t1
 	# derived pipeline state (pp_setup)
 pp_cc:		.space 16*4		# combiner input pointers, 2 cycles x 8
 pp_cycle:	.space 4
@@ -318,6 +323,7 @@ bl_uses_mem:
 
 # texel(ecx=tile, eax=s, edx=t) -> eax = R,G,B,A bytes
 # Wrap per tile: clamp (bit 1, or mask 0), mirror (bit 0), mask.
+	.globl texel
 texel:
 	pushl %ebx
 	pushl %esi
@@ -677,6 +683,7 @@ ts_wq:		.space 4
 	orl %ecx, %eax
 	.endm
 
+	.globl cc_eval
 cc_eval:
 	pushl %edi
 	CCCH 3, 16
