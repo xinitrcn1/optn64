@@ -224,13 +224,54 @@ cpu_run:
 	movl cur_hi, %edx
 	call fetch			# edx:eax = cur -> instruction
 	movl %eax, %ebx
-	addl $1, cyc_lo			# one pipeline cycle per instruction
+	movl %eax, cur_insn
+	movl $1, %ecx			# one pipeline cycle per instruction
+	movl ld_dest, %edx		# load interlock: the previous load's
+	testl %edx, %edx		# rt against this instruction's raw rs
+	jz 2f				# and rt fields, used or not
+	movl $0, ld_dest		# (n64-systemtest "CPU register dependency")
+	movl %ebx, %eax
+	shrl $21, %eax
+	andl $31, %eax
+	cmpl %edx, %eax
+	je 3f
+	movl %ebx, %eax
+	shrl $16, %eax
+	andl $31, %eax
+	cmpl %edx, %eax
+	jne 2f
+3:	incl %ecx
+2:	addl %ecx, cyc_lo
 	adcl $0, cyc_hi
 	incl icount
 	movl %ebx, %eax
 	shrl $26, %eax
 	call *op_primary(,%eax,4)
+	movl cur_insn, %eax		# a load (or MFC0/DMFC0) delays its rt
+	movl %eax, %edx
+	shrl $26, %edx
+	cmpb $0, ld_prod(%edx)
+	je .Lstep
+	cmpl $0x10, %edx
+	jne 4f
+	testl $0x03C00000, %eax		# COP0: only MFC0 / DMFC0
+	jnz .Lstep
+4:	shrl $16, %eax
+	andl $31, %eax
+	movl %eax, ld_dest
 	jmp .Lstep
+	.section .rodata
+ld_prod:				# primary opcodes that load into rt
+	.byte 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0
+	.byte 1,0,0,0,0,0,0,0, 0,0,1,1,0,0,0,0	# COP0 (MFC0), LDL, LDR
+	.byte 1,1,1,1,1,1,1,1, 0,0,0,0,0,0,0,0	# LB .. LWU
+	.byte 1,0,0,0,1,0,0,1, 0,0,0,0,0,0,0,0	# LL, LLD, LD
+	.text
+	.bss
+	.globl cur_insn
+cur_insn:	.space 4
+ld_dest:	.space 4
+	.text
 
 .Levents:
 	call run_events
