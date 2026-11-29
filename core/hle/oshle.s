@@ -755,82 +755,9 @@ os_yield:
 	movl (%edi), %eax
 	call kseg0_ok
 	jc 9f
-1:	movl y_P, %eax			# (SDKs with a previous-thread variable)
-	testl %eax, %eax
-	jz 2f
-	movl %ebx, (%eax)
-2:	movl cop0+12*4, %eax		# sr = Status | EXL
-	orl $2, %eax
-	movl %eax, C_SR(%ebx)
-	movl $16, %esi			# s0..s7, gp, sp, s8, ra (64-bit, GETHI)
-3:	cmpl $24, %esi
-	jne 4f
-	movl $28, %esi
-4:	movl ctx_off(,%esi,4), %ecx
-	movl gpr(,%esi,8), %eax
-	movl %eax, 4(%ebx,%ecx)
-	movl %eax, %edx
-	sarl $31, %edx
-	cmpl gpr_tag(,%esi,4), %eax
-	jne 5f
-	movl gpr+4(,%esi,8), %edx
-5:	movl %edx, (%ebx,%ecx)
-	incl %esi
-	cmpl $32, %esi
-	jb 3b
-	movl gpr+31*8, %eax		# pc = ra
-	movl %eax, C_PC(%ebx)
-	cmpl $0, 0x18(%ebx)		# FPU: fpcsr, f20..f30
-	je 7f
-	movl fcr31, %eax
-	movl %eax, C_FPCSR(%ebx)
-	movl $20, %esi
-6:	movl %esi, %eax
-	movl $1, %edx
-	call fpr_addr
-	movl 4(%eax), %edx
-	movl %edx, C_FP(%ebx,%esi,4)
-	movl (%eax), %edx
-	movl %edx, C_FP+4(%ebx,%esi,4)
-	addl $2, %esi
-	cmpl $32, %esi
-	jb 6b
-7:	movl C_SR(%ebx), %eax		# interrupt mask bits merged into sr
-	movl %eax, %edx
-	andl $0xFF00, %edx
-	jz 8f
-	movl d_M, %ecx
-	movl (%ecx), %ecx
-	notl %ecx
-	andl $0xFF00, %ecx
-	orl %ecx, %edx
-	andl $0xFFFF00FF, %eax
-	orl %edx, %eax
-	movl %eax, C_SR(%ebx)
-8:	movl mi_regs+12, %eax		# rcp = MI mask (+ masked-off saved bits)
-	testl %eax, %eax
-	jz 10f
-	movl d_M, %ecx
-	movl (%ecx), %ecx
-	shrl $16, %ecx
-	notl %ecx
-	andl $0x3F, %ecx
-	andl C_RCP(%ebx), %ecx
-	orl %ecx, %eax
-10:	movl %eax, C_RCP(%ebx)
-	testl %edi, %edi		# __osEnqueueThread(a0, a1)
-	jz 13f
-	movl 4(%ebx), %edx		# priority
-	movl %edi, %esi			# t9 = queue
-11:	movl (%esi), %eax		# t8 = *t9
-	cmpl %edx, 4(%eax)		# t8->priority < ours: insert before it
-	jl 12f
-	movl %eax, %esi
-	jmp 11b
-12:	movl %eax, (%ebx)
-	movl %ebx, (%esi)
-	movl %edi, 8(%ebx)
-13:	call disp_core
+1:	movl gpr+31*8, %eax		# resume at ra; callee-saved registers
+	movl $0, cy_all
+	call ctx_switch
 	movl $1, %eax
 	jmp 14f
 9:	xorl %eax, %eax
@@ -1373,8 +1300,14 @@ q_empty:
 	clc
 9:	ret
 
-# hle_sendmesg -- osSendMesg(a0 = mq, a1 = msg, a2 = flag)
+# hle_sendmesg -- osSendMesg(a0 = mq, a1 = msg, a2 = flag): also when it
+# blocks (BLOCK on a full queue: the thread waits on fullqueue and retries
+# the call when woken) or wakes a WAITING receiver (which may preempt)
+	.bss
+mq_wk:		.space 4		# a thread to wake once the queue is updated
+	.text
 hle_sendmesg:
+	pushl %edi
 	pushl %ebx
 	pushl %esi
 	call mq_load
@@ -1383,18 +1316,38 @@ hle_sendmesg:
 	movl 8(%ebx), %eax
 	cmpl %esi, %eax			# validCount >= msgCount: full
 	jl 1f
-	cmpl $0, gpr+6*8		# NOBLOCK: -1 (else block: decline)
+	cmpl $0, gpr+6*8		# NOBLOCK: -1
+	je 2f
+	cmpl $1, gpr+6*8		# BLOCK: wait on fullqueue, retry later
 	jne 8f
-	movl $-1, %eax
+	call disp_check
+	jc 8f
+	call thr_ok
+	jc 8f
+	movl gpr+4*8, %edi
+	addl $4, %edi
+	movl hle_epc, %eax
+	movw $8, %cx			# OS_STATE_WAITING
+	call yield_now
+	movl $2, %eax
+	jmp 6f
+2:	movl $-1, %eax
 	call set_v0
 	jmp 7f
 1:	testl %esi, %esi		# (the divide's traps are the guest's)
 	jle 8f
-	movl (%ebx), %eax		# a receiver waits: decline (wakes it)
+	movl $0, mq_wk
+	movl (%ebx), %eax		# a receiver waits: it must be WAITING
 	call q_empty
 	jc 8f
-	jnz 8f
-	movl 12(%ebx), %eax		# last = (first + validCount) % msgCount
+	jz 3f
+	call disp_check
+	jc 8f
+	movl gpr+4*8, %eax
+	call wake_check
+	jc 8f
+	movl $1, mq_wk
+3:	movl 12(%ebx), %eax		# last = (first + validCount) % msgCount
 	addl 8(%ebx), %eax
 	cltd
 	idivl %esi
@@ -1411,16 +1364,34 @@ hle_sendmesg:
 	incl 8(%ebx)			# validCount++
 	xorl %eax, %eax
 	call set_v0
+	cmpl $0, mq_wk			# wake the receiver (it may preempt us)
+	je 7f
+	movl gpr+4*8, %eax
+	call wake
+	cmpl $2, %eax
+	jne 7f
+	pushl %edi
+	movl d_R, %edi			# __osEnqueueAndYield(&__osRunQueue)
+	movl gpr+31*8, %eax		# (resume at ra: osSendMesg returned 0)
+	movw $2, %cx			# OS_STATE_RUNNABLE
+	call yield_now
+	popl %edi
+	movl $2, %eax
+	jmp 6f
 7:	movl $1, %eax
-	popl %esi
+6:	popl %esi
 	popl %ebx
+	popl %edi
 	ret
 8:	xorl %eax, %eax
 	popl %esi
 	popl %ebx
+	popl %edi
 	ret
 
-# hle_recvmesg -- osRecvMesg(a0 = mq, a1 = OSMesg *msg or NULL, a2 = flag)
+# hle_recvmesg -- osRecvMesg(a0 = mq, a1 = OSMesg *msg or NULL, a2 = flag):
+# also when it blocks (waits on mtqueue, retries when woken) or wakes a
+# WAITING sender
 hle_recvmesg:
 	pushl %ebx
 	pushl %esi
@@ -1429,18 +1400,39 @@ hle_recvmesg:
 	jc 8f
 	cmpl $0, 8(%ebx)		# empty
 	jne 1f
-	cmpl $0, gpr+6*8		# NOBLOCK: -1 (else block: decline)
+	cmpl $0, gpr+6*8		# NOBLOCK: -1
+	je 2f
+	cmpl $1, gpr+6*8		# BLOCK: wait on mtqueue, retry later
 	jne 8f
-	movl $-1, %eax
+	call disp_check
+	jc 8f
+	call thr_ok
+	jc 8f
+	movl gpr+4*8, %edi
+	movl hle_epc, %eax
+	movw $8, %cx			# OS_STATE_WAITING
+	call yield_now
+	movl $2, %eax
+	jmp 6f
+2:	movl $-1, %eax
 	call set_v0
 	jmp 7f
 1:	movl 16(%ebx), %esi		# msgCount
 	testl %esi, %esi
 	jle 8f
-	movl 4(%ebx), %eax		# a sender waits: decline (wakes it)
+	movl $0, mq_wk
+	movl 4(%ebx), %eax		# a sender waits: it must be WAITING
 	call q_empty
 	jc 8f
-	jnz 8f
+	jz 3f
+	call disp_check
+	jc 8f
+	movl gpr+4*8, %eax
+	addl $4, %eax
+	call wake_check
+	jc 8f
+	movl $1, mq_wk
+3:
 	movl 12(%ebx), %eax		# &msg[first]
 	shll $2, %eax
 	addl 20(%ebx), %eax
@@ -1465,8 +1457,21 @@ hle_recvmesg:
 	decl 8(%ebx)			# validCount--
 	xorl %eax, %eax
 	call set_v0
+	cmpl $0, mq_wk			# wake the sender (it may preempt us)
+	je 7f
+	movl gpr+4*8, %eax
+	addl $4, %eax
+	call wake
+	cmpl $2, %eax
+	jne 7f
+	movl d_R, %edi
+	movl gpr+31*8, %eax		# (resume at ra: osRecvMesg returned 0)
+	movw $2, %cx
+	call yield_now
+	movl $2, %eax
+	jmp 6f
 7:	movl $1, %eax
-	popl %edi
+6:	popl %edi
 	popl %esi
 	popl %ebx
 	ret
@@ -1598,5 +1603,190 @@ hle_mtxf2l:
 8:	xorl %eax, %eax
 9:	popl %edi
 	popl %esi
+	popl %ebx
+	ret
+
+# ctx_switch(ebx = running thread, edi = queue to enqueue it in or 0, eax =
+# the pc it resumes at; cy_all: save every GPR, else the callee-saved ones)
+# -- __osEnqueueAndYield's work: save the context, enqueue, dispatch the
+# run queue's head
+	.bss
+cy_pc:		.space 4
+cy_all:		.space 4
+	.globl hle_epc
+hle_epc:	.space 4		# the hooked routine's entry (emitted store)
+	.text
+ctx_switch:
+	pushl %esi
+	movl %eax, cy_pc
+	movl y_P, %eax			# (SDKs with a previous-thread variable)
+	testl %eax, %eax
+	jz 2f
+	movl %ebx, (%eax)
+2:	movl cop0+12*4, %eax		# sr = Status | EXL
+	orl $2, %eax
+	movl %eax, C_SR(%ebx)
+	movl $16, %esi			# s0..s7, gp, sp, s8, ra (64-bit, GETHI)
+	cmpl $0, cy_all			# (or every GPR in the context)
+	je 4f
+	movl $1, %esi
+	jmp 4f
+3:	cmpl $24, %esi
+	jne 4f
+	cmpl $0, cy_all
+	jne 4f
+	movl $28, %esi
+4:	movl ctx_off(,%esi,4), %ecx
+	testl %ecx, %ecx
+	jz 15f
+	movl gpr(,%esi,8), %eax
+	movl %eax, 4(%ebx,%ecx)
+	movl %eax, %edx
+	sarl $31, %edx
+	cmpl gpr_tag(,%esi,4), %eax
+	jne 5f
+	movl gpr+4(,%esi,8), %edx
+5:	movl %edx, (%ebx,%ecx)
+15:	incl %esi
+	cmpl $32, %esi
+	jb 3b
+	movl cy_pc, %eax		# pc
+	movl %eax, C_PC(%ebx)
+	cmpl $0, 0x18(%ebx)		# FPU: fpcsr, f20..f30
+	je 7f
+	movl fcr31, %eax
+	movl %eax, C_FPCSR(%ebx)
+	movl $20, %esi
+6:	movl %esi, %eax
+	movl $1, %edx
+	call fpr_addr
+	movl 4(%eax), %edx
+	movl %edx, C_FP(%ebx,%esi,4)
+	movl (%eax), %edx
+	movl %edx, C_FP+4(%ebx,%esi,4)
+	addl $2, %esi
+	cmpl $32, %esi
+	jb 6b
+7:	movl C_SR(%ebx), %eax		# interrupt mask bits merged into sr
+	movl %eax, %edx
+	andl $0xFF00, %edx
+	jz 8f
+	movl d_M, %ecx
+	movl (%ecx), %ecx
+	notl %ecx
+	andl $0xFF00, %ecx
+	orl %ecx, %edx
+	andl $0xFFFF00FF, %eax
+	orl %edx, %eax
+	movl %eax, C_SR(%ebx)
+8:	movl mi_regs+12, %eax		# rcp = MI mask (+ masked-off saved bits)
+	testl %eax, %eax
+	jz 10f
+	movl d_M, %ecx
+	movl (%ecx), %ecx
+	shrl $16, %ecx
+	notl %ecx
+	andl $0x3F, %ecx
+	andl C_RCP(%ebx), %ecx
+	orl %ecx, %eax
+10:	movl %eax, C_RCP(%ebx)
+	testl %edi, %edi		# __osEnqueueThread(a0, a1)
+	jz 13f
+	movl 4(%ebx), %edx		# priority
+	movl %edi, %esi			# t9 = queue
+11:	movl (%esi), %eax		# t8 = *t9
+	cmpl %edx, 4(%eax)		# t8->priority < ours: insert before it
+	jl 12f
+	movl %eax, %esi
+	jmp 11b
+12:	movl %eax, (%ebx)
+	movl %ebx, (%esi)
+	movl %edi, 8(%ebx)
+13:	call disp_core
+	popl %esi
+	ret
+
+# enq_thread(eax = thread, edx = queue head address) -- __osEnqueueThread:
+# before the first thread of lower priority (the tail sentinel has -1)
+enq_thread:
+	pushl %esi
+	pushl %ebx
+	movl %eax, %ebx
+	movl 4(%ebx), %ecx
+	movl %edx, %esi
+1:	movl (%esi), %eax
+	cmpl %ecx, 4(%eax)
+	jl 2f
+	movl %eax, %esi
+	jmp 1b
+2:	movl %eax, (%ebx)
+	movl %ebx, (%esi)
+	movl %edx, 8(%ebx)
+	popl %ebx
+	popl %esi
+	ret
+
+# thr_ok -> CF set unless the queue at a0 and the running thread are plain
+# KSEG0 RDRAM (the thread code uses guest pointers as host addresses)
+thr_ok:
+	movl gpr+4*8, %eax
+	call kseg0_ok
+	jc 9f
+	movl d_T, %eax
+	movl (%eax), %eax
+	call kseg0_ok
+9:	ret
+
+# wake_check(eax = queue head address) -> CF set: decline (the head thread
+# is not WAITING, or a pointer is not plain RDRAM); else eax = the thread
+wake_check:
+	pushl %eax
+	call thr_ok
+	popl %eax
+	jc 9f
+	call kseg0_ok
+	jc 9f
+	movl (%eax), %eax		# t
+	pushl %eax
+	call kseg0_ok
+	popl %eax
+	jc 9f
+	cmpw $8, 0x12(%eax)		# OS_STATE_WAITING (u16 at 0x10)
+	jne 9f
+	clc
+	ret
+9:	stc
+	ret
+
+# wake(eax = queue head address, thread known WAITING) -> eax = 1, or 2 if
+# the running thread must yield to it: __osPopThread + osStartThread
+wake:
+	movl (%eax), %edx		# pop
+	movl (%edx), %ecx
+	movl %ecx, (%eax)
+	movw $2, 0x12(%edx)		# OS_STATE_RUNNABLE
+	movl %edx, %eax
+	movl d_R, %edx
+	call enq_thread
+	movl d_T, %eax			# running->priority < run queue head's?
+	movl (%eax), %eax
+	movl 4(%eax), %ecx
+	movl d_R, %edx
+	movl (%edx), %edx
+	movl $1, %eax
+	cmpl 4(%edx), %ecx
+	jge 1f
+	movl $2, %eax
+1:	ret
+
+# yield_now(edi = queue, eax = resume pc, cx = state) -- the running thread
+# leaves: state, every GPR saved (v0 as it stands), enqueued, dispatch
+yield_now:
+	pushl %ebx
+	movl d_T, %edx
+	movl (%edx), %ebx
+	movw %cx, 0x12(%ebx)
+	movl $1, cy_all
+	call ctx_switch
 	popl %ebx
 	ret

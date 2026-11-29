@@ -4490,6 +4490,41 @@ opt_hle_call:
 	movl $4, %eax
 	jmp jcc32
 
+# opt_hle_epc(eax=entry) -- movl $entry, hle_epc (the hooked routine's
+# address, for natives that may resume the call later)
+	.globl opt_hle_epc
+opt_hle_epc:
+	pushl %eax
+	movl $0xC7, xo
+	movl $0, xr
+	movl $hle_epc, xa
+	call E_RA
+	popl %eax
+	OD
+	ret
+
+# opt_hle_switch -- after opt_hle_call: a native that switched threads
+# returns 2: cmpl $2, %eax ; je (cold) charge and leave at pc
+	.globl opt_hle_switch
+opt_hle_switch:
+	movl $7, xr
+	movl $EAX, xm
+	movl $2, xi
+	call E_RI
+	movl $4, %eax
+	call jcc32
+	pushl %eax
+	call cold_on
+	movl (%esp), %eax
+	call patch_here
+	movl c_n, %edx
+	movl %edx, fv+K_CYC*4
+	movl $tpl_X_JX, %eax
+	call emit_tpl
+	call cold_off
+	addl $4, %esp
+	ret
+
 # ------------------------------------------------------------------ FPR use/def
 # insn_fud(eax=insn) -> eax = FPRs read, edx = FPRs written (by number;
 # a 64-bit operand reads both registers of its pair, a 64-bit result
