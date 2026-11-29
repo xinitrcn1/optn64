@@ -292,6 +292,10 @@ hle_sigs:
 	.long 0x904f0000, 0x24e70004, 0x24630004, 0xa06ffffc, 0x90580001
 	.long 0x24420004, 0xa078fffd, 0x9059fffe, 0xa079fffe, 0x9048ffff
 	.long 0x14e6fff5, 0xa068ffff, 0x03e00008, 0x00000000
+	.long 23, 12	# memcpy (OoT): bytes a1 -> a0, v0 = a0
+	.long 0x00801025, 0x18c00007, 0x00a01825, 0x906e0000, 0x24c6ffff
+	.long 0x24420001, 0x24630001, 0x1cc0fffb, 0xa04effff, 0x00801025
+	.long 0x03e00008, 0x00000000
 	.long 0x80000016	# strcmp (Paper Mario's libc), masked
 	.long 13	# words
 	.long 0x90860000, 0x24840000, 0x90a20000, 0x30c300ff, 0x304200ff
@@ -303,17 +307,17 @@ hle_fn:	.long 0, 0, hle_bzero, hle_bcopy, os_dispatch, os_yield, hle_yay0, os_ex
 	.long hle_v2p, hle_sendmesg, hle_recvmesg, hle_mtxcatf, hle_mtxf2l
 	.long hle_setintmask, hle_rotatef, hle_normalize, hle_identf
 	.long hle_sinf_a, hle_cosf_a, hle_sinf_b, hle_cosf_b
-	.long hle_bytecopy, hle_strcmp
+	.long hle_bytecopy, hle_strcmp, hle_memcpy
 	.globl hle_cyc
 hle_cyc:	.long 8, 8, 8, 8, 100, 170, 8, 110	# cycles charged per kind
 	.long 14, 70, 70, 300, 180, 40, 260, 40, 20
 	.long 63, 67, 63, 71			# (sinf / cosf adjust per path)
-	.long 9, 11				# (byte copy / strcmp: + per byte)
+	.long 9, 11, 6				# (copies / strcmp: + per byte)
 	.globl hle_host
 hle_host:	.long 0, 0, 40, 60, 500, 700, 40, 450	# host instructions a call costs
 	.long 12, 50, 50, 220, 140, 60, 120, 40, 20
 	.long 50, 50, 50, 50
-	.long 60, 40
+	.long 60, 40, 50
 	.globl hle_epc_kinds
 hle_epc_kinds:	.long (1 << 9) | (1 << 10) | (1 << 13)	# store hle_epc, may return 2
 					# (estimates; for the profile ratio)
@@ -574,6 +578,46 @@ hle_bytecopy:
 	VERIFY_FIT 9
 	.endif
 	addl $3, cyc_left		# n <= 0: 6
+5:	movl gpr+4*8, %eax		# v0 = a0
+	movl %eax, gpr+2*8
+	movl $1, %eax
+	jmp 10f
+9:	xorl %eax, %eax
+10:	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+
+# hle_memcpy -- OoT's memcpy (a0 = dst, a1 = src, a2 = length): v0 = a0,
+# the bytes forwards (copy_fwd); 6 + 6 n guest instructions (n <= 0: 6)
+hle_memcpy:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	movl gpr+6*8, %ecx
+	testl %ecx, %ecx
+	jle 5f
+	cmpl $RDRAM_SIZE, %ecx
+	jae 9f
+	movl gpr+5*8, %eax
+	call rd_range
+	jc 9f
+	movl %eax, %esi			# src phys
+	movl gpr+4*8, %eax
+	call rd_range
+	jc 9f
+	movl %eax, %ebx			# dst phys
+	leal (%ecx,%ecx,2), %eax	# 6 n beyond hle_cyc
+	addl %eax, %eax
+	.ifdef INL_EDGE
+	VERIFY_FIT 6
+	.endif
+	subl %eax, cyc_left
+	pushl %ecx
+	call copy_fwd
+	popl %ecx
+	movl %ebx, %eax
+	call code_range_written
 5:	movl gpr+4*8, %eax		# v0 = a0
 	movl %eax, gpr+2*8
 	movl $1, %eax
