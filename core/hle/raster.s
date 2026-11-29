@@ -106,12 +106,13 @@ ras_none:
 	ret
 
 # Frame skipping (an approximation, off unless ras_skip_n is set: DOS
-# O64SKIP=n, or OPTDEFS --defsym SKIP=n): of every n+1 graphics tasks only
-# the first is rasterized (the CPU kernel); the others' primitives are
-# dropped.  The images they would have drawn are remembered (sk_*), and the
-# presenter keeps the screen as it is while the VI shows one of them, so a
-# double-buffered game shows every (n+1)th frame.  Games that read their
-# images back see the stale contents.
+# O64SKIP=n, or OPTDEFS --defsym SKIP=n): of every n+1 frames only the
+# first is rasterized (the CPU kernel); the others' primitives are dropped.
+# A frame starts when drawing moves to another screen image (one the VI has
+# shown: sk_org); primitives into other images (depth, render-to-texture)
+# are always drawn.  The images of dropped frames are remembered (sk_*),
+# and the presenter keeps the screen as it is while the VI shows one of
+# them.  Games that read their screen images back see stale contents.
 	.ifndef SKIP
 	.set SKIP, 0
 	.endif
@@ -122,54 +123,87 @@ ras_skip_n:	.long SKIP
 	.bss
 	.balign 4
 	.globl sk_addr, sk_flag
-ras_skip:	.space 4		# this task's primitives are dropped
+ras_skip:	.space 4		# this frame's primitives are dropped
 ras_cnt:	.space 4
-sk_addr:	.space 4*4		# colour images lately drawn to ...
-sk_flag:	.space 4*4		# ... by a dropped (1) or drawn task
+sk_cur:		.space 4		# the screen image being drawn
+sk_addr:	.space 4*4		# screen images lately drawn to ...
+sk_flag:	.space 4*4		# ... by a dropped (1) or drawn frame
 sk_next:	.space 4
+sk_org:		.space 4*4		# VI origins lately shown
+sk_onext:	.space 4
 	.text
-# ras_frame -- a graphics task starts (gfx.s): drop its primitives?
-	.globl ras_frame
-ras_frame:
-	movl $0, ras_skip
-	movl ras_skip_n, %ecx
-	jecxz 9f
-	cmpl $raster_tri, rk_tri	# (the CPU kernel only)
-	jne 9f
+# ras_shown -- a VI field: remember its ORIGIN (keeps every register)
+	.globl ras_shown
+ras_shown:
+	pushl %eax
+	pushl %ecx
+	movl vi_regs+1*4, %eax
+	xorl %ecx, %ecx
+1:	cmpl sk_org(,%ecx,4), %eax
+	je 9f
+	incl %ecx
+	cmpl $4, %ecx
+	jb 1b
+	movl sk_onext, %ecx
+	incl sk_onext
+	andl $3, sk_onext
+	movl %eax, sk_org(,%ecx,4)
+9:	popl %ecx
+	popl %eax
+	ret
+# ras_mark -- a primitive into cimg_addr: CF set when it is dropped (a
+# screen image in a dropped frame); keeps every register (raster_tri's
+# arguments are in eax, edx, ecx)
+ras_mark:
+	pushl %eax
+	pushl %ecx
+	pushl %edx
+	movl cimg_addr, %edx
+	xorl %ecx, %ecx			# a screen image? an origin within its
+1:	movl sk_org(,%ecx,4), %eax	# first 64 KiB (the VI starts a row or
+	subl %edx, %eax			# so in)
+	cmpl $0x10000, %eax
+	jb 2f
+	incl %ecx
+	cmpl $4, %ecx
+	jb 1b
+	jmp 8f				# no: drawn
+2:	cmpl sk_cur, %edx		# another screen image: a new frame
+	je 3f
+	movl %edx, sk_cur
 	movl ras_cnt, %eax
 	incl %eax
-	cmpl %ecx, %eax
-	jbe 1f
+	cmpl ras_skip_n, %eax
+	jbe 4f
 	xorl %eax, %eax
-1:	movl %eax, ras_cnt
+4:	movl %eax, ras_cnt
 	testl %eax, %eax
 	setnz %al
 	movzbl %al, %eax
 	movl %eax, ras_skip
-9:	ret
-# ras_mark -- a primitive into cimg_addr: remember the image as dropped or
-# drawn; CF set when the primitive is dropped (keeps every register:
-# raster_tri's arguments are in eax, edx, ecx)
-ras_mark:
-	pushl %eax
-	pushl %ecx
-	movl cimg_addr, %eax
-	xorl %ecx, %ecx
-1:	cmpl sk_addr(,%ecx,4), %eax
-	je 2f
+3:	xorl %ecx, %ecx			# remember it
+5:	cmpl sk_addr(,%ecx,4), %edx
+	je 6f
 	incl %ecx
 	cmpl $4, %ecx
-	jb 1b
-	movl sk_next, %ecx		# a new image: the oldest entry
+	jb 5b
+	movl sk_next, %ecx
 	incl sk_next
 	andl $3, sk_next
-	movl %eax, sk_addr(,%ecx,4)
-2:	movl ras_skip, %eax
+	movl %edx, sk_addr(,%ecx,4)
+6:	movl ras_skip, %eax
 	movl %eax, sk_flag(,%ecx,4)
+	testl %eax, %eax
+	jz 8f
+	popl %edx
 	popl %ecx
-	cmpl $1, %eax			# CF = (eax < 1): drawn
 	popl %eax
-	cmc
+	stc
+	ret
+8:	popl %edx
+	popl %ecx
+	popl %eax
+	clc
 	ret
 
 # ------------------------------------------------------------------ init

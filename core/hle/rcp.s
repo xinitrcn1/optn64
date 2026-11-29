@@ -252,7 +252,10 @@ vi_w:
 # vi_field -- event: start of a new field
 	.globl vi_field
 vi_field:
-	call time_now
+	cmpl $0, ras_skip_n		# (frame skipping: the images shown)
+	je 1f
+	call ras_shown
+1:	call time_now
 	movl %eax, field_start
 	incl field_no
 	movl $MI_VI, %eax

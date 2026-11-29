@@ -220,7 +220,6 @@ gfx_task:
 	decl gfx_capture
 1:
 	.endif
-	call ras_frame			# (frame skipping)
 	call gfx_ucode_kind		# which graphics microcode?
 	movl $f3d_tab, gfx_tab
 	cmpl $UC_S2DEX, %eax
