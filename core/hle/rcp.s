@@ -351,6 +351,27 @@ vi_present:
 	jae .Lslowrow
 	cmpl $2, vp_bpp
 	jne 9f
+	testl $2, %eax			# word-aligned, even width: two pixels
+	jnz 8f				# per RDRAM word (the first in its high
+	testl $1, %ecx			# half)
+	jnz 8f
+2:	movl rdram(%eax), %edx
+	movzbl %dh, %ebx
+	movzbl %dl, %esi
+	movl vi_hi(,%ebx,4), %ebx
+	orl vi_lo(,%esi,4), %ebx
+	movl %ebx, 4(%edi)
+	shrl $16, %edx
+	movzbl %dh, %ebx
+	movzbl %dl, %esi
+	movl vi_hi(,%ebx,4), %ebx
+	orl vi_lo(,%esi,4), %ebx
+	movl %ebx, (%edi)
+	addl $8, %edi
+	addl $4, %eax
+	subl $2, %ecx
+	jnz 2b
+	jmp .Lrow_next
 8:	movl %eax, %edx			# RGBA5551: hi_tab[high byte] | lo_tab[low]
 	xorl $2, %edx
 	movzwl rdram(%edx), %edx
