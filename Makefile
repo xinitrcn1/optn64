@@ -59,6 +59,10 @@ INCS=		core/common/defs.inc core/hle/rdp.inc ${GEN}/layout.inc
 
 all: ${B}/optn64 ${B}/optn64-lle ${B}/optn64-core ${B}/optn64-core-lle ${EXTRA}
 
+${GEN}/rsptab.inc: tools/genrsptab.py
+	@mkdir -p ${GEN}
+	${PYTHON} tools/genrsptab.py ${.TARGET}
+
 ${GEN}/layout.h ${GEN}/layout.inc: tools/layout.def tools/genlayout.py
 	@mkdir -p ${GEN}
 	${PYTHON} tools/genlayout.py tools/layout.def ${GEN}/layout.h ${GEN}/layout.inc
@@ -102,7 +106,7 @@ ${B}/hle/${s:.s=.o}: core/hle/${s} ${INCS} ${GEN}/hle/rec_kinds.inc
 .endfor
 .for s in ${LLE_SRCS}
 OBJS_lle+=	${B}/lle/${s:.s=.o}
-${B}/lle/${s:.s=.o}: core/lle/${s} core/lle/lle.inc ${INCS}
+${B}/lle/${s:.s=.o}: core/lle/${s} core/lle/lle.inc ${INCS} ${GEN}/rsptab.inc
 	@mkdir -p ${B}/lle
 	${AS} ${ASFLAGS} --defsym LLE=1 -I core/common -I core/lle -I ${GEN} -o ${.TARGET} core/lle/${s}
 .endfor
