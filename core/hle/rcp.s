@@ -259,7 +259,9 @@ vi_field:
 	.ifdef DEBUG
 	call stats_field
 	.endif
+	TSCP_BEGIN
 	call vi_present
+	TSCP_END tscp_vi
 	movl $EV_VI, %eax
 	movl field_cyc, %edx
 	jmp ev_schedule
@@ -1289,6 +1291,20 @@ stats_field:
 	DMSG "/"
 	DHEX st_ph+28
 	.endif
+	.ifdef TSCPROF
+	DMSG " tsc gfx "
+	DHEX tscp_gfx+4
+	DHEX tscp_gfx
+	DMSG " aud "
+	DHEX tscp_aud+4
+	DHEX tscp_aud
+	DMSG " vi "
+	DHEX tscp_vi+4
+	DHEX tscp_vi
+	DMSG " ras "
+	DHEX tscp_ras+4
+	DHEX tscp_ras
+	.endif
 	DMSG " cc "
 	pushl %eax			# (keeps every register: a time-dependent
 	pushl %edx			# value must never leak into emulation)
@@ -1325,4 +1341,17 @@ stats_field:
 	DHEX pc
 	DNL
 1:	ret
+	.endif
+
+	.ifdef TSCPROF
+	.bss
+	.globl tscp_t0, tscp_t1, tscp_gfx, tscp_aud, tscp_vi, tscp_ras
+	.balign 8
+tscp_t0:	.space 8
+tscp_t1:	.space 8
+tscp_ras:	.space 8
+tscp_gfx:	.space 8
+tscp_aud:	.space 8
+tscp_vi:	.space 8
+	.text
 	.endif

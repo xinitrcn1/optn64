@@ -30,12 +30,16 @@ rsp_start:
 1:	.ifdef DEBUG
 	incl st_gfx
 	.endif
+	TSCP_BEGIN
 	call gfx_task
+	TSCP_END tscp_gfx
 	jmp 3f
 2:	.ifdef DEBUG
 	incl st_aud
 	.endif
+	TSCP_BEGIN
 	call audio_task
+	TSCP_END tscp_aud
 3:	movl $EV_SP, %eax
 	movl $SP_TASK_CYC, %edx
 	jmp ev_schedule

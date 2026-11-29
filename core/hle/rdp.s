@@ -548,7 +548,9 @@ rc_fillrect:
 	shrl $2, %edx
 	andl $0x3FF, %edx		# uly
 	pushl %edx
+	TSCP_BEGIN1
 	call raster_fillrect		# (esp): uly ulx lry lrx
+	TSCP_END1 tscp_ras
 	addl $16, %esp
 	ret
 
@@ -575,7 +577,9 @@ rc_texrectflip:
 	pushl %ecx			# ulx
 	andl $0xFFF, %edx
 	pushl %edx			# uly
+	TSCP_BEGIN1
 	call raster_texrect		# (esp): uly ulx lry lrx tile flip
+	TSCP_END1 tscp_ras
 	addl $24, %esp
 	ret
 

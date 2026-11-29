@@ -75,3 +75,54 @@
 	movl $0, c_cat+8
 	movl $0, c_cat+12
 	.endm
+
+# TSCPROF (OPTDEFS): cumulative rdtsc time of a phase, for machines without a
+# profiler (the DOS bench); never read by emulation
+	.macro TSCP_BEGIN
+	.ifdef TSCPROF
+	pushl %eax
+	pushl %edx
+	rdtsc
+	movl %eax, tscp_t0
+	movl %edx, tscp_t0+4
+	popl %edx
+	popl %eax
+	.endif
+	.endm
+	.macro TSCP_END cnt
+	.ifdef TSCPROF
+	pushl %eax
+	pushl %edx
+	rdtsc
+	subl tscp_t0, %eax
+	sbbl tscp_t0+4, %edx
+	addl %eax, \cnt
+	adcl %edx, \cnt+4
+	popl %edx
+	popl %eax
+	.endif
+	.endm
+	.macro TSCP_BEGIN1
+	.ifdef TSCPROF
+	pushl %eax
+	pushl %edx
+	rdtsc
+	movl %eax, tscp_t1
+	movl %edx, tscp_t1+4
+	popl %edx
+	popl %eax
+	.endif
+	.endm
+	.macro TSCP_END1 cnt
+	.ifdef TSCPROF
+	pushl %eax
+	pushl %edx
+	rdtsc
+	subl tscp_t1, %eax
+	sbbl tscp_t1+4, %edx
+	addl %eax, \cnt
+	adcl %edx, \cnt+4
+	popl %edx
+	popl %eax
+	.endif
+	.endm
