@@ -71,6 +71,7 @@ mem_c:		.space 4
 	.globl raster_init
 raster_init:
 	call bl_recip_init
+	call cc_tab_init
 	pushl %ebx
 	xorl %ebx, %ebx
 1:	movl %ebx, %eax			# r
@@ -224,7 +225,15 @@ pp_setup:
 	CCF %edx, 3, 7, ac_abd_map
 	CCF %edx, 18, 7, ac_c_map
 	CCF %edx, 0, 7, ac_abd_map
-
+	movl $pp_cc, %esi		# the per-pixel form
+	movl $pp_cx, %edi
+	call cx_build
+	cmpl $0, pp_two
+	je 1f
+	movl $pp_cc+32, %esi
+	movl $pp_cx+CX_SZ, %edi
+	call cx_build
+1:
 	movl om_l, %eax
 	xorl %ecx, %ecx
 	testl $OML_ZCMP, %eax
@@ -1022,6 +1031,237 @@ cc_eval:
 	popl %edi
 	ret
 
+
+# ------------------------------------------------------------------ combiner, prepared
+
+# The per-pixel combiner (cc_run) works from pp_cx, built by pp_setup from
+# pp_cc: per cycle and per channel the four input bytes' addresses, with
+# the alpha-replicated inputs (TEXEL0/1 alpha, SHADE alpha, COMBINED
+# alpha) read as the alpha byte of their colour, so pp_pixel no longer
+# replicates them; and per group (R,G,B / A) a kind: a copy when the
+# result is an input (C = 0, A = B, or (A - 0) * 1 + 0), A * C when B and
+# D are 0 (no clamp needed), else the full (A - B) * C + D.  Products come
+# from a quarter-square table (a*c = q(a+c) - q(a-c), q(x) = x*x/4), the
+# 0..255 clamp from a table.
+	.set CX_KR,	0	# code for R,G,B
+	.set CX_KA,	4	# code for A
+	.set CX_P,	8	# 4 channels x A B C D byte addresses
+	.set CX_SZ,	72
+	.bss
+	.balign 4
+pp_cx:		.space 2*CX_SZ
+cc_out:		.space 4
+qsq_lo:		.space 511*4		# q(-511) .. q(-1)
+qsq:		.space 512*4		# q(0) .. q(511)
+clamp8_lo:	.space 255		# -255 .. -1 -> 0
+clamp8:		.space 511		# 0 .. 510 -> 0 .. 255
+	.text
+
+# cc_tab_init -- the product and clamp tables
+cc_tab_init:
+	movl $-511, %ecx
+1:	movl %ecx, %eax
+	imull %ecx, %eax
+	shrl $2, %eax
+	movl %eax, qsq(,%ecx,4)
+	incl %ecx
+	cmpl $512, %ecx
+	jl 1b
+	movl $-255, %ecx
+2:	movl %ecx, %eax
+	testl %eax, %eax
+	jns 3f
+	xorl %eax, %eax
+3:	cmpl $255, %eax
+	jle 4f
+	movl $255, %eax
+4:	movb %al, clamp8(%ecx)
+	incl %ecx
+	cmpl $511, %ecx
+	jl 2b
+	ret
+
+# cx_build(esi=&pp_cc cycle (8 slot pointers), edi=&pp_cx cycle)
+cx_build:
+	pushl %ebx
+	pushl %ebp
+	xorl %ebp, %ebp			# channel
+1:	xorl %ebx, %ebx			# input A B C D
+2:	movl %ebp, %edx
+	xorl %eax, %eax
+	cmpl $3, %ebp
+	jne 3f
+	movl $4, %eax			# alpha: the second four
+3:	addl %ebx, %eax
+	movl (%esi,%eax,4), %eax
+	call cx_addr
+	movl %ebp, %ecx
+	shll $2, %ecx
+	addl %ebx, %ecx
+	movl %eax, CX_P(%edi,%ecx,4)
+	incl %ebx
+	cmpl $4, %ebx
+	jb 2b
+	incl %ebp
+	cmpl $4, %ebp
+	jb 1b
+	movl %esi, %ebx			# R,G,B kind
+	xorl %ecx, %ecx
+	call cx_kind
+	movl cx_rgb(,%eax,4), %eax
+	movl %eax, CX_KR(%edi)
+	leal 16(%esi), %ebx		# A kind
+	movl $3, %ecx
+	call cx_kind
+	movl cx_a(,%eax,4), %eax
+	movl %eax, CX_KA(%edi)
+	popl %ebp
+	popl %ebx
+	ret
+
+# cx_addr(eax=slot pointer, edx=channel) -> eax = the input byte's address
+cx_addr:
+	cmpl $px+S_T0A*4, %eax
+	je 1f
+	cmpl $px+S_T1A*4, %eax
+	je 2f
+	cmpl $px+S_SHADEA*4, %eax
+	je 3f
+	cmpl $px+S_CMBA*4, %eax
+	je 4f
+	addl %edx, %eax
+	ret
+1:	movl $px+S_T0*4+3, %eax
+	ret
+2:	movl $px+S_T1*4+3, %eax
+	ret
+3:	movl $px+S_SHADE*4+3, %eax
+	ret
+4:	movl $px+S_COMB*4+3, %eax
+	ret
+
+# cx_kind(ebx=&4 slot pointers A B C D, ecx=first channel, edi=&cx) ->
+# eax = 0 general, 1 A*C, 2 copy (from the D addresses; A's put there)
+cx_kind:
+	movl 8(%ebx), %eax
+	cmpl $px+S_ZERO*4, %eax		# C = 0: D
+	je 8f
+	movl (%ebx), %edx
+	cmpl 4(%ebx), %edx		# A = B: D
+	je 8f
+	cmpl $px+S_ZERO*4, 4(%ebx)
+	jne 7f
+	cmpl $px+S_ZERO*4, 12(%ebx)
+	jne 7f
+	cmpl $px+S_ONE*4, %eax		# (A - 0) * 1 + 0: A
+	je 5f
+	movl $1, %eax
+	ret
+5:	movl %ecx, %edx			# D addresses = A addresses
+	shll $4, %edx
+	movl $48, %ecx			# R,G,B: channels 0-2; A: 3
+	cmpl $48, %edx
+	jb 6f
+	movl $64, %ecx
+6:	movl CX_P(%edi,%edx), %eax
+	movl %eax, CX_P+12(%edi,%edx)
+	addl $16, %edx
+	cmpl %ecx, %edx
+	jb 6b
+8:	movl $2, %eax
+	ret
+7:	xorl %eax, %eax
+	ret
+
+	.section .rodata
+	.balign 4
+cx_rgb:	.long cx_rgb_gen, cx_rgb_mul, cx_rgb_copy
+cx_a:	.long cx_a_gen, cx_a_mul, cx_a_copy
+	.text
+
+# CXGEN ch -- cc_out byte ch = clamp((A - B) * C' + D), C' = C + C>>7
+	.macro CXGEN ch
+	movl CX_P+\ch*16(%esi), %eax
+	movzbl (%eax), %eax
+	movl CX_P+\ch*16+4(%esi), %edx
+	movzbl (%edx), %edx
+	subl %edx, %eax
+	movl CX_P+\ch*16+8(%esi), %edx
+	movzbl (%edx), %edx
+	movl %edx, %ecx
+	shrl $7, %ecx
+	addl %ecx, %edx			# 255 -> 256
+	leal (%eax,%edx), %ecx
+	subl %edx, %eax
+	movl qsq(,%ecx,4), %ecx
+	subl qsq(,%eax,4), %ecx		# (A - B) * C'
+	sarl $8, %ecx
+	movl CX_P+\ch*16+12(%esi), %edx
+	movzbl (%edx), %edx
+	addl %edx, %ecx
+	movb clamp8(%ecx), %al
+	movb %al, cc_out+\ch
+	.endm
+
+# CXMUL ch -- A * C' >> 8 (B = D = 0: already 0..255)
+	.macro CXMUL ch
+	movl CX_P+\ch*16(%esi), %eax
+	movzbl (%eax), %eax
+	movl CX_P+\ch*16+8(%esi), %edx
+	movzbl (%edx), %edx
+	movl %edx, %ecx
+	shrl $7, %ecx
+	addl %ecx, %edx
+	leal (%eax,%edx), %ecx
+	subl %edx, %eax
+	movl qsq(,%ecx,4), %ecx
+	subl qsq(,%eax,4), %ecx
+	shrl $8, %ecx
+	movb %cl, cc_out+\ch
+	.endm
+
+# CXCOPY ch -- the byte at the D address
+	.macro CXCOPY ch
+	movl CX_P+\ch*16+12(%esi), %eax
+	movb (%eax), %al
+	movb %al, cc_out+\ch
+	.endm
+
+# cc_run(esi=&pp_cx cycle) -- COMB for this pixel (as cc_eval; COMB is
+# written after all reads, cycle 2 reads cycle 1's)
+cc_run:
+	jmp *CX_KR(%esi)
+cx_rgb_gen:
+	CXGEN 0
+	CXGEN 1
+	CXGEN 2
+	jmp *CX_KA(%esi)
+cx_rgb_mul:
+	CXMUL 0
+	CXMUL 1
+	CXMUL 2
+	jmp *CX_KA(%esi)
+cx_rgb_copy:
+	CXCOPY 0
+	CXCOPY 1
+	CXCOPY 2
+	jmp *CX_KA(%esi)
+cx_a_gen:
+	CXGEN 3
+	movl cc_out, %eax
+	movl %eax, px+S_COMB*4
+	ret
+cx_a_mul:
+	CXMUL 3
+	movl cc_out, %eax
+	movl %eax, px+S_COMB*4
+	ret
+cx_a_copy:
+	CXCOPY 3
+	movl cc_out, %eax
+	movl %eax, px+S_COMB*4
+	ret
+
 # ------------------------------------------------------------------ blender
 
 # BLCH sh -- %ecx = (P.ch * a + M.ch * b) / d for the channel at bit sh
@@ -1238,9 +1478,6 @@ pp_pixel:
 	movl pix_t, %edx
 	call ts_run
 	movl %eax, px+S_T0*4
-	shrl $24, %eax
-	imull $0x01010101, %eax
-	movl %eax, px+S_T0A*4
 4:	cmpl $0, pp_tex1
 	je 5f
 	movl $tp1, %esi
@@ -1248,18 +1485,12 @@ pp_pixel:
 	movl pix_t, %edx
 	call ts_run
 	movl %eax, px+S_T1*4
-	shrl $24, %eax
-	imull $0x01010101, %eax
-	movl %eax, px+S_T1A*4
-5:	movzbl px+S_SHADE*4+3, %eax
-	imull $0x01010101, %eax
-	movl %eax, px+S_SHADEA*4
-	movl $pp_cc, %esi
-	call cc_eval
+5:	movl $pp_cx, %esi
+	call cc_run
 	cmpl $0, pp_two
 	je 6f
-	movl $pp_cc+32, %esi
-	call cc_eval
+	movl $pp_cx+CX_SZ, %esi
+	call cc_run
 6:	movzbl px+S_COMB*4+3, %eax	# alpha compare / alpha as coverage
 	cmpl $0, pp_acmp
 	je 7f
