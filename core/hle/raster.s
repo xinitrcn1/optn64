@@ -1625,12 +1625,28 @@ bx_inv:
 	movl BX_M(%esi), %edi
 	movl BX_A(%esi), %ecx
 	movzbl (%ecx), %ecx
+	testl %ecx, %ecx		# a = 0: M; a = 255: P (exactly)
+	jz .Lbx_m
+	cmpl $255, %ecx
+	je .Lbx_p
 	BXCH 0
 	BXCH 1
 	BXCH 2
 	movb bl_in+3, %al		# alpha passes through
 	movb %al, bl_out+3
 	movl bl_out, %eax
+	popl %ebp
+	popl %edi
+	popl %ebx
+	ret
+.Lbx_p:
+	movl %ebx, %edi
+.Lbx_m:
+	movl (%edi), %eax
+	andl $0x00FFFFFF, %eax
+	movl bl_in, %edx
+	andl $0xFF000000, %edx
+	orl %edx, %eax
 	popl %ebp
 	popl %edi
 	popl %ebx
