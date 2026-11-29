@@ -4540,16 +4540,17 @@ opt_hle_switch:
 # opt_flush: %ecx is never a home).
 	.section .rodata
 	.balign 4
-	# per kind: start, end, host instructions (taken path), patched imm32
-	# offset or -1
-sn_tab:	.long 0, 0, 0, -1
-	.long sn_sqrt, sn_get, 3, -1		# 1 sqrtf
-	.long sn_get, sn_ushr, 2, SN_GET_A	# 2 lui v0 ; jr ra ; lw v0
-	.long sn_ushr, sn_sshr, 20, -1		# 3 __ull_rshift
-	.long sn_sshr, sn_shl, 20, -1		# 4 __ll_rshift
-	.long sn_shl, sn_sins, 20, -1		# 5 __ll_lshift
-	.long sn_sins, sn_coss, 14, SN_SINS_T	# 6 sins
-	.long sn_coss, sn_end, 19, SN_COSS_T	# 7 coss
+	# per kind: start, end, host instructions (usual path), offset of the
+	# patched imm32 or -1, offset of a rel32 to the ordinary call or -1
+sn_tab:	.long 0, 0, 0, -1, -1, 0, 0, 0
+	.long sn_sqrt, sn_get, 3, -1, -1, 0, 0, 0		# 1 sqrtf
+	.long sn_get, sn_ushr, 2, SN_GET_A, -1, 0, 0, 0	# 2 lui v0 ; jr ra ; lw v0
+	.long sn_ushr, sn_sshr, 20, -1, -1, 0, 0, 0	# 3 __ull_rshift
+	.long sn_sshr, sn_shl, 20, -1, -1, 0, 0, 0	# 4 __ll_rshift
+	.long sn_shl, sn_sins, 20, -1, -1, 0, 0, 0	# 5 __ll_lshift
+	.long sn_sins, sn_coss, 14, SN_SINS_T, -1, 0, 0, 0	# 6 sins
+	.long sn_coss, sn_v2p, 19, SN_COSS_T, -1, 0, 0, 0	# 7 coss
+	.long sn_v2p, sn_end, 8, -1, SN_V2P_J, 0, 0, 0	# 8 osVirtualToPhysical
 	# sqrtf: jr ra ; sqrt.s f0, f12 (the SQRT.S template: blocks run at
 	# single precision)
 sn_sqrt:
@@ -4648,16 +4649,32 @@ sn_coss:
 	SINS
 	.set SN_COSS_T, . - 4 - sn_coss
 	SINS2
+	# osVirtualToPhysical, as the native hle_v2p: KSEG0 / KSEG1 -> v0 =
+	# a0 & 0x1FFFFFFF (set_v0: low, tag, high); else the ordinary call
+sn_v2p:
+	movl gpr+4*8, %eax
+	leal -0x80000000(%eax), %edx
+	cmpl $0x40000000, %edx
+	jae .+0x7FFFFFFF		# (rel32 patched)
+	.set SN_V2P_J, . - 4 - sn_v2p
+	andl $0x1FFFFFFF, %eax
+	movl %eax, gpr+2*8
+	movl %eax, gpr_tag+2*4
+	movl $0, gpr+2*8+4
 sn_end:
 	.text
 
 # opt_inl_body(eax=kind, edx=patched value) -- copy the kind's snippet
+	.bss
+	.globl inl_gp
+inl_gp:	.space 4		# rel32 of the jump to the ordinary call, or 0
+	.text
 	.globl opt_inl_body
 opt_inl_body:
 	pushl %esi
 	pushl %edi
 	pushl %ebx
-	shll $4, %eax
+	shll $5, %eax
 	leal sn_tab(%eax), %ebx
 	movl (%ebx), %esi
 	movl 4(%ebx), %ecx
@@ -4669,7 +4686,12 @@ opt_inl_body:
 	testl %ecx, %ecx
 	js 1f
 	movl %edx, (%eax,%ecx)
-1:	movl %edi, jit_ptr
+1:	movl 16(%ebx), %ecx		# its jump to the ordinary call
+	testl %ecx, %ecx
+	js 3f
+	addl %ecx, %eax
+	movl %eax, inl_gp
+3:	movl %edi, jit_ptr
 	cmpl $0, in_stub
 	jne 2f
 	movl 8(%ebx), %eax
@@ -4684,12 +4706,8 @@ opt_inl_body:
 # opt_inl_cu1 -- testl $CU1, Status ; jz to the ordinary call (the guest
 # routine raises Coprocessor Unusable itself); nothing if the block
 # checked it already
-	.bss
-inl_gp:	.space 4
-	.text
 	.globl opt_inl_cu1, opt_inl_slow, opt_inl_def
 opt_inl_cu1:
-	movl $0, inl_gp
 	cmpl $0, c_cu1
 	jne 9f
 	movl $0xF7, xo
@@ -4702,6 +4720,22 @@ opt_inl_cu1:
 	call jcc32
 	movl %eax, inl_gp
 9:	ret
+
+# opt_inl_edge(eax=target) -- (INL_EDGE, verification) the call's own
+# edge as opt_far has it: charge, yield to the routine at the slice end
+	.globl opt_inl_edge
+opt_inl_edge:
+	pushl %eax
+	call charge
+	movl $0xE, %eax			# jle yield (cold)
+	call jcc32
+	pushl %eax
+	call cold_on
+	popl %eax
+	call patch_here
+	popl %eax
+	call exit_pc
+	jmp cold_off
 
 # opt_inl_slow -> eax = 0 if no check jumps here, else 1 (placed)
 opt_inl_slow:

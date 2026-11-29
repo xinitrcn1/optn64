@@ -861,6 +861,8 @@ hle_match:
 	movl (%esi), %eax		# match
 	andl $0x7FFFFFFF, %eax
 	movl %eax, hook_kind
+	movl 4(%esi), %eax		# (its length, for try_inline)
+	movl %eax, hle_mw
 	.ifdef DEBUG
 	incl st_hle
 	.endif
@@ -869,6 +871,8 @@ hle_match:
 	leal 8(%esi,%ecx,4), %esi
 	jmp 1b
 9:	cmpl $0, hook_kind		# thread switching, by its shape
+	jne 12f
+	cmpl $0, hle_sigonly
 	jne 12f
 	movl unit_epc, %eax
 	.ifdef NO_HDISP
@@ -912,7 +916,9 @@ hle_match:
 # routine raises Coprocessor Unusable itself).
 
 	.bss
-inl_kind:	.space 4
+inl_kind:	.space 4		# 1..8 opt.s snippets, 0x100 + k: hooked kind k
+hle_mw:		.space 4		# hle_match: words of the signature matched
+hle_sigonly:	.space 4		# hle_match: signatures only
 inl_cyc:	.space 4		# guest instructions of the routine
 inl_par:	.space 4		# the snippet's patched value
 inl_ng:		.space 4		# ranges the routine's words span (2 at most)
@@ -1144,6 +1150,53 @@ inl_match:
 	popl %esi
 	ret
 
+# inl_hook(eax=target) -> eax = 8 (osVirtualToPhysical: a snippet), 0x100 +
+# kind of another native that can be called from the call site (a leaf
+# returning to ra, no thread switch, no entry needed), or 0; inl_cyc, range
+	.section .rodata
+inl_hkinds:	.long (1 << 2) | (1 << 3) | (1 << 11) | (1 << 12) | (1 << 14) | (1 << 15) | (1 << 16)
+	.text
+inl_hook:
+	.ifdef NO_INL_HOOK
+	xorl %eax, %eax
+	ret
+	.endif
+	pushl unit_epc
+	pushl hook_kind
+	movl %eax, unit_epc
+	movl $0, hook_kind
+	movl $1, hle_sigonly
+	call hle_match
+	movl $0, hle_sigonly
+	movl hook_kind, %eax
+	popl hook_kind
+	popl unit_epc
+	testl %eax, %eax
+	jz 9f
+	cmpl $32, %eax
+	jae 8f
+	movl hle_cyc(,%eax,4), %ecx
+	movl %ecx, inl_cyc
+	pushl %eax
+	movl hle_mw, %edx		# the dependency: the words matched
+	shll $2, %edx
+	movl br_tgt, %eax
+	movl $0, inl_ng
+	call inl_range
+	popl %eax
+	cmpl $8, %eax
+	.ifdef NO_INL_V2P
+	je 8f
+	.else
+	je 9f
+	.endif
+	btl %eax, inl_hkinds
+	jnc 8f
+	orl $0x100, %eax
+	ret
+8:	xorl %eax, %eax
+9:	ret
+
 # try_inline -- at a branch (c_insn, br_tgt, esi = its pc): a jal to an
 # inlined routine is compiled here, both exits included -> eax = 1; else 0
 try_inline:
@@ -1160,8 +1213,12 @@ try_inline:
 	movl br_tgt, %eax
 	call inl_match
 	testl %eax, %eax
+	jnz 10f
+	movl br_tgt, %eax		# a routine with a native replacement?
+	call inl_hook
+	testl %eax, %eax
 	jz 8f
-	movl %eax, inl_kind
+10:	movl %eax, inl_kind
 	movl inl_nd, %ecx		# the unit depends on them
 	xorl %edx, %edx
 7:	movl inl_ga(,%edx,4), %eax
@@ -1194,21 +1251,36 @@ try_inline:
 	jmp 2f
 1:	incl c_n			# (a branch there: a nop, as emit_block)
 2:	call opt_flush
+	.ifdef INL_EDGE			# (verification: the jal's edge kept, so
+	movl br_tgt, %eax		# time slices end where they did)
+	call opt_inl_edge
+	movl $0, c_n
+	.endif
 	cmpl $1, inl_kind		# FPU work: CU1 checked
 	jne 5f
 	call opt_inl_cu1
 5:	HPUSH				# both exits share the path so far
 	pushl c_n
 	movl inl_kind, %eax
-	movl inl_par, %edx
+	cmpl $0x100, %eax
+	jb 11f
+	andl $0xFF, %eax		# the native, called here (as hle_emit)
+	movl hle_host(,%eax,4), %ecx
+	addl %ecx, c_host
+	addl %ecx, c_cat+12
+	movl hle_fn(,%eax,4), %eax
+	call opt_hle_call		# -> rel32 of "declined"
+	movl %eax, inl_gp
+	jmp 15f
+11:	movl inl_par, %edx
 	call opt_inl_body
-	movl inl_cyc, %eax
+15:	movl inl_cyc, %eax
 	addl %eax, c_n
 	cmpl $2, inl_kind		# results in GPRs: v0 (v1)
 	jb 6f
 	movl $2, %eax
 	call opt_inl_def
-	cmpl $6, inl_kind
+	cmpl $6, inl_kind		# (v1: the 64-bit shifts)
 	jae 6f
 	cmpl $3, inl_kind
 	jb 6f
