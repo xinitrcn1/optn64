@@ -399,6 +399,10 @@ fz_n:		.space 4		# entries in the run
 fz_off:		.space 64*4		# $sp offsets
 fz_reg:		.space 64*4		# registers
 fz_N:		.space 4		# frame size
+fz_pos:		.space 64*4		# instruction index of each save/load
+fz_ilv:		.space 64*4		# instruction index of interleaved insns
+fz_nilv:	.space 4
+fz_end:		.space 4		# instructions in the group
 	.globl fuse_skip
 fuse_skip:	.space 4		# delay slot already emitted by a fused epilogue
 	.ifdef DEBUG
@@ -457,7 +461,10 @@ try_fuse:
 	xorl %eax, %eax
 	ret
 
-# ---- prologue: addiu $sp,$sp,-N ; sw rX, off($sp) x k (contiguous slots)
+# ---- prologue: addiu $sp,$sp,-N, then saves `sw rX, off($sp)` (contiguous
+# slots) possibly interleaved with register-only instructions.  Emitted as
+# the pushes, then the interleaved instructions in order.  A save is taken
+# only while no earlier interleaved instruction wrote its register.
 .Lsp_adjust:
 	movswl %ax, %ecx
 	testl %ecx, %ecx
@@ -465,8 +472,12 @@ try_fuse:
 	negl %ecx
 	movl %ecx, fz_N
 	movl $0, fz_n
+	movl $0, fz_nilv
+	xorl %ebp, %ebp			# registers written by interleaved insns
 	movl $1, %ebx			# instruction index
 1:	cmpl $64, fz_n
+	jae 2f
+	cmpl $64, fz_nilv
 	jae 2f
 	leal (%esi,%ebx,4), %eax
 	call not_leader
@@ -476,12 +487,14 @@ try_fuse:
 	shrl $16, %edx
 	andl $0xFFE0, %edx
 	cmpl $0xAFA0, %edx		# sw rt, off($sp)
-	jne 2f
+	jne 3f
 	movl %eax, %edx
 	shrl $16, %edx
 	andl $31, %edx			# rt
 	cmpl $29, %edx
 	je 2f
+	btl %edx, %ebp			# overwritten before its save: stop
+	jc 2f
 	movswl %ax, %eax		# off
 	testl $3, %eax
 	jnz 2f
@@ -492,13 +505,27 @@ try_fuse:
 	movl fz_n, %ecx
 	movl %eax, fz_off(,%ecx,4)
 	movl %edx, fz_reg(,%ecx,4)
+	movl %ebx, fz_pos(,%ecx,4)
 	incl fz_n
 	incl %ebx
 	jmp 1b
-2:	call fz_contiguous		# longest prefix with contiguous offsets
+3:	call fz_regop			# eax = insn -> CF clear: ok, edx = dest
+	jc 2f
+	cmpl $29, %edx			# must not write $sp
+	je 2f
+	btsl %edx, %ebp
+	movl fz_nilv, %ecx
+	movl %ebx, fz_ilv(,%ecx,4)
+	incl fz_nilv
+	incl %ebx
+	jmp 1b
+2:	call fz_contiguous		# longest prefix of saves with contiguous offsets
 	testl %eax, %eax
 	jz .Lfz_none
 	movl %eax, fz_n
+	movl fz_pos-4(,%eax,4), %ebx	# the group ends after the last save taken
+	incl %ebx
+	movl %ebx, fz_end
 	call fz_sort_desc
 	movl fz_N, %eax			# subl N - (top + 4)
 	subl fz_off, %eax
@@ -528,13 +555,22 @@ try_fuse:
 	.endif
 	incl %eax			# + the addiu
 	addl %eax, c_n
+	call fz_emit_ilv		# interleaved instructions inside the group
+	movl fz_end, %eax
 	jmp .Lfz_out
 
-# ---- epilogue: lw rX, off($sp) x k ; addiu $sp,$sp,N  (or jr $ra ; addiu)
+# ---- epilogue: loads `lw rX, off($sp)` (contiguous slots) possibly
+# interleaved with register-only instructions that neither read nor write
+# a register loaded later in the group, nor touch $sp; then optionally
+# addiu $sp,$sp,N (directly, or in the delay slot of jr $ra).  Emitted as
+# the pops, the $sp adjustment, then the interleaved instructions.
 .Lepilogue:
 	movl $0, fz_n
+	movl $0, fz_nilv
 	xorl %ebx, %ebx
 1:	cmpl $64, fz_n
+	jae 2f
+	cmpl $64, fz_nilv
 	jae 2f
 	testl %ebx, %ebx
 	jz 7f
@@ -546,7 +582,7 @@ try_fuse:
 	shrl $16, %edx
 	andl $0xFFE0, %edx
 	cmpl $0x8FA0, %edx		# lw rt, off($sp)
-	jne 2f
+	jne 10f
 	movl %eax, %edx
 	shrl $16, %edx
 	andl $31, %edx
@@ -569,42 +605,63 @@ try_fuse:
 	movl fz_n, %ecx
 	movl %eax, fz_off(,%ecx,4)
 	movl %edx, fz_reg(,%ecx,4)
+	movl %ebx, fz_pos(,%ecx,4)
 	incl fz_n
 	incl %ebx
 	jmp 1b
-2:	cmpl $0, fz_n			# what follows the run?
+10:	cmpl $0, fz_n			# interleaved: only after the first load
+	je 2f
+	call fz_regop
+	jc 2f
+	movl fz_nilv, %ecx
+	movl %ebx, fz_ilv(,%ecx,4)
+	incl fz_nilv
+	incl %ebx
+	jmp 1b
+2:	call fz_epi_cut			# drop loads that an interleaved insn depends on
+	cmpl $0, fz_n
 	je .Lfz_none
-	leal (%esi,%ebx,4), %eax
-	call not_leader
-	jne .Lfz_none
-	movl (%esi,%ebx,4), %eax
-	xorl %ebp, %ebp			# ebp: 0 plain, 1 via jr $ra delay slot
-	cmpl $0x03E00008, %eax		# jr $ra
-	jne 3f
-	movl 4(%esi,%ebx,4), %eax
-	movl $1, %ebp
-3:	movl %eax, %edx
-	shrl $16, %edx
-	cmpl $0x27BD, %edx		# addiu $sp, $sp, N
-	jne .Lfz_none
-	movswl %ax, %eax
-	testl %eax, %eax
-	jle .Lfz_none
-	movl %eax, fz_N
-	movl fz_n, %eax			# the whole run must be contiguous
+	movl fz_n, %eax			# the whole (cut) run must be contiguous
 	pushl %eax
 	call fz_contiguous
 	popl %ecx
 	cmpl %ecx, %eax
 	jne .Lfz_none
-	call fz_sort_desc		# pop lowest slot first: walk from the end
+	movl fz_pos-4(,%eax,4), %ebx	# group ends after the last load
+	incl %ebx
+	movl %ebx, fz_end
+	xorl %ebp, %ebp			# ebp: 0 no addiu, 1 addiu, 2 jr $ra + addiu
+	movl $0, fz_N
+	leal (%esi,%ebx,4), %eax	# what follows the group?
+	call not_leader
+	jne 3f
+	movl (%esi,%ebx,4), %eax
+	movl $1, %ebp
+	cmpl $0x03E00008, %eax		# jr $ra
+	jne 11f
+	movl 4(%esi,%ebx,4), %eax
+	movl $2, %ebp
+11:	movl %eax, %edx
+	shrl $16, %edx
+	cmpl $0x27BD, %edx		# addiu $sp, $sp, N
+	jne 12f
+	movswl %ax, %eax
+	testl %eax, %eax
+	jle 12f
+	movl %eax, fz_N
+	jmp 3f
+12:	xorl %ebp, %ebp
+3:	call fz_sort_desc		# pop lowest slot first: walk from the end
 	movl fz_n, %eax
 	movl fz_off-4(,%eax,4), %ecx	# lowest
 	movl fz_off, %edx		# highest
 	addl $4, %edx
+	testl %ebp, %ebp
+	jz 13f
 	cmpl fz_N, %edx
-	ja .Lfz_none			# slots beyond the frame
-	testl %ecx, %ecx
+	jbe 13f
+	xorl %ebp, %ebp			# slots beyond the frame: keep the addiu
+13:	testl %ecx, %ecx
 	jz 4f
 	movl %ecx, fv+K_ARG0*4
 	movl $tpl_F_ADDSP, %eax
@@ -615,11 +672,18 @@ try_fuse:
 	movl fz_reg(,%ebx,4), %eax
 	call emit_pop
 	jmp 5b
-6:	movl fz_N, %eax			# rest of the frame
-	subl fz_off, %eax
-	subl $4, %eax
+6:	movl fz_off, %eax		# %esp = sp + top + 4 now
+	addl $4, %eax
+	testl %ebp, %ebp
+	jnz 14f
+	movl %eax, fv+K_ARG0*4		# no addiu: back to sp
+	movl $tpl_F_SUBSP, %eax
+	call emit_tpl
+	jmp 7f
+14:	movl fz_N, %ecx			# addiu absorbed: on to sp + N
+	subl %eax, %ecx
 	jz 7f
-	movl %eax, fv+K_ARG0*4
+	movl %ecx, fv+K_ARG0*4
 	movl $tpl_F_ADDSP, %eax
 	call emit_tpl
 7:	movl fz_n, %eax
@@ -628,14 +692,135 @@ try_fuse:
 	addl %eax, fz_st_pop
 	.endif
 	addl %eax, c_n
-	testl %ebp, %ebp
-	jnz 8f
-	incl c_n			# + the addiu
+	call fz_emit_ilv
+	movl fz_end, %eax
+	cmpl $1, %ebp
+	jne 8f
+	incl c_n			# + the addiu right after the group
 	incl %eax
 	jmp .Lfz_out
-8:	leal 4(%esi,%eax,4), %edx	# jr follows; its delay slot is done
+8:	cmpl $2, %ebp
+	jne .Lfz_out
+	leal 4(%esi,%eax,4), %edx	# jr follows; its delay slot is done
 	movl %edx, fuse_skip
 	jmp .Lfz_out
+
+# fz_regop(eax=insn) -> CF clear if a register-only instruction that cannot
+# trap (ALU, shifts, moves, lui, mult/div, mfhi/mflo); edx = its destination
+fz_regop:
+	movl %eax, %ecx
+	shrl $26, %ecx
+	testl %ecx, %ecx
+	jz 1f
+	cmpl $0x08, %ecx		# addi .. lui
+	jb 9f
+	cmpl $0x0F, %ecx
+	jbe 2f
+	cmpl $0x18, %ecx		# daddi, daddiu
+	je 2f
+	cmpl $0x19, %ecx
+	je 2f
+	jmp 9f
+1:	movl %eax, %ecx			# SPECIAL by funct
+	andl $63, %ecx
+	cmpl $0x08, %ecx		# jr, jalr, syscall, break, sync
+	jb 3f
+	cmpl $0x10, %ecx
+	jb 9f
+	cmpl $0x30, %ecx		# traps
+	jb 3f
+	cmpl $0x38, %ecx
+	jb 9f
+3:	movl %eax, %edx			# R-type: rd
+	shrl $11, %edx
+	andl $31, %edx
+	clc
+	ret
+2:	movl %eax, %edx			# I-type: rt
+	shrl $16, %edx
+	andl $31, %edx
+	clc
+	ret
+9:	stc
+	ret
+
+# fz_epi_cut -- keep only the loads before the first interleaved instruction
+# that reads/writes a register loaded later or touches $sp
+fz_epi_cut:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	xorl %edi, %edi			# interleaved index
+1:	cmpl fz_nilv, %edi
+	jae 9f
+	movl fz_ilv(,%edi,4), %ecx	# its instruction index
+	movl 4(%esp), %esi		# (esi of try_fuse)
+	movl (%esi,%ecx,4), %eax
+	pushl %ecx
+	call fz_regop
+	popl %ecx
+	movl (%esi,%ecx,4), %eax
+	movl %eax, %ebx			# registers it names: rs, rt, dest
+	shrl $21, %ebx
+	andl $31, %ebx
+	shrl $16, %eax
+	andl $31, %eax
+	cmpl $29, %ebx			# $sp involved: cut here
+	je 5f
+	cmpl $29, %eax
+	je 5f
+	cmpl $29, %edx
+	je 5f
+	xorl %esi, %esi			# loads after this instruction
+2:	cmpl fz_n, %esi
+	jae 4f
+	cmpl %ecx, fz_pos(,%esi,4)
+	jb 3f
+	movl fz_reg(,%esi,4), %ebp
+	cmpl %ebp, %ebx
+	je 5f
+	cmpl %ebp, %eax
+	je 5f
+	cmpl %ebp, %edx
+	je 5f
+3:	incl %esi
+	jmp 2b
+4:	incl %edi
+	jmp 1b
+5:	xorl %esi, %esi			# keep loads before instruction index ecx
+6:	cmpl fz_n, %esi
+	jae 7f
+	cmpl %ecx, fz_pos(,%esi,4)
+	ja 7f
+	incl %esi
+	jmp 6b
+7:	movl %esi, fz_n
+	movl %edi, fz_nilv		# and the interleaved ones before it
+9:	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+
+# fz_emit_ilv -- emit the interleaved instructions inside the group
+# (index < fz_end) in program order, after the pushes/pops
+fz_emit_ilv:
+	pushl %ebx
+	pushl %edi
+	xorl %ebx, %ebx
+1:	cmpl fz_nilv, %ebx
+	jae 9f
+	movl fz_ilv(,%ebx,4), %edi
+	cmpl fz_end, %edi
+	jae 9f
+	leal (%esi,%edi,4), %eax
+	movl %eax, c_epc
+	call decode_at
+	call emit_cur
+	incl %ebx
+	jmp 1b
+9:	popl %edi
+	popl %ebx
+	ret
 
 # ---- lui r, hi ; (addiu|ori r, r, lo) | (load|store at lo(r))
 .Llui:
