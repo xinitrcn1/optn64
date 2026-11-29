@@ -246,6 +246,9 @@ vi_field:
 	incl field_no
 	movl $MI_VI, %eax
 	call mi_raise
+	.ifdef DEBUG
+	call stats_field
+	.endif
 	call vi_present
 	movl $EV_VI, %eax
 	movl field_cyc, %edx
@@ -277,8 +280,7 @@ vi_present:
 	andl $0xFFF, %ecx
 	jnz 2f
 	movl $0x200, %ecx
-2:	movl %ecx, vp_xs
-	imull %ecx, %eax
+2:	imull %ecx, %eax		# framebuffer pixels shown per line
 	shrl $10, %eax
 	call clamp_w
 	movl %eax, vp_w
@@ -295,8 +297,7 @@ vi_present:
 	andl $0xFFF, %ecx
 	jnz 4f
 	movl $0x400, %ecx
-4:	movl %ecx, vp_ys
-	imull %ecx, %eax
+4:	imull %ecx, %eax
 	shrl $10, %eax
 	cmpl $1, %eax
 	jge 5f
@@ -305,6 +306,8 @@ vi_present:
 	jbe 6f
 	movl $FB_MAX_H, %eax
 6:	movl %eax, vp_h
+	movl $1024, vp_xs		# the size is in framebuffer pixels: 1:1
+	movl $1024, vp_ys
 
 	movl vi_regs, %eax		# STATUS type: 2 = 16 bpp, 3 = 32 bpp
 	andl $3, %eax
@@ -544,13 +547,9 @@ pi_dma_to_ram:
 	andl $0x00FFFFFE, %edi
 	movl pi_regs+4, %esi		# cart
 	andl $0x1FFFFFFE, %esi
-	DMSG "pi: dma "
-	DHEX %esi
-	DMSG " -> "
-	DHEX %edi
-	DMSG " len "
-	DHEX %ebx
-	DNL
+	.ifdef DEBUG
+	incl st_pi
+	.endif
 	pushl %ebx
 	pushl %edi
 	call dma_from_cart
@@ -1076,9 +1075,15 @@ sp_task_start:
 	DHEX %eax
 	DNL
 	jmp 3f
-1:	call gfx_task
+1:	.ifdef DEBUG
+	incl st_gfx
+	.endif
+	call gfx_task
 	jmp 3f
-2:	call audio_task
+2:	.ifdef DEBUG
+	incl st_aud
+	.endif
+	call audio_task
 3:	movl $EV_SP, %eax
 	movl $SP_TASK_CYC, %edx
 	jmp ev_schedule
@@ -1168,3 +1173,42 @@ rcp_init:
 	movl %eax, %edx
 	movl $EV_VI, %eax
 	jmp ev_schedule
+
+	.ifdef DEBUG
+# stats_field -- once a second: fields, tasks and DMAs so far
+	.bss
+st_gfx:	.space 4
+st_aud:	.space 4
+st_pi:	.space 4
+	.text
+stats_field:
+	movl field_no, %eax
+	xorl %edx, %edx
+	divl vi_hz
+	testl %edx, %edx
+	jnz 1f
+	DMSG "vi: field "
+	DHEX field_no
+	DMSG " gfx "
+	DHEX st_gfx
+	DMSG " aud "
+	DHEX st_aud
+	DMSG " pi "
+	DHEX st_pi
+	DMSG " origin "
+	DHEX vi_regs+4
+	DMSG " fill "
+	DHEX st_fill
+	DMSG " rect "
+	DHEX st_rect
+	DMSG " tri "
+	DHEX st_tri
+	DMSG " px "
+	DHEX st_px
+	DMSG " cimg "
+	DHEX cimg_addr
+	DMSG " pc "
+	DHEX pc
+	DNL
+1:	ret
+	.endif

@@ -11,6 +11,8 @@ _start:
 	call boot_hle
 	call mem_init
 	call rcp_init
+	call rdp_init
+	call raster_init
 
 	subl $8, %esp			# rates: audio 0 (none yet), VI field rate
 	movl $0, (%esp)

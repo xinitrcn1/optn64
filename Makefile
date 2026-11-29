@@ -16,7 +16,7 @@ CFLAGS=		-std=c23 -Wall -Wextra -Wpedantic ${SDL_CFLAGS}
 ASFLAGS=
 CORE_LDFLAGS=	-m elf_i386_fbsd -static --no-pie -z noexecstack
 
-CORE_SRCS=	main.s plat.s link.s rom.s boot.s mem.s rcp.s cpu.s ops.s stubs.s
+CORE_SRCS=	main.s plat.s link.s rom.s boot.s mem.s rcp.s cpu.s ops.s rdp.s raster.s gfx.s stubs.s
 
 .if ${DEBUG} != 0
 B=		build/debug
@@ -31,7 +31,7 @@ CORE_LDFLAGS+=	-s
 
 GEN=		${B}/gen
 CORE_OBJS=	${CORE_SRCS:%.s=${B}/core/%.o} ${B}/core/rec_gen.o
-CORE_INCS=	core/defs.inc ${GEN}/layout.inc ${GEN}/rec_kinds.inc
+CORE_INCS=	core/defs.inc core/rdp.inc ${GEN}/layout.inc ${GEN}/rec_kinds.inc
 
 all: ${B}/optn64 ${B}/optn64-core
 

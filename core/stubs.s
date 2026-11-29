@@ -4,11 +4,9 @@
 	.include "defs.inc"
 
 	.text
-	.globl gfx_task, rdp_run_dp, audio_task, audio_out
+	.globl audio_task, audio_out
 	.globl flash_r32, flash_w32, flash_dma_read, flash_dma_write
 
-gfx_task:			# M5: F3DEX2 HLE + rasterizer
-rdp_run_dp:			# M5: RDP commands sent through DPC_START/END
 audio_task:			# M8: audio microcode HLE
 audio_out:			# M8: AI buffer -> shim
 flash_w32:			# M9: FlashRAM saves
