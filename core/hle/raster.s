@@ -288,6 +288,12 @@ pp_setup:
 	testl $OML_ZUPD, %eax
 	setnz %cl
 	movl %ecx, pp_zupd
+	orl pp_zcmp, %ecx		# depth used: a pending clear now
+	jz 2f
+	pushl %eax
+	call zc_flush
+	popl %eax
+2:	xorl %ecx, %ecx
 	testl $OML_ZSRC, %eax
 	setnz %cl
 	movl %ecx, pp_zprim
@@ -2413,26 +2419,84 @@ pp_comb:
 	popl %esi
 	ret
 
-clear_zrect:				# one multiply per row, rep stosw
+clear_zrect:				# (deferred: zc_flush)
+	cmpl $0, zc_on
+	je 1f
+	movl rc_x0, %eax		# another rectangle pending: that one first
+	cmpl zc_x0, %eax
+	jne 2f
+	movl rc_y0, %eax
+	cmpl zc_y0, %eax
+	jne 2f
+	movl rc_x1, %eax
+	cmpl zc_x1, %eax
+	jne 2f
+	movl rc_y1, %eax
+	cmpl zc_y1, %eax
+	jne 2f
+	movl cimg_w, %eax
+	cmpl zc_w, %eax
+	je 9f
+2:	call zc_flush
+1:	movl rc_x0, %eax
+	movl %eax, zc_x0
+	movl rc_y0, %eax
+	movl %eax, zc_y0
+	movl rc_x1, %eax
+	movl %eax, zc_x1
+	movl rc_y1, %eax
+	movl %eax, zc_y1
+	movl cimg_w, %eax
+	movl %eax, zc_w
+	movl $1, zc_on
+	movl $1, pp_dirty		# (pp_setup flushes it for depth users)
+9:	ret
+
+# The depth image's fill clears our depth buffer too, but only when a
+# primitive that reads or writes depth comes (pp_setup): screens that fill
+# the depth image every frame and never use it skip the clear.
+	.bss
+	.balign 4
+zc_on:	.space 4			# a clear is pending
+zc_x0:	.space 4
+zc_y0:	.space 4
+zc_x1:	.space 4
+zc_y1:	.space 4
+zc_w:	.space 4			# its image width
+	.text
+	.globl zc_flush
+zc_flush:				# one multiply per row, words
+	cmpl $0, zc_on
+	je 9f
+	movl $0, zc_on
 	pushl %edi
 	pushl %ebp
-	movl rc_y0, %ebp
-1:	cmpl rc_y1, %ebp
+	movl zc_y0, %ebp
+1:	cmpl zc_y1, %ebp
 	jge 3f
-	movl rc_x1, %ecx
-	subl rc_x0, %ecx
+	movl zc_x1, %ecx
+	subl zc_x0, %ecx
 	jle 4f
 	movl %ebp, %eax
-	imull cimg_w, %eax
-	addl rc_x0, %eax
+	imull zc_w, %eax
+	addl zc_x0, %eax
 	leal zbuf(,%eax,2), %edi
-	movl $0xFFFF, %eax
-	rep stosw
+	movl $0xFFFFFFFF, %eax
+	testl $2, %edi			# to a 32-bit boundary
+	jz 5f
+	stosw
+	decl %ecx
+5:	movl %ecx, %edx
+	shrl $1, %ecx
+	rep stosl
+	testl $1, %edx
+	jz 4f
+	stosw
 4:	incl %ebp
 	jmp 1b
 3:	popl %ebp
 	popl %edi
-	ret
+9:	ret
 
 # raster_texrect([esp+4]=uly, ulx, lry, lrx (10.2), tile, flip)
 	.bss
