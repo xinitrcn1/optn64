@@ -1,0 +1,1631 @@
+# optn64 core: register-caching code generator for unit blocks.
+#
+# The template emitter (cpu.s emit_cur) keeps every guest GPR in gpr[] and
+# loads/stores it around each instruction.  Inside a unit block this file
+# compiles the common integer instructions itself, keeping guest registers
+# in host registers (%ebx %esi %edi %ecx) and known constants (lui results,
+# folded immediates) in the compiler only:
+#
+#   - ALU ops, immediates and shifts become one or two x86 instructions on
+#     the cached registers; lui / addiu / ori chains fold to constants.
+#   - loads and stores check the address once (KSEG0 RDRAM range for loads,
+#     vtlb_w entry == 0 for stores, which also catches pages holding code)
+#     and access host memory directly; the slow path sits inline after the
+#     check, writes the cached state back, calls the template helper through
+#     its thunk and reloads what the call clobbered.
+#
+# Anything else -- and every block edge -- writes the cache back first
+# (opt_flush), so the template code around it sees gpr[] as before.  The
+# result is instruction-for-instruction the same guest state as the
+# templates, at the same block edges, so emulation stays bit-identical.
+#
+# Host registers: %eax and %edx are scratch for the generated code; %esp
+# and %ebp stay guest $sp / $fp (pinned, never written back here).
+# Compiler-side helpers preserve %ebx %esi %edi %ebp; arguments of the x86
+# encoder are passed in the globals xo/xr/xm/xa/xi.
+
+	.include "defs.inc"
+	.include "rec_kinds.inc"
+
+	.set KSEG0,		0x80000000
+	.set RDRAM_SIZE,	0x00800000
+	.ifndef OPTMASK			# debugging: classes to compile here
+	.set OPTMASK, 0xFF		# 1 rr 2 imm 4 lui 8 slt 16 shift 32 load 64 store 128 nop-ops
+	.endif
+	.macro CLASS bit
+	testl $\bit & ~OPTMASK, %esp	# (constant: always zero when enabled)
+	.if (\bit & OPTMASK) == 0
+	jmp .Lno
+	.endif
+	.endm
+	.set EAX, 0
+	.set ECX, 1
+	.set EDX, 2
+	.set EBX, 3
+	.set ESP, 4
+	.set EBP, 5
+	.set ESI, 6
+	.set EDI, 7
+
+	.bss
+	.balign 4
+hg:	.space 8*4		# guest register held by host register h, -1 none
+hd:	.space 8*4		# host register h differs from gpr[]
+hage:	.space 8*4		# last use, for eviction
+gh:	.space 32*4		# host register holding guest g, -1 none
+gk:	.space 32*4		# 1: guest g holds the known constant gv[g]
+gv:	.space 32*4
+gkd:	.space 32*4		# constant not yet written to gpr[]
+olock:	.space 4		# host registers the current instruction needs
+oage:	.space 4
+in_stub:	.space 4	# emitting a slow path: not counted in c_host
+xo:	.space 4		# encoder arguments: opcode (0x0Fxx: two bytes)
+xr:	.space 4		#   ModRM reg field
+xm:	.space 4		#   ModRM r/m register (or base)
+xa:	.space 4		#   absolute address / displacement
+xi:	.space 4		#   immediate
+	# current instruction fields
+o_rs:	.space 4
+o_rt:	.space 4
+o_rd:	.space 4
+o_sa:	.space 4
+o_imm:	.space 4		# sign-extended
+o_uimm:	.space 4		# zero-extended
+o_aop:	.space 4		# x86 ALU /n
+o_H:	.space 4
+o_B:	.space 4
+o_P1:	.space 4
+o_P2:	.space 4
+o_kind:	.space 4
+o_skip:	.space 4
+o_akind: .space 4
+o_aval:	.space 4
+o_bkind: .space 4
+o_bval:	.space 4
+	.ifdef DEBUG
+	.globl op_st_ins, op_st_fl
+op_st_ins:	.space 4	# instructions compiled here
+op_st_fl:	.space 4	# instructions left to templates
+	.endif
+
+	.section .rodata
+alloc_order:	.long EBX, ESI, EDI, ECX
+	.text
+
+# ------------------------------------------------------------------ emission
+
+# ob(al) / od(eax): one byte / dword at jit_ptr (clobber edx)
+ob:	movl jit_ptr, %edx
+	movb %al, (%edx)
+	incl %edx
+	movl %edx, jit_ptr
+	ret
+od:	movl jit_ptr, %edx
+	movl %eax, (%edx)
+	addl $4, %edx
+	movl %edx, jit_ptr
+	ret
+
+# count() -- one more host instruction on the fast path
+count:
+	cmpl $0, in_stub
+	jne 1f
+	incl c_host
+1:	ret
+
+# e_op -- opcode xo (one byte, or 0x0F xx)
+e_op:
+	call count
+	movl xo, %eax
+	cmpl $0xFF, %eax
+	jbe 1f
+	shrl $8, %eax
+	call ob
+	movl xo, %eax
+1:	jmp ob
+
+# E_RR: xo, ModRM(11, xr, xm)
+E_RR:
+	call e_op
+	movl xr, %eax
+	shll $3, %eax
+	orl xm, %eax
+	orl $0xC0, %eax
+	jmp ob
+
+# E_RA: xo, ModRM(00, xr, 101), disp32 xa
+E_RA:
+	call e_op
+	movl xr, %eax
+	shll $3, %eax
+	orl $5, %eax
+	call ob
+	movl xa, %eax
+	jmp od
+
+# E_RM: xo, ModRM(xr, [xm + xa]) with the short forms (SIB for %esp)
+E_RM:
+	call e_op
+	pushl %ebx
+	movl xa, %ecx
+	xorl %ebx, %ebx			# mod
+	testl %ecx, %ecx
+	jnz 1f
+	cmpl $EBP, xm
+	jne 3f
+1:	movl $1, %ebx
+	leal 128(%ecx), %eax
+	cmpl $256, %eax
+	jb 3f
+	movl $2, %ebx
+3:	movl %ebx, %eax
+	shll $6, %eax
+	movl xr, %edx
+	shll $3, %edx
+	orl %edx, %eax
+	orl xm, %eax
+	call ob
+	cmpl $ESP, xm
+	jne 4f
+	movl $0x24, %eax
+	call ob
+4:	movl xa, %eax
+	cmpl $1, %ebx
+	jb 5f
+	ja 6f
+	call ob
+	jmp 5f
+6:	call od
+5:	popl %ebx
+	ret
+
+# E_RI: ALU /xr on register xm with immediate xi (83 ib or 81 id)
+E_RI:
+	movl xi, %eax
+	addl $128, %eax
+	cmpl $256, %eax
+	jae 1f
+	movl $0x83, xo
+	call E_RR
+	movl xi, %eax
+	jmp ob
+1:	movl $0x81, xo
+	call E_RR
+	movl xi, %eax
+	jmp od
+
+# E_AI: ALU /xr on absolute xa with immediate xi
+E_AI:
+	movl xi, %eax
+	addl $128, %eax
+	cmpl $256, %eax
+	jae 1f
+	movl $0x83, xo
+	call E_RA
+	movl xi, %eax
+	jmp ob
+1:	movl $0x81, xo
+	call E_RA
+	movl xi, %eax
+	jmp od
+
+# mov_ri(eax=reg, edx=imm)
+mov_ri:
+	pushl %edx
+	addl $0xB8, %eax
+	movl %eax, xo
+	call e_op
+	popl %eax
+	jmp od
+
+# store_g(eax=host reg, edx=guest) -- movl %h, gpr[g]
+store_g:
+	movl %eax, xr
+	leal gpr(,%edx,8), %eax
+	movl %eax, xa
+	movl $0x89, xo
+	jmp E_RA
+
+# load_g(eax=host reg, edx=guest) -- movl gpr[g], %h
+load_g:
+	movl %eax, xr
+	leal gpr(,%edx,8), %eax
+	movl %eax, xa
+	movl $0x8B, xo
+	jmp E_RA
+
+# storei_g(eax=guest, edx=imm) -- movl $imm, gpr[g]
+storei_g:
+	pushl %edx
+	leal gpr(,%eax,8), %eax
+	pushl %eax
+	movl $0xC7, xo
+	call e_op
+	movl $0x05, %eax
+	call ob
+	popl %eax
+	call od
+	popl %eax
+	jmp od
+
+# jcc32(eax=cc) -> eax = address of the rel32 to patch (0F 8x)
+jcc32:
+	addl $0x0F80, %eax
+	movl %eax, xo
+	call e_op
+	movl jit_ptr, %eax
+	pushl %eax
+	xorl %eax, %eax
+	call od
+	popl %eax
+	ret
+# jmp32() -> eax = address of the rel32 to patch
+jmp32:
+	movl $0xE9, xo
+	call e_op
+	movl jit_ptr, %eax
+	pushl %eax
+	xorl %eax, %eax
+	call od
+	popl %eax
+	ret
+# patch_here(eax=rel32 address) -- the jump lands at jit_ptr
+patch_here:
+	movl jit_ptr, %edx
+	subl %eax, %edx
+	subl $4, %edx
+	movl %edx, (%eax)
+	ret
+# call32(eax=target)
+call32:
+	pushl %eax
+	movl $0xE8, xo
+	call e_op
+	popl %eax
+	movl jit_ptr, %edx
+	subl %edx, %eax
+	subl $4, %eax
+	jmp od
+
+# ------------------------------------------------------------------ register cache
+
+# opt_reset -- empty cache (compiler start)
+	.globl opt_reset
+opt_reset:
+	xorl %ecx, %ecx
+1:	movl $-1, hg(,%ecx,4)
+	movl $0, hd(,%ecx,4)
+	incl %ecx
+	cmpl $8, %ecx
+	jb 1b
+	xorl %ecx, %ecx
+2:	movl $-1, gh(,%ecx,4)
+	movl $0, gk(,%ecx,4)
+	movl $0, gkd(,%ecx,4)
+	incl %ecx
+	cmpl $32, %ecx
+	jb 2b
+	movl $29, hg+ESP*4
+	movl $30, hg+EBP*4
+	movl $ESP, gh+29*4
+	movl $EBP, gh+30*4
+	movl $0, olock
+	movl $0, in_stub
+	movl $-1, o_skip
+	ret
+
+# touch(eax=host reg)
+touch:
+	incl oage
+	movl oage, %edx
+	movl %edx, hage(,%eax,4)
+	ret
+
+# lock(eax=host reg)
+lock:
+	btsl %eax, olock
+	ret
+
+# h_evict(eax=host reg) -- write back if dirty, unlink
+h_evict:
+	pushl %ebx
+	movl %eax, %ebx
+	movl hg(,%ebx,4), %edx
+	testl %edx, %edx
+	js 9f
+	cmpl $0, hd(,%ebx,4)
+	je 1f
+	pushl %edx
+	movl %ebx, %eax
+	call store_g
+	popl %edx
+1:	movl $-1, gh(,%edx,4)
+	movl $0, gkd(,%edx,4)		# memory is current now
+	movl $-1, hg(,%ebx,4)
+	movl $0, hd(,%ebx,4)
+9:	popl %ebx
+	ret
+
+# h_alloc() -> eax = a free, unlocked host register (evicts the LRU one)
+h_alloc:
+	pushl %ebx
+	pushl %esi
+	xorl %ebx, %ebx
+1:	movl alloc_order(,%ebx,4), %eax
+	btl %eax, olock
+	jc 2f
+	cmpl $-1, hg(,%eax,4)
+	je 8f
+2:	incl %ebx
+	cmpl $4, %ebx
+	jb 1b
+	movl $-1, %esi			# LRU among unlocked
+	xorl %ebx, %ebx
+	movl $0x7FFFFFFF, %ecx
+3:	movl alloc_order(,%ebx,4), %eax
+	btl %eax, olock
+	jc 4f
+	cmpl hage(,%eax,4), %ecx
+	jbe 4f
+	movl hage(,%eax,4), %ecx
+	movl %eax, %esi
+4:	incl %ebx
+	cmpl $4, %ebx
+	jb 3b
+	movl %esi, %eax
+	pushl %eax
+	call h_evict
+	popl %eax
+8:	pushl %eax
+	call touch
+	popl %eax
+	popl %esi
+	popl %ebx
+	ret
+
+# g_read(eax=guest != 0) -> eax = host register holding its value
+g_read:
+	pushl %ebx
+	movl %eax, %ebx
+	movl gh(,%ebx,4), %eax
+	testl %eax, %eax
+	jns 9f
+	call h_alloc
+	movl %ebx, hg(,%eax,4)
+	movl %eax, gh(,%ebx,4)
+	movl $0, hd(,%eax,4)
+	cmpl $0, gk(,%ebx,4)
+	jne 1f
+	pushl %eax
+	movl %ebx, %edx
+	call load_g
+	popl %eax
+	jmp 9f
+1:	pushl %eax			# constant: materialise, dirtiness moves along
+	movl gv(,%ebx,4), %edx
+	call mov_ri
+	popl %eax
+	movl gkd(,%ebx,4), %edx
+	movl %edx, hd(,%eax,4)
+	movl $0, gkd(,%ebx,4)
+9:	pushl %eax
+	call touch
+	popl %eax
+	popl %ebx
+	ret
+
+# g_write(eax=guest != 0) -> eax = host register that will hold its new value
+g_write:
+	pushl %ebx
+	movl %eax, %ebx
+	movl $0, gk(,%ebx,4)
+	movl $0, gkd(,%ebx,4)
+	movl gh(,%ebx,4), %eax
+	testl %eax, %eax
+	jns 1f
+	call h_alloc
+	movl %ebx, hg(,%eax,4)
+	movl %eax, gh(,%ebx,4)
+1:	movl $1, hd(,%eax,4)
+	pushl %eax
+	call touch
+	popl %eax
+	popl %ebx
+	ret
+
+# g_const(eax=guest, edx=value) -- guest register now holds a constant
+g_const:
+	testl %eax, %eax
+	jz 9f
+	cmpl $29, %eax
+	je 2f
+	cmpl $30, %eax
+	je 2f
+	movl gh(,%eax,4), %ecx
+	testl %ecx, %ecx
+	js 1f
+	movl $-1, hg(,%ecx,4)		# its old register value is dead
+	movl $0, hd(,%ecx,4)
+	movl $-1, gh(,%eax,4)
+1:	movl $1, gk(,%eax,4)
+	movl %edx, gv(,%eax,4)
+	movl $1, gkd(,%eax,4)
+9:	ret
+2:	movl gh(,%eax,4), %eax		# $sp / $fp: into the pinned register
+	jmp mov_ri
+
+# g_src(eax=guest) -> ecx = kind (0 reg, 1 imm, 2 mem), edx = value
+g_src:
+	testl %eax, %eax
+	jz 3f
+	movl gh(,%eax,4), %edx
+	testl %edx, %edx
+	js 1f
+	pushl %edx
+	pushl %eax
+	movl %edx, %eax
+	call touch
+	popl %eax
+	popl %edx
+	xorl %ecx, %ecx
+	ret
+1:	cmpl $0, gk(,%eax,4)
+	je 2f
+	movl gv(,%eax,4), %edx
+	movl $1, %ecx
+	ret
+2:	leal gpr(,%eax,8), %edx
+	movl $2, %ecx
+	ret
+3:	xorl %edx, %edx
+	movl $1, %ecx
+	ret
+
+# opt_flush -- write everything back and forget it (before template code
+# and block edges)
+	.globl opt_flush
+opt_flush:
+	pushl %ebx
+	xorl %ebx, %ebx
+1:	cmpl $ESP, %ebx
+	je 2f
+	cmpl $EBP, %ebx
+	je 2f
+	movl %ebx, %eax
+	call h_evict
+2:	incl %ebx
+	cmpl $8, %ebx
+	jb 1b
+	movl $1, %ebx
+3:	cmpl $0, gk(,%ebx,4)
+	je 4f
+	cmpl $0, gkd(,%ebx,4)
+	je 5f
+	movl %ebx, %eax
+	movl gv(,%ebx,4), %edx
+	call storei_g
+5:	movl $0, gk(,%ebx,4)
+	movl $0, gkd(,%ebx,4)
+4:	incl %ebx
+	cmpl $29, %ebx
+	jb 3b
+	cmpl $0, gk+31*4
+	je 6f
+	movl $31, %eax
+	movl gv+31*4, %edx
+	cmpl $0, gkd+31*4
+	je 7f
+	call storei_g
+7:	movl $0, gk+31*4
+	movl $0, gkd+31*4
+6:	movl $0, olock
+	popl %ebx
+	ret
+
+# opt_sync -- write the dirty state back without forgetting it (slow paths)
+opt_sync:
+	pushl %ebx
+	xorl %ebx, %ebx
+1:	cmpl $ESP, %ebx
+	je 2f
+	cmpl $EBP, %ebx
+	je 2f
+	cmpl o_skip, %ebx
+	je 2f
+	movl hg(,%ebx,4), %edx
+	testl %edx, %edx
+	js 2f
+	cmpl $0, hd(,%ebx,4)
+	je 2f
+	movl %ebx, %eax
+	call store_g
+2:	incl %ebx
+	cmpl $8, %ebx
+	jb 1b
+	movl $1, %ebx
+3:	cmpl $29, %ebx
+	je 4f
+	cmpl $30, %ebx
+	je 4f
+	cmpl $0, gkd(,%ebx,4)
+	je 4f
+	movl %ebx, %eax
+	movl gv(,%ebx,4), %edx
+	call storei_g
+4:	incl %ebx
+	cmpl $32, %ebx
+	jb 3b
+	popl %ebx
+	ret
+
+# reload_ecx -- after a helper call: %ecx's guest register from gpr[]
+reload_ecx:
+	movl hg+ECX*4, %edx
+	testl %edx, %edx
+	js 1f
+	movl $ECX, %eax
+	jmp load_g
+1:	ret
+
+# ------------------------------------------------------------------ operands
+
+# mov_desc(eax=host reg, ecx=kind, edx=value) -- %h <- operand
+mov_desc:
+	cmpl $1, %ecx
+	je mov_ri
+	ja 1f
+	cmpl %eax, %edx
+	je 9f
+	movl %edx, xr
+	movl %eax, xm
+	movl $0x89, xo
+	jmp E_RR
+1:	movl %eax, xr
+	movl %edx, xa
+	movl $0x8B, xo
+	jmp E_RA
+9:	ret
+
+# alu_desc(eax=host reg, ecx=kind, edx=value) -- ALU o_aop %h, operand
+alu_desc:
+	cmpl $1, %ecx
+	je 2f
+	ja 1f
+	movl %edx, xr			# op r/m32(h), r32
+	movl %eax, xm
+	movl o_aop, %eax
+	shll $3, %eax
+	orl $1, %eax
+	movl %eax, xo
+	jmp E_RR
+1:	movl %eax, xr			# op r32(h), m32
+	movl %edx, xa
+	movl o_aop, %eax
+	shll $3, %eax
+	orl $3, %eax
+	movl %eax, xo
+	jmp E_RA
+2:	movl %eax, xm
+	movl %edx, xi
+	movl o_aop, %eax
+	movl %eax, xr
+	jmp E_RI
+
+# ------------------------------------------------------------------ instructions
+
+# opt_insn -- compile the current instruction (c_insn, c_epc) if this file
+# handles it -> eax = 1, else 0 (nothing emitted)
+	.globl opt_insn
+opt_insn:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	movl $0, olock
+	movl c_insn, %ebx
+	movl %ebx, %eax
+	shrl $21, %eax
+	andl $31, %eax
+	movl %eax, o_rs
+	movl %ebx, %eax
+	shrl $16, %eax
+	andl $31, %eax
+	movl %eax, o_rt
+	movl %ebx, %eax
+	shrl $11, %eax
+	andl $31, %eax
+	movl %eax, o_rd
+	movl %ebx, %eax
+	shrl $6, %eax
+	andl $31, %eax
+	movl %eax, o_sa
+	movswl %bx, %eax
+	movl %eax, o_imm
+	movzwl %bx, %eax
+	movl %eax, o_uimm
+	movl %ebx, %eax
+	shrl $26, %eax
+	jz .Lspecial
+	cmpl $0x08, %eax
+	jb .Lno
+	cmpl $0x0F, %eax
+	jbe .Limm
+	cmpl $0x20, %eax
+	jb .Lno
+	cmpl $0x2F, %eax
+	je .Lyes			# CACHE: nothing (write tracking covers it)
+	ja .Lno
+	jmp .Lmem
+
+.Lspecial:
+	movl %ebx, %eax
+	andl $63, %eax
+	cmpl $0x0F, %eax		# SYNC
+	je .Lyes
+	cmpl $0x00, %eax
+	je .Lsll
+	cmpl $0x02, %eax
+	je .Lsrl
+	cmpl $0x03, %eax
+	je .Lsra
+	cmpl $0x20, %eax
+	jb .Lno
+	cmpl $0x27, %eax
+	jbe .Lrr
+	cmpl $0x2A, %eax
+	je .Lslt
+	cmpl $0x2B, %eax
+	je .Lslt
+	jmp .Lno
+
+.Lyes:
+	.ifdef DEBUG
+	incl op_st_ins
+	.endif
+	movl $1, %eax
+	jmp .Lout
+.Lno:
+	.ifdef DEBUG
+	incl op_st_fl
+	.endif
+	xorl %eax, %eax
+.Lout:
+	movl $0, olock
+	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+
+# ---- R-type ALU: add addu sub subu and or xor nor (funct 0x20..0x27)
+.Lrr:
+	CLASS 1
+	cmpl $0, o_rd
+	je .Lyes
+	movl %eax, %edi			# funct
+	andl $7, %eax
+	movl rr_aop(,%eax,4), %eax
+	movl %eax, o_aop
+	movl o_rs, %eax			# both constant: fold
+	call g_src
+	movl %ecx, o_akind
+	movl %edx, o_aval
+	movl o_rt, %eax
+	call g_src
+	movl %ecx, o_bkind
+	movl %edx, o_bval
+	cmpl $1, o_akind
+	jne 1f
+	cmpl $1, o_bkind
+	jne 1f
+	movl o_aval, %eax
+	movl o_bval, %edx
+	movl %edi, %ecx
+	andl $7, %ecx
+	call fold_rr
+	movl %eax, %edx
+	movl o_rd, %eax
+	call g_const
+	jmp .Lyes
+1:	movl %edi, %ecx			# commutative unless sub/subu
+	andl $7, %ecx
+	cmpl $2, %ecx
+	je 2f
+	cmpl $3, %ecx
+	je 2f
+	movl o_rd, %eax			# rd == rt != rs: swap the operands
+	cmpl o_rt, %eax
+	jne 3f
+	cmpl o_rs, %eax
+	je 3f
+	movl o_rs, %eax
+	movl o_rt, %edx
+	movl %edx, o_rs
+	movl %eax, o_rt
+	jmp 3f
+2:	movl o_rd, %eax			# subtract into rt: rd = -(rt - rs)
+	cmpl o_rt, %eax
+	jne 3f
+	cmpl o_rs, %eax
+	je 3f
+	movl o_rt, %eax
+	call g_read
+	movl %eax, %esi
+	call lock
+	movl o_rd, %eax
+	call g_write			# same register (rd == rt)
+	movl o_rs, %eax
+	call g_src
+	movl %esi, %eax
+	movl $5, o_aop
+	call alu_desc			# rt - rs
+	movl $0xF7, xo			# neg
+	movl $3, xr
+	movl %esi, xm
+	call E_RR
+	jmp .Lyes
+3:	movl o_rs, %eax			# rd = rs op rt, rd != rt (or all equal)
+	cmpl o_rd, %eax
+	jne 4f
+	call g_read			# in place
+	call lock
+	movl o_rd, %eax
+	call g_write
+	movl %eax, %esi
+	jmp 5f
+4:	movl o_rs, %eax			# lea for add of two registers
+	call g_src
+	testl %ecx, %ecx
+	jnz 6f
+	cmpl $0, o_aop
+	jne 6f
+	movl %edx, %eax
+	call lock
+	pushl %edx
+	movl o_rt, %eax
+	call g_src
+	popl %eax
+	testl %ecx, %ecx
+	jnz 7f
+	cmpl %eax, %edx			# same register twice: generic path
+	je 7f
+	pushl %eax
+	pushl %edx
+	movl %edx, %eax
+	call lock
+	movl o_rd, %eax
+	call g_write
+	movl %eax, %esi
+	popl %edx			# rt reg
+	popl %ecx			# rs reg
+	call lea_rr			# esi = ecx + edx
+	jmp .Lnor
+7:	movl o_rd, %eax			# rs in a register, rt not
+6:	movl o_rs, %eax
+	call g_src
+	testl %ecx, %ecx
+	jnz 8f
+	movl %edx, %eax
+	call lock
+8:	movl o_rt, %eax
+	call g_src
+	testl %ecx, %ecx
+	jnz 9f
+	movl %edx, %eax
+	call lock
+9:	movl o_rd, %eax
+	call g_write
+	movl %eax, %esi
+	call lock
+	movl o_rs, %eax
+	call g_src
+	movl %esi, %eax
+	call mov_desc
+5:	movl o_rt, %eax
+	call g_src
+	movl %esi, %eax
+	call alu_desc
+.Lnor:
+	movl %edi, %eax
+	andl $7, %eax
+	cmpl $7, %eax			# nor: not afterwards
+	jne .Lyes
+	movl $0xF7, xo
+	movl $2, xr
+	movl %esi, xm
+	call E_RR
+	jmp .Lyes
+
+# lea_rr(esi=dst, ecx=base, edx=index) -- leal (%ecx,%edx), %esi
+# (callers avoid base = index = %esp)
+lea_rr:
+	cmpl $ESP, %edx			# %esp cannot be an index
+	jne 1f
+	xchgl %ecx, %edx
+1:	cmpl $EBP, %ecx			# base %ebp only with a displacement
+	jne 2f
+	cmpl $EBP, %edx
+	je 2f
+	xchgl %ecx, %edx
+2:	pushl %edx
+	pushl %ecx
+	movl $0x8D, xo
+	call e_op
+	movl %esi, %eax			# ModRM mod reg=dst rm=100 (SIB)
+	shll $3, %eax
+	orl $4, %eax
+	cmpl $EBP, (%esp)
+	jne 3f
+	orl $0x40, %eax
+3:	call ob
+	popl %ecx
+	popl %edx
+	movl %edx, %eax			# SIB: scale 1, index, base
+	shll $3, %eax
+	orl %ecx, %eax
+	call ob
+	cmpl $EBP, %ecx
+	jne 4f
+	xorl %eax, %eax
+	call ob
+4:	ret
+
+# fold_rr(eax=a, edx=b, ecx=funct & 7) -> eax
+fold_rr:
+	cmpl $2, %ecx
+	jb 1f
+	cmpl $4, %ecx
+	jb 2f
+	je 3f
+	cmpl $5, %ecx
+	je 4f
+	cmpl $6, %ecx
+	je 5f
+	orl %edx, %eax
+	notl %eax
+	ret
+1:	addl %edx, %eax
+	ret
+2:	subl %edx, %eax
+	ret
+3:	andl %edx, %eax
+	ret
+4:	orl %edx, %eax
+	ret
+5:	xorl %edx, %eax
+	ret
+
+	.section .rodata
+rr_aop:	.long 0, 0, 5, 5, 4, 1, 6, 1	# add addu sub subu and or xor nor
+imm_aop: .long 0, 0, 7, 7, 4, 1, 6, 0	# addi addiu slti sltiu andi ori xori lui
+	.text
+
+# ---- I-type: addi addiu slti sltiu andi ori xori lui
+.Limm:
+	CLASS 2
+	movl %eax, %edi			# opcode
+	cmpl $0, o_rt
+	je .Lyes
+	cmpl $0x0F, %edi
+	jne 1f
+	CLASS 4
+	movl o_uimm, %edx		# lui: a constant
+	shll $16, %edx
+	movl o_rt, %eax
+	call g_const
+	jmp .Lyes
+1:	cmpl $0x0A, %edi
+	je .Lslti0
+	cmpl $0x0B, %edi
+	je .Lslti
+	movl o_imm, %ecx		# operand: simm (add) or uimm (logic)
+	cmpl $0x0C, %edi
+	jb 2f
+	movl o_uimm, %ecx
+2:	movl %ecx, o_bval
+	movl %edi, %eax
+	andl $7, %eax
+	movl imm_aop(,%eax,4), %eax
+	movl %eax, o_aop
+	movl o_rs, %eax
+	call g_src
+	cmpl $1, %ecx
+	jne 3f
+	movl %edx, %eax			# constant: fold
+	movl o_bval, %edx
+	movl o_aop, %ecx
+	call fold_alu
+	movl %eax, %edx
+	movl o_rt, %eax
+	call g_const
+	jmp .Lyes
+3:	movl o_rs, %eax
+	cmpl o_rt, %eax
+	jne 4f
+	call g_read			# in place: one instruction
+	movl o_rt, %eax
+	call g_write
+	movl %eax, %esi
+	jmp 6f
+4:	testl %ecx, %ecx		# rs in a register, add: lea
+	jnz 5f
+	cmpl $0, o_aop
+	jne 5f
+	movl %edx, %eax
+	call lock
+	pushl %edx
+	movl o_rt, %eax
+	call g_write
+	movl %eax, xr
+	popl %eax
+	movl %eax, xm
+	movl o_bval, %eax
+	movl %eax, xa
+	movl $0x8D, xo
+	call E_RM
+	jmp .Lyes
+5:	testl %ecx, %ecx
+	jnz 7f
+	movl %edx, %eax
+	call lock
+7:	movl o_rt, %eax
+	call g_write
+	movl %eax, %esi
+	movl o_rs, %eax
+	call g_src
+	movl %esi, %eax
+	call mov_desc
+6:	cmpl $0, o_bval			# x op 0: nothing more for add/or/xor
+	jne 8f
+	cmpl $4, o_aop
+	jne .Lyes
+8:	movl $1, %ecx
+	movl o_bval, %edx
+	movl %esi, %eax
+	call alu_desc
+	jmp .Lyes
+
+# fold_alu(eax=a, edx=b, ecx=x86 /n: 0 add 1 or 4 and 6 xor)
+fold_alu:
+	cmpl $1, %ecx
+	jb 1f
+	je 2f
+	cmpl $4, %ecx
+	je 3f
+	xorl %edx, %eax
+	ret
+1:	addl %edx, %eax
+	ret
+2:	orl %edx, %eax
+	ret
+3:	andl %edx, %eax
+	ret
+
+# ---- slt / sltu / slti / sltiu: cmp, setcc %al, movzbl
+.Lslti0:
+	CLASS 8
+	jmp .Lslti
+.Lslt:
+	CLASS 8
+	cmpl $0, o_rd
+	je .Lyes
+	movl %eax, %edi			# 0x2A signed, 0x2B unsigned
+	movl o_rd, %eax
+	movl %eax, o_H
+	movl o_rt, %eax
+	call g_src
+	movl %ecx, o_bkind
+	movl %edx, o_bval
+	jmp .Lcmpset
+.Lslti:
+	subl $0x0A-0x2A, %edi		# 0x0A -> 0x2A, 0x0B -> 0x2B
+	movl o_rt, %eax
+	movl %eax, o_H
+	movl $1, o_bkind
+	movl o_imm, %eax
+	movl %eax, o_bval
+.Lcmpset:
+	movl o_rs, %eax
+	call g_src
+	movl %ecx, o_akind
+	movl %edx, o_aval
+	cmpl $1, %ecx			# both constant: fold
+	jne 1f
+	cmpl $1, o_bkind
+	jne 1f
+	xorl %edx, %edx
+	movl o_aval, %eax
+	cmpl $0x2A, %edi
+	jne 2f
+	cmpl o_bval, %eax
+	setl %dl
+	jmp 3f
+2:	cmpl o_bval, %eax
+	setb %dl
+3:	movl o_H, %eax
+	call g_const
+	jmp .Lyes
+1:	cmpl $0, o_akind		# lock the register operands
+	jne 4f
+	movl o_aval, %eax
+	call lock
+4:	cmpl $0, o_bkind
+	jne 5f
+	movl o_bval, %eax
+	call lock
+5:	movl o_H, %eax			# a source that is also the result:
+	cmpl o_rs, %eax			# into its register before g_write
+	jne 14f
+	call g_read
+	call lock
+	movl o_H, %eax
+14:	cmpl $1, o_bkind
+	je 15f
+	cmpl o_rt, %eax
+	jne 15f
+	call g_read
+	call lock
+15:	movl o_H, %eax			# result register (may evict)
+	call g_write
+	movl %eax, %esi
+	movl o_rs, %eax			# operands again (current locations)
+	call g_src
+	movl %ecx, o_akind
+	movl %edx, o_aval
+	cmpl $0, %ecx			# a not in a register: into %eax
+	je 6f
+	movl $EAX, %eax
+	call mov_desc
+	movl $0, o_akind
+	movl $EAX, o_aval
+6:	cmpl $1, o_bkind
+	je 7f
+	movl o_rt, %eax			# b now: register, memory or constant
+	call g_src
+	cmpl $0, %ecx
+	jne 12f
+	movl o_aval, %eax		# both registers: 39 /r cmp r/m(a), r(b)
+	movl %eax, xm
+	movl %edx, xr
+	movl $0x39, xo
+	call E_RR
+	jmp 8f
+12:	cmpl $1, %ecx
+	je 13f
+	movl %edx, xa			# b in memory: 3B /r cmp r(a), m32
+	movl o_aval, %eax
+	movl %eax, xr
+	movl $0x3B, xo
+	call E_RA
+	jmp 8f
+13:	movl %edx, o_bval
+7:	movl o_aval, %eax		# b immediate: 83/81 /7
+	movl %eax, xm
+	movl $7, xr
+	movl o_bval, %eax
+	movl %eax, xi
+	call E_RI
+8:	movl $0x0F9C, xo		# setl / setb %al
+	cmpl $0x2A, %edi
+	je 9f
+	movl $0x0F92, xo
+9:	movl $0, xr
+	movl $EAX, xm
+	call E_RR
+	movl $0x0FB6, xo		# movzbl %al, %h
+	movl %esi, xr
+	movl $EAX, xm
+	call E_RR
+	jmp .Lyes
+
+# ---- shifts by constant: sll srl sra
+.Lsll:
+	movl $4, %edi
+	jmp .Lshift
+.Lsrl:
+	movl $5, %edi
+	jmp .Lshift
+.Lsra:
+	movl $7, %edi
+.Lshift:
+	CLASS 16
+	cmpl $0, o_rd
+	je .Lyes
+	movl o_rt, %eax
+	call g_src
+	cmpl $1, %ecx
+	jne 1f
+	movl %edx, %eax			# constant: fold
+	movl o_sa, %ecx
+	cmpl $4, %edi
+	jne 2f
+	shll %cl, %eax
+	jmp 3f
+2:	cmpl $5, %edi
+	jne 4f
+	shrl %cl, %eax
+	jmp 3f
+4:	sarl %cl, %eax
+3:	movl %eax, %edx
+	movl o_rd, %eax
+	call g_const
+	jmp .Lyes
+1:	testl %ecx, %ecx
+	jnz 5f
+	movl %edx, %eax
+	call lock
+5:	movl o_rt, %eax
+	cmpl o_rd, %eax
+	jne 6f
+	call g_read
+6:	movl o_rd, %eax
+	call g_write
+	movl %eax, %esi
+	call lock
+	movl o_rt, %eax
+	call g_src
+	movl %esi, %eax
+	call mov_desc
+	cmpl $0, o_sa
+	je .Lyes
+	movl $0xC1, xo			# C1 /n ib
+	movl %edi, xr
+	movl %esi, xm
+	call E_RR
+	movl o_sa, %eax
+	call ob
+	jmp .Lyes
+
+# ---- loads and stores
+#   0x20 lb  0x21 lh  0x23 lw  0x24 lbu  0x25 lhu  0x28 sb  0x29 sh  0x2B sw
+.Lmem:
+	movl %eax, %edi
+	movl %edi, %ecx
+	subl $0x20, %ecx
+	movl mem_kind(,%ecx,4), %ecx
+	testl %ecx, %ecx
+	jz .Lno
+	movl %ecx, o_kind		# 1..5 loads w h hu b bu, 6..8 stores w h b
+	cmpl $6, %ecx
+	jae .Lstore
+	CLASS 32
+	cmpl $0, o_rt			# load into $zero: nothing (as the templates)
+	je .Lyes
+	cmpl $29, o_rs
+	je .Lload_sp
+	movl o_rs, %eax
+	call g_src
+	cmpl $1, %ecx
+	je .Lload_abs
+	testl %ecx, %ecx
+	jnz 1f
+	movl %edx, %eax
+	call lock
+1:	movl o_rs, %eax			# base into a register
+	call g_read
+	movl %eax, o_B
+	call lock
+	movl o_rt, %eax			# destination
+	call g_write
+	movl %eax, o_H
+	movl $0x8D, xo			# leal (off - KSEG0)(base), %eax
+	movl $EAX, xr
+	movl o_B, %eax
+	movl %eax, xm
+	movl o_imm, %eax
+	subl $KSEG0, %eax
+	movl %eax, xa
+	call E_RM
+	movl $EAX, xm			# cmpl $RDRAM_SIZE, %eax
+	movl $7, xr
+	movl $RDRAM_SIZE, xi
+	call E_RI
+	movl $2, %eax			# jb fast
+	call jcc32
+	movl %eax, o_P1
+	movl $1, in_stub		# ---- slow path
+	movl o_H, %eax			# the destination's old value is dead
+	cmpl o_B, %eax			# (unless it is the base)
+	je 16f
+	movl %eax, o_skip
+16:	call opt_sync
+	movl $-1, o_skip
+	movl $0x8D, xo			# leal off(base), %eax
+	movl $EAX, xr
+	movl o_B, %eax
+	movl %eax, xm
+	movl o_imm, %eax
+	movl %eax, xa
+	call E_RM
+	movl $ECX, %eax
+	movl c_epc, %edx
+	call mov_ri
+	movl o_kind, %ecx
+	movl load_helper(,%ecx,4), %eax
+	call call32
+	movl o_kind, %ecx		# extend like the templates
+	movl load_ext(,%ecx,4), %eax
+	testl %eax, %eax
+	jz 2f
+	movl %eax, xo
+	movl $EAX, xr
+	movl $EAX, xm
+	call E_RR
+2:	call reload_ecx
+	movl $EAX, %ecx			# result to its register
+	movl o_H, %eax
+	movl $0, %ecx
+	movl $EAX, %edx
+	call mov_desc
+	call jmp32
+	movl %eax, o_P2
+	movl $0, in_stub		# ---- fast path
+	movl o_P1, %eax
+	call patch_here
+	movl o_kind, %ecx		# byte / halfword: word-native address
+	movl load_xor(,%ecx,4), %eax
+	testl %eax, %eax
+	jz 3f
+	movl %eax, xi
+	movl $6, xr
+	movl $EAX, xm
+	call E_RI
+3:	movl o_kind, %ecx		# mov* KSEG0(%eax), %h
+	movl load_op(,%ecx,4), %eax
+	movl %eax, xo
+	movl o_H, %eax
+	movl %eax, xr
+	movl $EAX, xm
+	movl $KSEG0, xa
+	call E_RM
+	movl o_P2, %eax
+	call patch_here
+	jmp .Lyes
+
+.Lload_sp:				# base $sp: one host load
+	movl o_rt, %eax
+	call g_write
+	movl %eax, xr
+	movl o_kind, %ecx
+	movl load_op(,%ecx,4), %eax
+	movl %eax, xo
+	movl $ESP, xm
+	movl o_imm, %eax
+	xorl load_xor(,%ecx,4), %eax
+	movl %eax, xa
+	call E_RM
+	jmp .Lyes
+
+.Lload_abs:				# constant address in KSEG0 RDRAM
+	addl o_imm, %edx
+	leal -KSEG0(%edx), %eax
+	cmpl $RDRAM_SIZE, %eax
+	jae .Lmem_flush
+	movl o_kind, %ecx
+	testl load_align(,%ecx,4), %edx
+	jnz .Lmem_flush
+	xorl load_xor(,%ecx,4), %edx
+	pushl %edx
+	movl o_rt, %eax
+	call g_write
+	movl %eax, xr
+	popl %eax
+	movl %eax, xa
+	movl o_kind, %ecx
+	movl load_op(,%ecx,4), %eax
+	movl %eax, xo
+	cmpl $0x0F00, %eax
+	jae 1f
+	call E_RA			# movl abs, %h
+	jmp .Lyes
+1:	movl $-1, xm			# movzx/movsx abs: ModRM 00 reg 101
+	call E_RA
+	jmp .Lyes
+
+.Lmem_flush:				# leave it to the template
+	jmp .Lno
+
+.Lstore:
+	CLASS 64
+	cmpl $29, o_rs
+	je .Lstore_sp
+	movl o_rs, %eax
+	call g_src
+	cmpl $1, %ecx
+	je .Lstore_abs
+	testl %ecx, %ecx
+	jnz 1f
+	movl %edx, %eax
+	call lock
+1:	movl o_rs, %eax
+	call g_read
+	movl %eax, o_B
+	call lock
+	movl o_rt, %eax			# value operand
+	call g_src
+	testl %ecx, %ecx
+	jnz 2f
+	movl %edx, %eax
+	call lock
+2:	movl $0x8D, xo			# leal off(base), %edx
+	movl $EDX, xr
+	movl o_B, %eax
+	movl %eax, xm
+	movl o_imm, %eax
+	movl %eax, xa
+	call E_RM
+	movl $0xC1, xo			# shrl $12, %edx
+	movl $5, xr
+	movl $EDX, xm
+	call E_RR
+	movl $12, %eax
+	call ob
+	movl $0x83, xo			# cmpl $0, vtlb_w(,%edx,4)
+	call e_op
+	movl $0x3C, %eax		# ModRM 00 /7 100 ; SIB 10 010 101
+	call ob
+	movl $0x95, %eax
+	call ob
+	movl $vtlb_w, %eax
+	call od
+	xorl %eax, %eax
+	call ob
+	movl $4, %eax			# je fast
+	call jcc32
+	movl %eax, o_P1
+	movl $1, in_stub		# ---- slow path
+	call opt_sync
+	movl o_rt, %eax			# value -> %edx
+	call g_src
+	movl $EDX, %eax
+	call mov_desc
+	movl $0x8D, xo			# leal off(base), %eax
+	movl $EAX, xr
+	movl o_B, %eax
+	movl %eax, xm
+	movl o_imm, %eax
+	movl %eax, xa
+	call E_RM
+	movl $ECX, %eax
+	movl c_epc, %edx
+	call mov_ri
+	movl o_kind, %ecx
+	movl store_helper-24(,%ecx,4), %eax
+	call call32
+	call reload_ecx
+	call jmp32
+	movl %eax, o_P2
+	movl $0, in_stub		# ---- fast path
+	movl o_P1, %eax
+	call patch_here
+	call st_fast
+	movl o_P2, %eax
+	call patch_here
+	jmp .Lyes
+
+# st_fast -- the direct store of the general case: word to off(base);
+# byte / halfword through %edx = (base + off) ^ 3 / ^ 2
+st_fast:
+	cmpl $6, o_kind
+	jne 1f
+	movl o_rt, %eax
+	call g_src
+	cmpl $1, %ecx
+	je 2f
+	cmpl $2, %ecx
+	jne 3f
+	movl $EAX, %eax			# value in memory: through %eax
+	call mov_desc
+	movl $EAX, %edx
+3:	movl %edx, xr			# movl %r, off(base)
+	movl $0x89, xo
+	movl o_B, %eax
+	movl %eax, xm
+	movl o_imm, %eax
+	movl %eax, xa
+	jmp E_RM
+2:	pushl %edx			# movl $imm, off(base)
+	movl $0, xr
+	movl $0xC7, xo
+	movl o_B, %eax
+	movl %eax, xm
+	movl o_imm, %eax
+	movl %eax, xa
+	call E_RM
+	popl %eax
+	jmp od
+1:	movl $0x8D, xo			# leal off(base), %edx ; xorl $3, %edx
+	movl $EDX, xr
+	movl o_B, %eax
+	movl %eax, xm
+	movl o_imm, %eax
+	movl %eax, xa
+	call E_RM
+	movl $6, xr
+	movl $EDX, xm
+	movl $3, xi
+	cmpl $8, o_kind
+	je 4f
+	movl $2, xi
+4:	call E_RI
+	movl o_rt, %eax			# value: a byte register or %eax
+	call g_src
+	cmpl $0, %ecx
+	jne 5f
+	cmpl $8, o_kind
+	jne 6f
+	cmpl $EBX, %edx
+	jbe 6f
+5:	movl $EAX, %eax
+	call mov_desc
+	movl $EAX, %edx
+6:	movl %edx, xr			# movb %rl, (%edx) / movw %r, (%edx)
+	movl $EDX, xm
+	movl $0, xa
+	movl $0x88, xo
+	cmpl $8, o_kind
+	je E_RM
+	movl $0x89, xo
+	movl $0x66, %eax		# operand-size prefix
+	call ob
+	jmp E_RM
+
+.Lstore_sp:				# base $sp: one host store (no code there)
+	movl o_rt, %eax
+	call g_src
+	cmpl $2, %ecx
+	je 1f
+	cmpl $0, %ecx
+	jne 2f
+	cmpl $8, o_kind
+	jne 3f
+	cmpl $EBX, %edx			# byte store needs al/cl/dl/bl
+	jbe 3f
+1:	movl $EAX, %eax
+	call mov_desc
+	movl $EAX, %edx
+3:	movl %edx, xr
+	movl $ESP, xm
+	call st_sp_op
+	call E_RM
+	jmp .Lyes
+2:	pushl %edx			# immediate
+	movl $0, xr
+	movl $ESP, xm
+	call st_sp_op
+	addl $0x3E, xo			# 88/89 -> C6/C7
+	call E_RM
+	popl %eax
+	cmpl $6, o_kind
+	je 4f
+	cmpl $7, o_kind
+	je 5f
+	call ob
+	jmp .Lyes
+4:	call od
+	jmp .Lyes
+5:	pushl %eax
+	call ob
+	popl %eax
+	shrl $8, %eax
+	call ob
+	jmp .Lyes
+
+# st_sp_op -- xo / xa for a store at off($sp) (prefix for halfwords)
+st_sp_op:
+	movl o_imm, %eax
+	movl $0x89, xo
+	cmpl $6, o_kind
+	je 1f
+	cmpl $8, o_kind
+	je 2f
+	xorl $2, %eax
+	pushl %eax
+	movl $0x66, %eax
+	call ob
+	popl %eax
+	jmp 1f
+2:	xorl $3, %eax
+	movl $0x88, xo
+1:	movl %eax, xa
+	ret
+
+.Lstore_abs:				# constant address: one page-table test
+	addl o_imm, %edx
+	leal -KSEG0(%edx), %eax
+	cmpl $RDRAM_SIZE, %eax
+	jae .Lmem_flush
+	movl o_kind, %ecx
+	testl store_align-24(,%ecx,4), %edx
+	jnz .Lmem_flush
+	movl %edx, o_aval		# guest address
+	movl o_rt, %eax			# value in a register (byte: al..bl)
+	call g_src
+	cmpl $0, %ecx
+	jne 1f
+	cmpl $8, o_kind
+	jne 2f
+	cmpl $EBX, %edx
+	jbe 2f
+1:	movl o_rt, %eax
+	testl %eax, %eax
+	jz 3f
+	call g_read
+	movl %eax, %edx
+	cmpl $8, o_kind
+	jne 2f
+	cmpl $EBX, %edx
+	jbe 2f
+3:	movl o_rt, %eax			# via %eax
+	call g_src
+	movl $EAX, %eax
+	call mov_desc
+	movl $EAX, %edx
+2:	movl %edx, o_bval		# value register
+	movl %edx, %eax
+	call lock
+	movl $0xF6, xo			# testb $1, vtlb_w[page]
+	movl $0, xr
+	movl o_aval, %eax
+	shrl $12, %eax
+	leal vtlb_w(,%eax,4), %eax
+	movl %eax, xa
+	call E_RA
+	movl $1, %eax
+	call ob
+	movl $4, %eax			# jz fast
+	call jcc32
+	movl %eax, o_P1
+	movl $1, in_stub		# ---- slow path
+	call opt_sync
+	xorl %ecx, %ecx			# value -> %edx
+	movl o_bval, %edx
+	movl $EDX, %eax
+	call mov_desc
+	movl $EAX, %eax
+	movl o_aval, %edx
+	call mov_ri
+	movl $ECX, %eax
+	movl c_epc, %edx
+	call mov_ri
+	movl o_kind, %ecx
+	movl store_helper-24(,%ecx,4), %eax
+	call call32
+	call reload_ecx
+	call jmp32
+	movl %eax, o_P2
+	movl $0, in_stub		# ---- fast path
+	movl o_P1, %eax
+	call patch_here
+	movl o_bval, %eax		# store
+	movl %eax, xr
+	movl o_aval, %eax
+	movl o_kind, %ecx
+	movl $0x89, xo
+	cmpl $6, %ecx
+	je 4f
+	cmpl $7, %ecx
+	je 5f
+	xorl $3, %eax
+	movl $0x88, xo
+	jmp 4f
+5:	xorl $2, %eax
+	pushl %eax
+	movl $0x66, %eax
+	call ob
+	popl %eax
+4:	movl %eax, xa
+	call E_RA
+	movl o_P2, %eax
+	call patch_here
+	jmp .Lyes
+
+	.section .rodata
+# by opcode - 0x20: kind 1 lw 2 lh 3 lhu 4 lb 5 lbu 6 sw 7 sh 8 sb
+mem_kind:	.long 4, 2, 0, 1, 5, 3, 0, 0, 8, 7, 0, 6, 0, 0, 0, 0
+load_op:	.long 0, 0x8B, 0x0FBF, 0x0FB7, 0x0FBE, 0x0FB6
+load_xor:	.long 0, 0, 2, 2, 3, 3
+load_align:	.long 0, 3, 1, 1, 0, 0
+load_ext:	.long 0, 0, 0x0FBF, 0x0FB7, 0x0FBE, 0x0FB6
+load_helper:	.long 0, th_mem_r32, th_mem_r16, th_mem_r16, th_mem_r8, th_mem_r8
+store_helper:	.long th_mem_w32, th_mem_w16, th_mem_w8
+store_align:	.long 3, 1, 0
+	.text

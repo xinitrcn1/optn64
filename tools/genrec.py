@@ -476,7 +476,8 @@ op_names:''')
     #    lands below the guest stack pointer.
     out.append('\n\t.text')
     for h in sorted(helpers):
-        out.append(f'''th_{h}:
+        out.append(f'''\t.globl th_{h}
+th_{h}:
 	popl thunk_ret
 	movl %esp, gpr+29*8
 	movl %ebp, gpr+30*8

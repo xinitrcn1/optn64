@@ -237,6 +237,9 @@ new_label:
 
 # emit_to(eax=target vaddr) -- leave the block for a constant target
 emit_to:
+	pushl %eax
+	call opt_flush			# edges see every register in gpr[]
+	popl %eax
 	movl %eax, fv+K_ARG0*4
 	movl c_n, %ecx
 	movl %ecx, fv+K_CYC*4
@@ -296,10 +299,13 @@ emit_block:
 	movzbl 8(%ecx), %ecx
 	cmpl $OK_NORMAL, %ecx
 	jne 3f
-	call emit_cur
+	call emit_insn
 	addl $4, %esi
 	jmp .Leb
-3:	cmpl $OK_END, %ecx
+3:	pushl %ecx
+	call opt_flush			# templates from here on
+	popl %ecx
+	cmpl $OK_END, %ecx
 	jne 4f
 	call emit_cur			# MTC0 & co: back to the dispatcher
 	leal 4(%esi), %edx
@@ -361,10 +367,11 @@ emit_block:
 	movl c_op, %ecx
 	cmpb $OK_NORMAL, 8(%ecx)
 	jne 8f
-	call emit_cur
+	call emit_insn
 	jmp 9f
 8:	incl c_n			# branch in a delay slot: treated as a nop
-9:	movl br_kind, %eax
+9:	call opt_flush
+	movl br_kind, %eax
 	cmpl $OK_BR, %eax
 	jne 10f
 	call new_label			# conditional: not taken -> fall-through
@@ -456,8 +463,8 @@ try_fuse:
 	je .Lsp_adjust
 	movl %eax, %edx
 	andl $0xFC000000, %edx
-	cmpl $0x3C000000, %edx		# lui
-	je .Llui
+	cmpl $0x3C000000, %edx		# lui: constant tracking (opt.s) does it
+	je .Lfz_none
 	shrl $16, %eax			# lw rt, off($sp): epilogue?
 	andl $0xFFE0, %eax
 	cmpl $0x8FA0, %eax
@@ -539,6 +546,7 @@ try_fuse:
 	incl %ebx
 	movl %ebx, fz_end
 	call fz_sort_desc
+	call opt_flush			# pushes read gpr[]
 	movl fz_N, %eax			# subl N - (top + 4)
 	subl fz_off, %eax
 	subl $4, %eax
@@ -664,6 +672,7 @@ try_fuse:
 	jmp 3f
 12:	xorl %ebp, %ebp
 3:	call fz_sort_desc		# pop lowest slot first: walk from the end
+	call opt_flush			# pops write gpr[]
 	movl fz_n, %eax
 	movl fz_off-4(,%eax,4), %ecx	# lowest
 	movl fz_off, %edx		# highest
@@ -827,11 +836,23 @@ fz_emit_ilv:
 	leal (%esi,%edi,4), %eax
 	movl %eax, c_epc
 	call decode_at
-	call emit_cur
+	call emit_insn
 	incl %ebx
 	jmp 1b
 9:	popl %edi
 	popl %ebx
+	ret
+
+# emit_insn -- the current instruction through the register cache, or
+# (cache written back) its template
+	.globl emit_insn
+emit_insn:
+	call opt_insn
+	testl %eax, %eax
+	jnz 1f
+	call opt_flush
+	jmp emit_cur
+1:	incl c_n
 	ret
 
 # ---- lui r, hi ; (addiu|ori r, r, lo) | (load|store at lo(r))
@@ -1129,6 +1150,7 @@ unit_compile:
 	movl $0, nlead
 	movl $0, nwork
 	movl $0, ninsn
+	call opt_reset
 	movl %esi, %eax
 	call lead_add
 3:	movl nwork, %ecx		# discovery
