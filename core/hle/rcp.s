@@ -336,6 +336,40 @@ vi_present:
 	shrl $10, %eax
 	imull vi_regs+2*4, %eax		# * WIDTH (pixels per line)
 	movl %eax, %esi			# esi = line start in pixels
+	movl %esi, %eax			# whole row inside RDRAM (1:1): tight loop
+	imull vp_bpp, %eax
+	addl vi_regs+1*4, %eax
+	andl $0x00FFFFFF, %eax
+	movl vp_w, %ecx
+	leal -1(%ecx), %edx
+	imull vp_bpp, %edx
+	addl %eax, %edx			# the last pixel
+	cmpl $RDRAM_SIZE-4, %edx
+	jae .Lslowrow
+	cmpl $2, vp_bpp
+	jne 9f
+8:	movl %eax, %edx			# RGBA5551: hi_tab[high byte] | lo_tab[low]
+	xorl $2, %edx
+	movzwl rdram(%edx), %edx
+	movzbl %dh, %ebx
+	movzbl %dl, %edx
+	movl vi_hi(,%ebx,4), %ebx
+	orl vi_lo(,%edx,4), %ebx
+	movl %ebx, (%edi)
+	addl $4, %edi
+	addl $2, %eax
+	decl %ecx
+	jnz 8b
+	jmp .Lrow_next
+9:	movl rdram(%eax), %edx		# RGBA8888 -> XRGB8888
+	shrl $8, %edx
+	movl %edx, (%edi)
+	addl $4, %edi
+	addl $4, %eax
+	decl %ecx
+	jnz 9b
+	jmp .Lrow_next
+.Lslowrow:
 	xorl %ebx, %ebx			# output x, 2.10 source position in edx
 	xorl %edx, %edx
 .Lpix:
@@ -393,6 +427,7 @@ vi_present:
 	incl %ebx
 	cmpl vp_w, %ebx
 	jb .Lpix
+.Lrow_next:
 	incl %ebp
 	cmpl vp_h, %ebp
 	jb .Lrow
@@ -414,6 +449,23 @@ vi_present:
 	popl %esi
 	popl %ebx
 	ret
+
+# RGBA5551 -> XRGB8888 by bytes: x = (x5 << 3) | (x5 >> 2); green's top
+# three bits come from the high byte (both places), its low two from the low
+	.section .rodata
+vi_hi:
+	.set h, 0
+	.rept 256
+	.long ((((h >> 3) << 3) | ((h >> 3) >> 2)) << 16) | ((((h & 7) << 5) | (h & 7)) << 8)
+	.set h, h + 1
+	.endr
+vi_lo:
+	.set l, 0
+	.rept 256
+	.long (((l >> 6) << 3) << 8) | ((((l >> 1) & 31) << 3) | (((l >> 1) & 31) >> 2))
+	.set l, l + 1
+	.endr
+	.text
 
 clamp_w:
 	cmpl $1, %eax

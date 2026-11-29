@@ -52,6 +52,7 @@ pp_t1:		.space 4
 	# per-pixel inputs
 pix_addr:	.space 4		# guest byte address in the colour image
 pix_zi:		.space 4		# index into zbuf
+pix_step:	.space 4		# bytes per pixel (pix_at)
 pix_z:		.space 4
 pix_s:		.space 4		# 16.16 texels
 pix_t:		.space 4
@@ -992,6 +993,13 @@ pp_pixel:
 	popl %esi
 	ret
 
+# PIX_NEXT -- pix_addr / pix_zi to the next pixel on the row
+	.macro PIX_NEXT
+	movl pix_step, %eax
+	addl %eax, pix_addr
+	incl pix_zi
+	.endm
+
 # pix_at(eax=x, edx=y) -- set pix_addr / pix_zi
 pix_at:
 	pushl %eax
@@ -1003,6 +1011,9 @@ pix_at:
 	shll %cl, %eax
 	addl cimg_addr, %eax
 	movl %eax, pix_addr
+	movl $1, %eax
+	shll %cl, %eax
+	movl %eax, pix_step
 	popl %eax
 	ret
 
@@ -1072,31 +1083,40 @@ raster_fillrect:
 	cmpl zimg_addr, %eax
 	jne 2f
 	call clear_zrect
-2:	movl rc_y0, %ebp
+2:	movl fill_color, %esi		# 16 bpp: even x takes the high half
+	movl %esi, %edi
+	shrl $16, %edi
+	movl rc_y0, %ebp
 3:	cmpl rc_y1, %ebp
 	jge 9f
 	movl rc_x0, %ebx
-4:	cmpl rc_x1, %ebx
+	cmpl rc_x1, %ebx
 	jge 8f
 	movl %ebx, %eax
 	movl %ebp, %edx
 	call pix_at
-	movl fill_color, %eax
+	movl pix_addr, %edx
 	cmpl $3, cimg_size
 	je 6f
-	testl $1, %ebx			# 16 bpp: even x takes the high half
-	jnz 5f
-	shrl $16, %eax
-5:	movl pix_addr, %edx
-	xorl $2, %edx
-	andl $RDRAM_MASK, %edx
-	movw %ax, rdram(%edx)
-	jmp 7f
-6:	movl pix_addr, %edx
-	andl $RDRAM_MASK & ~3, %edx
-	movl %eax, rdram(%edx)
-7:	incl %ebx
-	jmp 4b
+4:	movl %edx, %eax
+	xorl $2, %eax
+	andl $RDRAM_MASK, %eax
+	movl %esi, %ecx
+	testl $1, %ebx
+	cmovzl %edi, %ecx
+	movw %cx, rdram(%eax)
+	addl $2, %edx
+	incl %ebx
+	cmpl rc_x1, %ebx
+	jl 4b
+	jmp 8f
+6:	movl %edx, %eax
+	andl $RDRAM_MASK & ~3, %eax
+	movl %esi, rdram(%eax)
+	addl $4, %edx
+	incl %ebx
+	cmpl rc_x1, %ebx
+	jl 6b
 8:	incl %ebp
 	jmp 3b
 9:	popl %ebp
@@ -1114,12 +1134,13 @@ raster_fillrect:
 1:	cmpl rc_y1, %ebp
 	jge 9b
 	movl rc_x0, %ebx
-2:	cmpl rc_x1, %ebx
-	jge 3f
 	movl %ebx, %eax
 	movl %ebp, %edx
 	call pix_at
+2:	cmpl rc_x1, %ebx
+	jge 3f
 	call pp_pixel
+	PIX_NEXT
 	incl %ebx
 	jmp 2b
 3:	incl %ebp
@@ -1219,6 +1240,9 @@ raster_texrect:
 	cmpl rc_y1, %ebp
 	jge .Ltr_done
 	movl rc_x0, %ebx
+	movl %ebx, %eax
+	movl %ebp, %edx
+	call pix_at
 .Ltr_pix:
 	cmpl rc_x1, %ebx
 	jge .Ltr_next
@@ -1235,9 +1259,6 @@ raster_texrect:
 	imull tr_dt, %edx
 	addl tr_t, %edx
 	movl %edx, pix_t
-	movl %ebx, %eax
-	movl %ebp, %edx
-	call pix_at
 	cmpl $2, pp_cycle
 	jne 4f
 	movl pp_t0, %ecx		# copy: texel straight to memory
@@ -1253,7 +1274,8 @@ raster_texrect:
 5:	call fb_write
 	jmp 6f
 4:	call pp_pixel
-6:	incl %ebx
+6:	PIX_NEXT
+	incl %ebx
 	jmp .Ltr_pix
 .Ltr_next:
 	incl %ebp
@@ -1677,12 +1699,7 @@ span:
 	addl %eax, span_t
 	decl span_n
 	incl tri_x
-	movl cimg_size, %ecx		# next pixel
-	decl %ecx
-	movl $1, %eax
-	shll %cl, %eax
-	addl %eax, pix_addr
-	incl pix_zi
+	PIX_NEXT			# next pixel
 	jmp .Lspx
 .Lspan_end:
 	popl %ebx
