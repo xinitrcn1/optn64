@@ -81,6 +81,7 @@ slice_start:	.space 4
 slice:		.space 4
 time_hi:	.space 4		# wraps of now, for Count
 last_now:	.space 4
+exc_exact:	.space 4		# next exception: EPC is exact
 count_off:	.space 4		# Count = now + count_off (a tick is a Count tick)
 	.globl ev_time, ev_on
 ev_time:	.space EV_N*4
@@ -265,6 +266,8 @@ cpu_run:
 	jne .Lirq
 .Lfetch:
 	movl pc, %eax
+	testb $3, %al			# misaligned: Address Error on fetch
+	jnz .Ladel
 	movl %eax, %edx
 	shrl $12, %edx
 	movl vtlb_r(,%edx,4), %edx
@@ -334,6 +337,13 @@ enter_code:
 	movl pc, %edx
 	jmp cpu_exception
 
+.Ladel:					# AdEL: BadVAddr = EPC = the address
+	movl %eax, cop0+C0_BADVADDR*4
+	movl %eax, %edx
+	movl $1, exc_exact		# EPC keeps the misaligned address
+	movl $4, %eax
+	jmp cpu_exception
+
 .Lslowfetch:				# unmapped: let the TLB code fault or map it
 	movl pc, %eax
 	movl %eax, %ecx
@@ -379,14 +389,17 @@ cpu_exception:
 	cmpl $0, tlb_refill
 	je 0f
 	movl $0x80000000, %eax		# TLB refill vector
-0:	testl $1, %edx
+0:	cmpl $0, exc_exact		# EPC exactly as given (AdEL on fetch)
+	jne 3f
+	testl $1, %edx
 	jz 1f
 	orl $CAUSE_BD, %ecx
 1:	andl $~3, %edx
-	movl %edx, cop0+C0_EPC*4
+3:	movl %edx, cop0+C0_EPC*4
 	orl $ST_EXL, cop0+C0_STATUS*4
 2:	movl %ecx, cop0+C0_CAUSE*4
 	movl $0, tlb_refill
+	movl $0, exc_exact
 	movl %eax, pc
 	jmp .Lloop
 
@@ -1056,6 +1069,7 @@ op_eret:
 1:	andl $~ST_EXL, %eax
 	movl cop0+C0_EPC*4, %edx
 2:	movl %eax, cop0+C0_STATUS*4
+	movl $0, llbit			# a later SC/SCD fails
 	movl %edx, pc
 	movl $1, irq_check
 	ret

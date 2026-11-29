@@ -280,6 +280,8 @@ tpl U_JR			# register target (btarget): inline lookup
 	subl $CYC, cyc_left
 	movl btarget, %eax
 	jle 1f
+	testb $3, %al			# misaligned: the dispatcher raises AdEL
+	jnz 1f
 	leal 0x80000000(%eax), %edx	# KSEG0 -> physical
 	cmpl $0x00800000, %edx
 	jae 1f
@@ -989,15 +991,8 @@ alt LD if rs=sp
 	movl SIMM+4(%esp), %eax
 	W64 RT, RTH, RTT
 end
-op LL primary 0x30 dest=rt	# no LLbit: SC always succeeds (single core)
-	EA RS, vtlb_r
-	jnz 1f
-	movl (%edx,%eax), %eax
-	jmp 2f
-1:	movl $EPC, %ecx
-	call mem_r32
-2:	movl %eax, RT
-end
+hop LL primary 0x30 op_ll
+hop LLD primary 0x34 op_ll
 hop LWL primary 0x22 op_lwl
 hop LWR primary 0x26 op_lwr
 hop LDL primary 0x1A op_ldl
@@ -1052,17 +1047,8 @@ alt SW if rs=sp
 	movl RT, %eax
 	movl %eax, SIMM(%esp)
 end
-op SC primary 0x38
-	movl RT, %ecx
-	EA RS, vtlb_w
-	jnz 1f
-	movl %ecx, (%edx,%eax)
-	jmp 2f
-1:	movl %ecx, %edx
-	movl $EPC, %ecx
-	call mem_w32
-2:	movl $1, RT
-end
+hop SC primary 0x38 op_sc
+hop SCD primary 0x3C op_sc
 op SD primary 0x3F
 	GETHI RT, RTH, RTT, %eax
 	movl %eax, w64_hi
@@ -1119,6 +1105,129 @@ hop TLBWI cop0co 0x02 op_tlbwi kind=end
 hop TLBWR cop0co 0x06 op_tlbwr kind=end
 hop TLBP cop0co 0x08 op_tlbp
 hop ERET cop0co 0x18 op_eret kind=jx
+# COP2 does not exist on the N64, but the VR4300 still decodes it (op_cop2):
+# Coprocessor Unusable while Status.CU2 is clear, else a 64-bit latch.
+hop COP2 primary 0x12 op_cop2
+# Undefined COP0 functions do nothing on the VR4300 (n64-systemtest probes
+# 0x20 with its exception vectors still empty, so no exception is raised).
+op C0NOP00 cop0co 0x00
+end
+op C0NOP03 cop0co 0x03
+end
+op C0NOP04 cop0co 0x04
+end
+op C0NOP05 cop0co 0x05
+end
+op C0NOP07 cop0co 0x07
+end
+op C0NOP09 cop0co 0x09
+end
+op C0NOP0A cop0co 0x0A
+end
+op C0NOP0B cop0co 0x0B
+end
+op C0NOP0C cop0co 0x0C
+end
+op C0NOP0D cop0co 0x0D
+end
+op C0NOP0E cop0co 0x0E
+end
+op C0NOP0F cop0co 0x0F
+end
+op C0NOP10 cop0co 0x10
+end
+op C0NOP11 cop0co 0x11
+end
+op C0NOP12 cop0co 0x12
+end
+op C0NOP13 cop0co 0x13
+end
+op C0NOP14 cop0co 0x14
+end
+op C0NOP15 cop0co 0x15
+end
+op C0NOP16 cop0co 0x16
+end
+op C0NOP17 cop0co 0x17
+end
+op C0NOP19 cop0co 0x19
+end
+op C0NOP1A cop0co 0x1A
+end
+op C0NOP1B cop0co 0x1B
+end
+op C0NOP1C cop0co 0x1C
+end
+op C0NOP1D cop0co 0x1D
+end
+op C0NOP1E cop0co 0x1E
+end
+op C0NOP1F cop0co 0x1F
+end
+op C0NOP20 cop0co 0x20
+end
+op C0NOP21 cop0co 0x21
+end
+op C0NOP22 cop0co 0x22
+end
+op C0NOP23 cop0co 0x23
+end
+op C0NOP24 cop0co 0x24
+end
+op C0NOP25 cop0co 0x25
+end
+op C0NOP26 cop0co 0x26
+end
+op C0NOP27 cop0co 0x27
+end
+op C0NOP28 cop0co 0x28
+end
+op C0NOP29 cop0co 0x29
+end
+op C0NOP2A cop0co 0x2A
+end
+op C0NOP2B cop0co 0x2B
+end
+op C0NOP2C cop0co 0x2C
+end
+op C0NOP2D cop0co 0x2D
+end
+op C0NOP2E cop0co 0x2E
+end
+op C0NOP2F cop0co 0x2F
+end
+op C0NOP30 cop0co 0x30
+end
+op C0NOP31 cop0co 0x31
+end
+op C0NOP32 cop0co 0x32
+end
+op C0NOP33 cop0co 0x33
+end
+op C0NOP34 cop0co 0x34
+end
+op C0NOP35 cop0co 0x35
+end
+op C0NOP36 cop0co 0x36
+end
+op C0NOP37 cop0co 0x37
+end
+op C0NOP38 cop0co 0x38
+end
+op C0NOP39 cop0co 0x39
+end
+op C0NOP3A cop0co 0x3A
+end
+op C0NOP3B cop0co 0x3B
+end
+op C0NOP3C cop0co 0x3C
+end
+op C0NOP3D cop0co 0x3D
+end
+op C0NOP3E cop0co 0x3E
+end
+op C0NOP3F cop0co 0x3F
+end
 
 
 # ---------------------------------------------------------------- COP1 moves

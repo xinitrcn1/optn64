@@ -490,3 +490,194 @@ op_ctc1:
 	movl %eax, fpu_cw
 	fldcw fpu_cw
 1:	ret
+
+# op_cop2(eax=insn, edx=epc) -- COP2 and LWC2/LDC2/SWC2/SDC2.  The N64 has
+# no coprocessor 2, but the VR4300 decodes the instructions: Coprocessor
+# Unusable (Cause.CE = 2) while Status.CU2 is clear; otherwise MTC2, DMTC2
+# and CTC2 fill a 64-bit latch that MFC2/CFC2 (sign-extended low word) and
+# DMFC2 read back, and everything else is a Reserved Instruction.
+	.globl op_cop2
+op_cop2:
+	testl $0x40000000, cop0+12*4
+	jnz 1f
+	movl cop0+13*4, %eax
+	andl $~0x30000000, %eax
+	orl $0x20000000, %eax
+	movl %eax, cop0+13*4
+	movl $11, %eax
+	jmp cpu_exception
+1:	movl %eax, %ecx
+	shrl $26, %ecx
+	cmpl $0x12, %ecx
+	jne op_reserved
+	movl %eax, %ecx
+	shrl $21, %ecx
+	andl $31, %ecx			# rs: the operation
+	pushl %ebx
+	movl %eax, %ebx
+	shrl $16, %ebx
+	andl $31, %ebx			# rt
+	cmpl $0, %ecx
+	je 2f
+	cmpl $2, %ecx
+	je 2f
+	cmpl $1, %ecx
+	je 3f
+	cmpl $4, %ecx
+	je 4f
+	cmpl $5, %ecx
+	je 4f
+	cmpl $6, %ecx
+	je 4f
+	popl %ebx
+	jmp op_reserved
+2:	testl %ebx, %ebx		# MFC2 / CFC2
+	jz 9f
+	movl c2_latch, %eax
+	cltd
+	movl %eax, gpr(,%ebx,8)
+	movl %edx, gpr+4(,%ebx,8)
+	jmp 9f
+3:	testl %ebx, %ebx		# DMFC2
+	jz 9f
+	movl c2_latch, %eax
+	movl %eax, gpr(,%ebx,8)
+	movl c2_latch+4, %eax
+	movl %eax, gpr+4(,%ebx,8)
+	movl %ebx, %eax
+	call gpr_tag_set
+	jmp 9f
+4:	movl %ebx, %eax			# MTC2 / DMTC2 / CTC2
+	call gpr_canon
+	movl gpr(,%ebx,8), %eax
+	movl %eax, c2_latch
+	movl gpr+4(,%ebx,8), %eax
+	movl %eax, c2_latch+4
+9:	popl %ebx
+	ret
+
+	.data
+	.balign 8
+c2_latch:	.long 0, 0
+	.text
+
+# ------------------------------------------------------------------ LL/SC
+
+# ll_ea(eax=insn, edx=epc, ecx=alignment mask) -> eax = vaddr, after the
+# alignment check (misaligned: AdEL/AdES as ll_exc says, BadVAddr = vaddr)
+ll_ea:
+	pushl %edx
+	pushl %ecx
+	FIELD_RS %ecx
+	movswl %ax, %eax		# imm16
+	addl gpr(,%ecx,8), %eax
+	popl %ecx
+	popl %edx
+	testl %ecx, %eax
+	jnz 1f
+	ret
+1:	movl %eax, cop0+8*4		# BadVAddr
+	movl ll_exc, %eax
+	jmp cpu_exception
+
+# op_ll(eax=insn, edx=epc) -- LL / LLD: load, set LLbit and LLAddr
+	.globl op_ll, op_sc
+op_ll:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	movl %eax, %esi			# insn
+	movl %edx, %edi			# epc
+	movl $3, %ecx
+	testl $0x10000000, %eax		# opcode 0x34: LLD
+	jz 1f
+	movl $7, %ecx
+1:	movl $4, ll_exc			# AdEL
+	call ll_ea
+	xorl %edx, %edx
+	movl %edi, %ecx
+	call xlate
+	movl %eax, %ebx			# physical address
+	shrl $4, %eax
+	movl %eax, cop0+17*4		# LLAddr
+	movl %esi, %edi
+	shrl $16, %edi
+	andl $31, %edi			# rt
+	movl %ebx, %eax
+	call phys_r32
+	testl $0x10000000, %esi
+	jnz 2f
+	testl %edi, %edi		# LL: sign-extended word
+	jz 3f
+	cltd
+	movl %eax, gpr(,%edi,8)
+	movl %edx, gpr+4(,%edi,8)
+	jmp 3f
+2:	pushl %eax			# LLD: high word first
+	leal 4(%ebx), %eax
+	call phys_r32
+	popl %edx
+	testl %edi, %edi
+	jz 3f
+	movl %eax, gpr(,%edi,8)
+	movl %edx, gpr+4(,%edi,8)
+	movl %edi, %eax
+	call gpr_tag_set
+3:	movl $1, llbit
+	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+
+# op_sc(eax=insn, edx=epc) -- SC / SCD: store only while LLbit is set;
+# rt = 1 on success, 0 on failure
+op_sc:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	movl %eax, %esi
+	movl %edx, %edi
+	movl $3, %ecx
+	testl $0x04000000, %eax		# opcode 0x3C: SCD
+	jz 1f
+	movl $7, %ecx
+1:	movl $5, ll_exc			# AdES
+	call ll_ea
+	movl %esi, %ebx
+	shrl $16, %ebx
+	andl $31, %ebx			# rt
+	cmpl $0, llbit
+	je 4f
+	movl %eax, %ecx			# vaddr
+	pushl %ecx
+	movl %ebx, %eax
+	call gpr_canon
+	popl %eax
+	movl gpr(,%ebx,8), %edx
+	movl %edi, %ecx
+	testl $0x04000000, %esi
+	jnz 2f
+	call mem_w32
+	jmp 3f
+2:	pushl %edx			# SCD: mem_w64 takes the high word in w64_hi
+	movl gpr+4(,%ebx,8), %edx
+	movl %edx, w64_hi
+	popl %edx
+	call mem_w64
+3:	movl $1, %eax
+	jmp 5f
+4:	xorl %eax, %eax
+5:	testl %ebx, %ebx
+	jz 6f
+	movl %eax, gpr(,%ebx,8)
+	movl $0, gpr+4(,%ebx,8)
+6:	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+
+	.data
+	.globl llbit
+llbit:		.long 0
+ll_exc:		.long 0
+	.text

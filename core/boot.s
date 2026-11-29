@@ -10,6 +10,11 @@
 	.globl tv_type, vi_hz
 tv_type:	.space 4		# 0 PAL, 1 NTSC, 2 MPAL
 vi_hz:		.space 4
+boot_unk:	.space 4		# IPL3 not a Nintendo CIC's
+ld_elf:		.space 4		# libdragon: ELF offset in ROM
+ld_64:		.space 4		# ELF64
+ld_ph:		.space 4		# program header cursor
+ld_n:		.space 4
 	.text
 
 	.section .rodata
@@ -68,6 +73,7 @@ boot_hle:
 	DMSG "boot: unknown IPL3 crc "
 	DHEX %eax
 	DMSG ", assuming 6102\n"
+	movl $1, boot_unk
 	movl $cic_tab+16, %ebx
 2:	DMSG "boot: cic crc "
 	DHEX (%ebx)
@@ -151,7 +157,10 @@ boot_hle:
 	andl $0x03, %eax
 	movl %eax, pi_regs+8*4		# RLS
 
-	DMSG "boot: entry "
+	cmpl $0, boot_unk		# libdragon's open IPL3: load its ELF
+	je 6f
+	call boot_libdragon
+6:	DMSG "boot: entry "
 	DHEX pc
 	DMSG " tv "
 	DHEX tv_type
@@ -164,3 +173,118 @@ boot_hle:
 	.section .rodata
 tv_pal:	.ascii "DFHIPSUWXY"
 tv_pal_end:
+
+	.text
+# ------------------------------------------------------------------ libdragon
+
+# boot_libdragon -- replace libdragon's open-source IPL3 (libdragon
+# boot/ipl3.c, boot/loader.c, https://github.com/DragonMinded/libdragon):
+# find the ELF at a 256-byte aligned ROM offset from 0x1000, clear RDRAM,
+# load the PT_LOAD segments, leave the boot information at the start of
+# DMEM (memory size, entropy, rom/tv/reset type, ELF offset << 8), set
+# $sp to the top of RDRAM - 16 and jump to the ELF entry.  Segments
+# compressed with the ELF's own decompressor (PF_N64_COMPRESSED) are not
+# supported yet.  Without an ELF the 6102-style boot is left in place.
+boot_libdragon:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	pushl %ebp
+	movl $0x1000, %esi
+1:	leal 4(%esi), %eax
+	cmpl rom_size, %eax
+	ja 9f
+	cmpl $0x7F454C46, rom(%esi)
+	je 2f
+	addl $0x100, %esi
+	jmp 1b
+2:	movl %esi, ld_elf
+	DMSG "boot: libdragon ELF at "
+	DHEX %esi
+	DNL
+	movl $rdram, %edi		# IPL3 clears RDRAM
+	movl $0x00800000/4, %ecx
+	xorl %eax, %eax
+	rep stosl
+	movl $spmem, %edi		# and DMEM
+	movl $0x1000/4, %ecx
+	rep stosl
+	movl rom+4(%esi), %eax		# EI_CLASS: 2 = ELF64
+	shrl $24, %eax
+	cmpl $2, %eax
+	sete %al
+	movzbl %al, %eax
+	movl %eax, ld_64
+	testl %eax, %eax
+	jnz 3f
+	movl rom+0x18(%esi), %eax	# ELF32: entry, phoff, phnum
+	movl %eax, pc
+	movl rom+0x1C(%esi), %eax
+	movzwl rom+((0x2C)^2)(%esi), %ecx
+	jmp 4f
+3:	movl rom+0x1C(%esi), %eax	# ELF64 (low words)
+	movl %eax, pc
+	movl rom+0x24(%esi), %eax
+	movzwl rom+((0x38)^2)(%esi), %ecx
+4:	addl %esi, %eax
+	movl %eax, ld_ph
+	movl %ecx, ld_n
+5:	cmpl $0, ld_n
+	je 8f
+	movl ld_ph, %ebx
+	cmpl $1, rom(%ebx)		# PT_LOAD
+	jne 7f
+	cmpl $0, ld_64
+	jne 51f
+	movl rom+4(%ebx), %esi		# offset, vaddr, filesz, flags
+	movl rom+8(%ebx), %edi
+	movl rom+16(%ebx), %ecx
+	movl rom+24(%ebx), %edx
+	jmp 52f
+51:	movl rom+12(%ebx), %esi		# ELF64: flags at 4, then 64-bit fields
+	movl rom+20(%ebx), %edi
+	movl rom+36(%ebx), %ecx
+	movl rom+4(%ebx), %edx
+52:	testl $0x1000, %edx		# PF_N64_COMPRESSED
+	jz 53f
+	DMSG "boot: compressed libdragon segment, not supported\n"
+53:	addl ld_elf, %esi
+	andl $0x007FFFFF, %edi
+	incl %ecx			# odd sizes: one byte more, as IPL3 does
+	andl $~1, %ecx
+	jecxz 7f
+54:	movl %esi, %eax			# byte copy in guest order
+	xorl $3, %eax
+	cmpl rom_size, %esi
+	jae 55f
+	movb rom(%eax), %al
+	movl %edi, %edx
+	xorl $3, %edx
+	andl $0x007FFFFF, %edx
+	movb %al, rdram(%edx)
+55:	incl %esi
+	incl %edi
+	decl %ecx
+	jnz 54b
+7:	movl ld_64, %eax		# next program header
+	shll $3, %eax
+	leal 0x20(%eax,%eax,2), %eax	# 0x20 or 0x38
+	addl %eax, ld_ph
+	decl ld_n
+	jmp 5b
+8:	movl $0x00800000, spmem		# boot information
+	movl $0x5EED1234, spmem+4	# entropy
+	movl tv_type, %eax
+	shll $16, %eax
+	movl %eax, spmem+8
+	movl ld_elf, %eax
+	addl $0x10000000, %eax
+	shll $8, %eax
+	movl %eax, spmem+12
+	movl $0x807FFFF0, gpr+29*8	# sp
+	movl $-1, gpr+29*8+4
+9:	popl %ebp
+	popl %edi
+	popl %esi
+	popl %ebx
+	ret

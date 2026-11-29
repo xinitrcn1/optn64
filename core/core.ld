@@ -21,7 +21,9 @@ SECTIONS
 	.bss    : { *(.bss .bss.*) *(COMMON) } :data
 	. = ALIGN(0x1000);
 	.jit    : { *(.jit) } :jit
-	.rdram 0x80000000 (NOLOAD) : { *(.rdram) } :rdram
+	/* 64 KiB below RDRAM: helper calls push their return address under
+	   guest $sp, which a program may set to the very bottom of RDRAM */
+	.rdram 0x7FFF0000 (NOLOAD) : { . = . + 0x10000; *(.rdram) } :rdram
 	.spmem 0xA4000000 (NOLOAD) : { *(.spmem) } :spmem
 	/DISCARD/ : { *(.comment) *(.note.*) }
 }

@@ -89,19 +89,20 @@ mem_init:
 	movl $spmem, %edx
 	movl $0x2000, %ecx
 	call map_range
-	movl $0, (%esp)			# cartridge: read only
-	movl rom_size, %ecx
-	addl $0xFFF, %ecx
+	addl $4, %esp
+	movl rom_size, %ecx		# cartridge: read only (stores take the
+	addl $0xFFF, %ecx		# slow path and are dropped)
 	andl $~0xFFF, %ecx
 	pushl %ecx
+	pushl $0
 	movl $0xB0000000, %eax
 	movl $rom, %edx
 	call map_range
-	popl %ecx
+	movl 4(%esp), %ecx
 	movl $0x90000000, %eax
 	movl $rom, %edx
 	call map_range
-	addl $4, %esp
+	addl $8, %esp
 	ret
 
 # ------------------------------------------------------------------ code protection
@@ -400,7 +401,16 @@ phys_ptr:
 	jae 4f
 	leal pifram(%edx), %eax
 	ret
-4:	xorl %eax, %eax
+4:
+	.ifdef DEBUG
+	leal -0x13FF0000(%eax), %edx	# ISViewer: reads back what was written
+	cmpl $0x10000, %edx
+	jae 5f
+	leal isv_buf(%edx), %eax
+	ret
+5:
+	.endif
+	xorl %eax, %eax
 	ret
 
 # phys_r32(eax=phys) -> eax
@@ -434,6 +444,13 @@ phys_w32:
 1:	popl %eax
 	popl %edx
 	andl $~3, %eax
+	.ifdef DEBUG
+	cmpl $0x13FF0014, %eax
+	jne 2f
+	movl %edx, isv_buf+0x14
+	jmp isv_print
+2:
+	.endif
 	jmp io_w32
 
 # phys_ptr_w(eax=phys) -> host address for a store (0: I/O or ignored)
@@ -451,6 +468,18 @@ phys_ptr_w:
 1:	leal -0x10000000(%eax), %edx	# cartridge domain 1: drop
 	cmpl $0x0FC00000, %edx
 	jae 3f
+	.ifdef DEBUG
+	cmpl $0x13FF0014, %eax		# ISViewer length: an I/O write
+	jne 4f
+	xorl %eax, %eax
+	ret
+4:	leal -0x13FF0000(%eax), %edx	# the rest of its page is memory
+	cmpl $0x10000, %edx
+	jae 5f
+	leal isv_buf(%edx), %eax
+	ret
+5:
+	.endif
 	movl $ignore_sink, %eax
 	ret
 3:	jmp phys_ptr
@@ -593,3 +622,37 @@ mem_w64:
 
 	.bss
 ignore_sink:	.space 8
+
+	.ifdef DEBUG
+# ISViewer (IS-Viewer 64 debug port, used by libdragon and test ROMs):
+# text is stored at cartridge 0x13FF0020.., then its length at 0x13FF0014.
+# Debug builds copy it to stderr.
+isv_print:
+	pushl %ebx
+	pushl %esi
+	movl %edx, %ecx
+	andl $0xFFFF, %ecx
+	cmpl $0xFFE0, %ecx
+	jbe 1f
+	movl $0xFFE0, %ecx
+1:	xorl %esi, %esi
+	jecxz 3f
+2:	movl %esi, %eax			# word-native -> byte order
+	xorl $3, %eax
+	movb isv_buf+0x20(%eax), %al
+	movb %al, isv_out(%esi)
+	incl %esi
+	cmpl %ecx, %esi
+	jb 2b
+	movl $2, %eax
+	movl $isv_out, %edx
+	call plat_write
+3:	popl %esi
+	popl %ebx
+	ret
+	.bss
+	.balign 4
+isv_buf:	.space 0x10000
+isv_out:	.space 0x10000
+	.text
+	.endif
