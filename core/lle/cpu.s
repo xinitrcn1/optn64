@@ -259,6 +259,26 @@ cpu_run:
 	cmpl %edx, %eax
 	jne 2f
 3:	incl %ecx
+2:	movl fp_dest, %edx		# FPU result used by the next FPU
+	testl %edx, %edx		# operation (fs or ft): one cycle
+	jz 2f				# (n64-systemtest "COP1 register
+	movl $0, fp_dest		# dependency")
+	decl %edx
+	movl %ebx, %eax
+	andl $0xFE000000, %eax
+	cmpl $0x46000000, %eax		# COP1 with CO set
+	jne 2f
+	movl %ebx, %eax
+	shrl $11, %eax
+	andl $31, %eax
+	cmpl %edx, %eax
+	je 8f
+	movl %ebx, %eax
+	shrl $16, %eax
+	andl $31, %eax
+	cmpl %edx, %eax
+	jne 2f
+8:	incl %ecx
 2:	movl %ebx, %eax			# (D)MTC0 to Random, EntryLo0/1, 7 and
 	andl $0xFFC00000, %eax		# EntryHi takes two cycles
 	cmpl $0x40800000, %eax
@@ -304,8 +324,9 @@ ld_prod:				# primary opcodes that load into rt
 	.byte 1,0,0,0,1,0,0,1, 0,0,0,0,0,0,0,0	# LL, LLD, LD
 	.text
 	.bss
-	.globl cur_insn
+	.globl cur_insn, fp_dest
 cur_insn:	.space 4
+fp_dest:	.space 4		# fd + 1 of the last FPU operation
 ld_dest:	.space 4
 	.text
 

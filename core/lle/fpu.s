@@ -247,6 +247,16 @@ fp_arith:
 	movl %eax, fmt
 	movl %eax, rfmt
 	call fp_cost
+	movl %ebx, %eax			# its fd (not for compares)
+	andl $0x30, %eax
+	cmpl $0x30, %eax
+	je 1f
+	movl %ebx, %eax
+	shrl $6, %eax
+	andl $31, %eax
+	incl %eax
+	movl %eax, fp_dest
+1:
 	movl %ebx, %eax
 	andl $63, %eax
 	cmpl $2, fmt
