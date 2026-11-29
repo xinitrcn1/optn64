@@ -599,7 +599,9 @@ wrap:
 	.set TP_C01,	96
 	.set TP_C11,	100
 	.set TP_C11V,	104	# c11 decoded
-	.set TP_SZ,	108
+	.set TP_RAW,	108	# RGBA5551 source (RGBA16 / CI + RGBA16 TLUT):
+				# the 16-bit texel itself (copy mode), else 0
+	.set TP_SZ,	112
 
 	.bss
 	.balign 4
@@ -623,6 +625,11 @@ tp_dec_tab:
 	.long dec_i8, dec_ci8, dec_ci8ia, dec_ia8
 	.long dec_rgba16, dec_rgba16, dec_rgba16, dec_ia16
 	.long dec_rgba32, dec_rgba32, dec_rgba32, dec_rgba32
+tp_raw_tab:
+	.long 0, raw_ci4, 0, 0
+	.long 0, raw_ci8, 0, 0
+	.long raw_rgba16, raw_rgba16, raw_rgba16, 0
+	.long 0, 0, 0, 0
 tp_xs_tab:	.long 8, 4, 2, 2	# the 4-byte swap in texels, per size
 i4_tab:	.long 0x00000000, 0x11111111, 0x22222222, 0x33333333
 	.long 0x44444444, 0x55555555, 0x66666666, 0x77777777
@@ -722,6 +729,8 @@ tp_prep:
 	orl $2, %ecx
 3:	movl tp_dec_tab(,%ecx,4), %eax
 	movl %eax, TP_DEC(%edi)
+	movl tp_raw_tab(,%ecx,4), %eax
+	movl %eax, TP_RAW(%edi)
 	popl %esi
 	popl %ebx
 	ret
@@ -811,6 +820,19 @@ ts_texel:
 	subl TP_ULSI(%esi), %eax
 	subl TP_ULTI(%esi), %edx
 	jmp .Lts_pt
+
+# ts_texel_raw(esi=&tp with TP_RAW, eax=s, edx=t texels, absolute) -> eax
+# = the RGBA5551 texel
+ts_texel_raw:
+	subl TP_ULSI(%esi), %eax
+	subl TP_ULTI(%esi), %edx
+	TPWRAP %eax, TP_SLO, TP_SHI, TP_SMIR, TP_SAND
+	TPWRAP %edx, TP_TLO, TP_THI, TP_TMIR, TP_TAND
+	TPODD %edx, %ecx
+	xorl %ecx, %eax
+	TPROW %edx
+	movl %edx, %ecx
+	jmp *TP_RAW(%esi)
 
 # ts_run(esi=&tp, eax=s, edx=t 16.16) -> eax = R,G,B,A (ecx, edx clobbered)
 ts_run:
@@ -1087,6 +1109,27 @@ ia16:					# eax = I, edx = A -> I,I,I,A
 	orl %ecx, %eax
 	shll $8, %ecx
 	orl %ecx, %eax
+	orl %edx, %eax
+	ret
+raw_rgba16:				# (decoders without the RGBA16 expansion)
+	leal (%ecx,%eax,2), %ecx
+	andl $0xFFF, %ecx
+	movzbl tmem(%ecx), %eax
+	movzbl tmem+1(%ecx), %edx
+	shll $8, %eax
+	orl %edx, %eax
+	ret
+raw_ci4:
+	call ci4_index
+	jmp tlut_raw
+raw_ci8:
+	addl %eax, %ecx
+	andl $0xFFF, %ecx
+	movzbl tmem(%ecx), %ecx
+tlut_raw:
+	movzbl tmem+0x800(,%ecx,8), %eax
+	movzbl tmem+0x801(,%ecx,8), %edx
+	shll $8, %eax
 	orl %edx, %eax
 	ret
 dec_rgba32:				# RG in the low half, BA in the high
@@ -2060,6 +2103,10 @@ raster_texrect:
 	jmp .Ltr_row
 .Ltr_copy:				# copy: texel straight to memory
 	movl $tp0, %esi
+	cmpl $fb_write16, pp_fbw	# RGBA5551 texels into a 16-bit image:
+	jne 1f				# the texel with the coverage bit set
+	cmpl $0, TP_RAW(%esi)		# (no expansion and packing)
+	jne .Ltr_raw
 1:	movl pix_s, %eax
 	sarl $16, %eax
 	movl pix_t, %edx
@@ -2077,6 +2124,32 @@ raster_texrect:
 	addl %eax, pix_t
 	decl %edi
 	jnz 1b
+	jmp .Ltr_next
+.Ltr_raw:
+	movl pix_s, %eax
+	sarl $16, %eax
+	movl pix_t, %edx
+	sarl $16, %edx
+	call ts_texel_raw
+	cmpl $0, pp_acmp		# alpha compare: the alpha bit
+	je 5f
+	testl $1, %eax
+	jz 6f
+5:	orl $1, %eax
+	.ifdef DEBUG
+	incl st_px
+	.endif
+	movl pix_addr, %edx
+	xorl $2, %edx
+	andl $RDRAM_MASK, %edx
+	movw %ax, rdram(%edx)
+6:	PIX_NEXT
+	movl tr_sx, %eax
+	addl %eax, pix_s
+	movl tr_tx, %eax
+	addl %eax, pix_t
+	decl %edi
+	jnz .Ltr_raw
 	jmp .Ltr_next
 .Ltr_done:
 	popl %ebp
