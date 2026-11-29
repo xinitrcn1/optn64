@@ -42,3 +42,27 @@
 	.macro DNL
 	DMSG "\n"
 	.endm
+
+# host-instruction accounting of the block being compiled (profile ratio):
+# c_host total, c_cat[0..3] by kind: template, cache moves, edges, opt code
+	.macro HPUSH
+	pushl c_host
+	pushl c_cat
+	pushl c_cat+4
+	pushl c_cat+8
+	pushl c_cat+12
+	.endm
+	.macro HPOP
+	popl c_cat+12
+	popl c_cat+8
+	popl c_cat+4
+	popl c_cat
+	popl c_host
+	.endm
+	.macro HZERO
+	movl $0, c_host
+	movl $0, c_cat
+	movl $0, c_cat+4
+	movl $0, c_cat+8
+	movl $0, c_cat+12
+	.endm

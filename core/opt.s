@@ -77,6 +77,8 @@ o_B:	.space 4
 o_P1:	.space 4
 o_P2:	.space 4
 o_kind:	.space 4
+o_fpd:	.space 4		# FPR destination of a load (lwc1), else 0
+o_fpv:	.space 4		# FPR value of a store (swc1), else 0
 o_skip:	.space 4
 o_akind: .space 4
 o_aval:	.space 4
@@ -111,6 +113,10 @@ count:
 	cmpl $0, in_stub
 	jne 1f
 	incl c_host
+	pushl %eax
+	movl o_cat, %eax
+	incl c_cat(,%eax,4)
+	popl %eax
 1:	ret
 
 # e_op -- opcode xo (one byte, or 0x0F xx)
@@ -220,6 +226,12 @@ mov_ri:
 
 # store_g(eax=host reg, edx=guest) -- movl %h, gpr[g]
 store_g:
+	pushl o_cat
+	movl $1, o_cat
+	call store_g_
+	popl o_cat
+	ret
+store_g_:
 	movl %eax, xr
 	leal gpr(,%edx,8), %eax
 	movl %eax, xa
@@ -228,6 +240,12 @@ store_g:
 
 # load_g(eax=host reg, edx=guest) -- movl gpr[g], %h
 load_g:
+	pushl o_cat
+	movl $1, o_cat
+	call load_g_
+	popl o_cat
+	ret
+load_g_:
 	movl %eax, xr
 	leal gpr(,%edx,8), %eax
 	movl %eax, xa
@@ -236,6 +254,12 @@ load_g:
 
 # storei_g(eax=guest, edx=imm) -- movl $imm, gpr[g]
 storei_g:
+	pushl o_cat
+	movl $1, o_cat
+	call storei_g_
+	popl o_cat
+	ret
+storei_g_:
 	pushl %edx
 	leal gpr(,%eax,8), %eax
 	pushl %eax
@@ -335,6 +359,7 @@ opt_reset:
 	movl $0, olock
 	movl $0, ohome
 	movl $0, hdef
+	movl $3, o_cat
 	movl $0, in_stub
 	movl $-1, o_skip
 	ret
@@ -867,6 +892,8 @@ opt_insn:
 	pushl %esi
 	pushl %edi
 	movl $0, olock
+	movl $0, o_fpd
+	movl $0, o_fpv
 	movl c_insn, %ebx
 	movl %ebx, %eax
 	shrl $21, %eax
@@ -891,6 +918,12 @@ opt_insn:
 	movl %ebx, %eax
 	shrl $26, %eax
 	jz .Lspecial
+	cmpl $0x11, %eax
+	je .Lcop1
+	cmpl $0x31, %eax
+	je .Llwc1
+	cmpl $0x39, %eax
+	je .Lswc1
 	cmpl $0x08, %eax
 	jb .Lno
 	cmpl $0x0F, %eax
@@ -921,6 +954,8 @@ opt_insn:
 	je .Lslt
 	cmpl $0x2B, %eax
 	je .Lslt
+	cmpl $0x2D, %eax
+	je .Ldaddu
 	jmp .Lno
 
 .Lyes:
@@ -1422,6 +1457,114 @@ fold_alu:
 
 # ---- loads and stores
 #   0x20 lb  0x21 lh  0x23 lw  0x24 lbu  0x25 lhu  0x28 sb  0x29 sh  0x2B sw
+.Llwc1:					# lwc1 ft, off(base)
+	CLASS 32
+	call cu1_check
+	movl fv+K_FT*4, %eax
+	movl %eax, o_fpd
+	movl $0x23, %eax		# as lw
+	jmp .Lmem
+.Lswc1:					# swc1 ft, off(base)
+	CLASS 64
+	call cu1_check
+	movl fv+K_FT*4, %eax
+	movl %eax, o_fpv
+	movl $0x2B, %eax		# as sw
+	jmp .Lmem
+
+.Lcop1:					# mfc1 / mtc1
+	CLASS 1
+	cmpl $0, o_rs
+	je 1f
+	cmpl $4, o_rs
+	jne .Lno
+	call cu1_check			# mtc1 rt, fs
+	movl o_rt, %eax
+	call g_src
+	cmpl $1, %ecx
+	je 2f
+	cmpl $2, %ecx
+	jne 3f
+	movl $EAX, %eax
+	call mov_desc
+	movl $EAX, %edx
+3:	movl %edx, xr			# movl %r, FS
+	movl fv+K_FS*4, %eax
+	movl %eax, xa
+	movl $0x89, xo
+	call E_RA
+	jmp .Lyes
+2:	pushl %edx			# movl $imm, FS
+	movl $0xC7, xo
+	movl $0, xr
+	movl fv+K_FS*4, %eax
+	movl %eax, xa
+	call E_RA
+	popl %eax
+	call od
+	jmp .Lyes
+1:	call cu1_check			# mfc1 rt, fs
+	cmpl $0, o_rt
+	je .Lyes
+	movl o_rt, %eax
+	call g_write
+	movl %eax, xr
+	movl fv+K_FS*4, %eax
+	movl %eax, xa
+	movl $0x8B, xo
+	call E_RA
+	jmp .Lyes
+
+# ---- daddu rd, rs, $0 / rd, $0, rt: a 64-bit move.  The low word goes
+# through the cache; the stored high word and its tag are copied as they
+# are (the tag compares with the same low word), which reads exactly as
+# the template's canonical result.
+.Ldaddu:
+	CLASS 1
+	movl o_rs, %edi			# source
+	cmpl $0, o_rt
+	je 1f
+	cmpl $0, o_rs
+	jne .Lno
+	movl o_rt, %edi
+1:	cmpl $0, o_rd
+	je .Lyes
+	cmpl o_rd, %edi
+	je .Lyes			# move to itself
+	movl %edi, %eax
+	call g_src
+	testl %ecx, %ecx
+	jnz 2f
+	movl %edx, %eax
+	call lock
+2:	movl o_rd, %eax
+	call g_write
+	movl %eax, %esi
+	movl %edi, %eax
+	call g_src
+	movl %esi, %eax
+	call mov_desc
+	movl $EAX, xr			# high word, tag: memory to memory
+	leal gpr+4(,%edi,8), %eax
+	movl %eax, xa
+	movl $0x8B, xo
+	call E_RA
+	movl o_rd, %eax
+	leal gpr+4(,%eax,8), %eax
+	movl %eax, xa
+	movl $0x89, xo
+	call E_RA
+	leal gpr_tag(,%edi,4), %eax
+	movl %eax, xa
+	movl $0x8B, xo
+	call E_RA
+	movl o_rd, %eax
+	leal gpr_tag(,%eax,4), %eax
+	movl %eax, xa
+	movl $0x89, xo
+	call E_RA
+	jmp .Lyes
+
 .Lmem:
 	movl %eax, %edi
 	movl %edi, %ecx
@@ -1433,8 +1576,11 @@ fold_alu:
 	cmpl $6, %ecx
 	jae .Lstore
 	CLASS 32
+	cmpl $0, o_fpd
+	jne .Lload_go
 	cmpl $0, o_rt			# load into $zero: nothing (as the templates)
 	je .Lyes
+.Lload_go:
 	cmpl $29, o_rs
 	je .Lload_sp
 	movl o_rs, %eax
@@ -1449,8 +1595,7 @@ fold_alu:
 	call g_read
 	movl %eax, o_B
 	call lock
-	movl o_rt, %eax			# destination
-	call g_write
+	call ld_dest			# destination
 	movl %eax, o_H
 	movl $0x8D, xo			# leal (off - KSEG0)(base), %eax
 	movl $EAX, xr
@@ -1518,11 +1663,10 @@ fold_alu:
 	movl $EAX, %edx
 	call mov_desc
 	call cold_end
-	jmp .Lyes
+	jmp .Lload_done
 
 .Lload_sp:				# base $sp: one host load
-	movl o_rt, %eax
-	call g_write
+	call ld_dest
 	movl %eax, xr
 	movl o_kind, %ecx
 	movl load_op(,%ecx,4), %eax
@@ -1532,7 +1676,7 @@ fold_alu:
 	xorl load_xor(,%ecx,4), %eax
 	movl %eax, xa
 	call E_RM
-	jmp .Lyes
+	jmp .Lload_done
 
 .Lload_abs:				# constant address in KSEG0 RDRAM
 	addl o_imm, %edx
@@ -1544,19 +1688,21 @@ fold_alu:
 	jnz .Lmem_flush
 	xorl load_xor(,%ecx,4), %edx
 	pushl %edx
-	movl o_rt, %eax
-	call g_write
+	call ld_dest
 	movl %eax, xr
 	popl %eax
 	movl %eax, xa
 	movl o_kind, %ecx
 	movl load_op(,%ecx,4), %eax
 	movl %eax, xo
-	cmpl $0x0F00, %eax
-	jae 1f
-	call E_RA			# movl abs, %h
-	jmp .Lyes
-1:	movl $-1, xm			# movzx/movsx abs: ModRM 00 reg 101
+	call E_RA			# mov abs, %h (also movzx/movsx)
+.Lload_done:
+	cmpl $0, o_fpd			# lwc1: %eax -> the FPR
+	je .Lyes
+	movl $EAX, xr
+	movl o_fpd, %eax
+	movl %eax, xa
+	movl $0x89, xo
 	call E_RA
 	jmp .Lyes
 
@@ -1579,8 +1725,7 @@ fold_alu:
 	call g_read
 	movl %eax, o_B
 	call lock
-	movl o_rt, %eax			# value operand
-	call g_src
+	call v_src			# value operand
 	testl %ecx, %ecx
 	jnz 2f
 	movl %edx, %eax
@@ -1614,8 +1759,7 @@ fold_alu:
 	call st_fast
 	call cold_begin			# ---- slow path
 	call opt_sync
-	movl o_rt, %eax			# value -> %edx
-	call g_src
+	call v_src			# value -> %edx
 	movl $EDX, %eax
 	call mov_desc
 	movl $0x8D, xo			# leal off(base), %eax
@@ -1635,13 +1779,58 @@ fold_alu:
 	call cold_end
 	jmp .Lyes
 
+# v_src -> ecx/edx: the stored value (guest rt, or the FPR of swc1)
+v_src:
+	movl o_fpv, %edx
+	testl %edx, %edx
+	jz 1f
+	movl $2, %ecx
+	ret
+1:	movl o_rt, %eax
+	jmp g_src
+
+# ld_dest -> eax = host register a load writes (%eax for lwc1)
+ld_dest:
+	cmpl $0, o_fpd
+	jne 1f
+	movl o_rt, %eax
+	jmp g_write
+1:	movl $EAX, %eax
+	ret
+
+# cu1_check -- before the block's first COP1-class instruction: Status.CU1
+# clear raises Coprocessor Unusable (cold path; libultra's lazy FPU save)
+cu1_check:
+	cmpl $0, c_cu1
+	jne 9f
+	movl $1, c_cu1
+	movl $0xF7, xo			# testl $0x20000000, Status
+	movl $0, xr
+	movl $cop0+12*4, xa
+	call E_RA
+	movl $0x20000000, %eax
+	call od
+	movl $4, %eax			# jz cold
+	call jcc32
+	pushl %eax
+	call cold_on
+	popl %eax
+	call patch_here
+	call opt_sync
+	movl $EDX, %eax
+	movl c_epc, %edx
+	call mov_ri
+	movl $th_op_cop1_unusable, %eax
+	call call32
+	call cold_off
+9:	ret
+
 # st_fast -- the direct store of the general case: word to off(base);
 # byte / halfword through %edx = (base + off) ^ 3 / ^ 2
 st_fast:
 	cmpl $6, o_kind
 	jne 1f
-	movl o_rt, %eax
-	call g_src
+	call v_src
 	cmpl $1, %ecx
 	je 2f
 	cmpl $2, %ecx
@@ -1680,8 +1869,7 @@ st_fast:
 	je 4f
 	movl $2, xi
 4:	call E_RI
-	movl o_rt, %eax			# value: a byte register or %eax
-	call g_src
+	call v_src			# value: a byte register or %eax
 	cmpl $0, %ecx
 	jne 5f
 	cmpl $8, o_kind
@@ -1703,8 +1891,7 @@ st_fast:
 	jmp E_RM
 
 .Lstore_sp:				# base $sp: one host store (no code there)
-	movl o_rt, %eax
-	call g_src
+	call v_src
 	cmpl $2, %ecx
 	je 1f
 	cmpl $0, %ecx
@@ -1771,15 +1958,16 @@ st_sp_op:
 	testl store_align-24(,%ecx,4), %edx
 	jnz .Lmem_flush
 	movl %edx, o_aval		# guest address
-	movl o_rt, %eax			# value in a register (byte: al..bl)
-	call g_src
+	call v_src			# value in a register (byte: al..bl)
 	cmpl $0, %ecx
 	jne 1f
 	cmpl $8, o_kind
 	jne 2f
 	cmpl $EBX, %edx
 	jbe 2f
-1:	movl o_rt, %eax
+1:	cmpl $0, o_fpv
+	jne 3f
+	movl o_rt, %eax
 	testl %eax, %eax
 	jz 3f
 	call g_read
@@ -1788,8 +1976,7 @@ st_sp_op:
 	jne 2f
 	cmpl $EBX, %edx
 	jbe 2f
-3:	movl o_rt, %eax			# via %eax
-	call g_src
+3:	call v_src			# via %eax
 	movl $EAX, %eax
 	call mov_desc
 	movl $EAX, %edx
@@ -1872,7 +2059,7 @@ jitc_end:
 	.globl cold_ptr
 cold_ptr:	.space 4
 main_save:	.space 4
-host_save:	.space 4
+host_save:	.space 20
 	.text
 
 # opt_cold_reset -- empty the cold area (code cache flush)
@@ -1892,6 +2079,14 @@ cold_on:
 	movl %eax, jit_ptr
 	movl c_host, %eax
 	movl %eax, host_save
+	movl c_cat, %eax
+	movl %eax, host_save+4
+	movl c_cat+4, %eax
+	movl %eax, host_save+8
+	movl c_cat+8, %eax
+	movl %eax, host_save+12
+	movl c_cat+12, %eax
+	movl %eax, host_save+16
 	movl $1, in_stub
 	ret
 cold_off:
@@ -1901,6 +2096,14 @@ cold_off:
 	movl %eax, jit_ptr
 	movl host_save, %eax
 	movl %eax, c_host
+	movl host_save+4, %eax
+	movl %eax, c_cat
+	movl host_save+8, %eax
+	movl %eax, c_cat+4
+	movl host_save+12, %eax
+	movl %eax, c_cat+8
+	movl host_save+16, %eax
+	movl %eax, c_cat+12
 	movl $0, in_stub
 	ret
 
@@ -1937,12 +2140,13 @@ prof_begin:
 	ret
 prof_end:
 	.ifdef PROFILE
-	pushl c_host
+	HPUSH
 	addl %eax, c_host
+	addl %eax, c_cat+8
 	movl c_n, %eax
 	movl %eax, fv+K_CYC*4
 	call prof_new
-	popl c_host
+	HPOP
 	movl prof_pos, %edx
 	movl %eax, (%edx)
 	.endif
@@ -1978,6 +2182,11 @@ jcc_label:
 # block's last instruction: charge, yield at the slice end, else jump
 	.globl opt_goto
 opt_goto:
+	movl $2, o_cat
+	call opt_goto_
+	movl $3, o_cat
+	ret
+opt_goto_:
 	pushl %ebx
 	pushl %esi
 	movl %eax, %ebx
@@ -2010,10 +2219,10 @@ opt_goto:
 	xorl %eax, %eax
 	call prof_end
 	movl $1, in_stub		# slice over: inline exit (never falls on)
-	pushl c_host
+	HPUSH
 	movl %esi, %eax
 	call exit_pc
-	popl c_host
+	HPOP
 	movl $0, in_stub
 9:	popl %esi
 	popl %ebx
@@ -2186,6 +2395,11 @@ ob_tpc:	.space 4
 ob_npc:	.space 4
 	.text
 opt_brcode:
+	movl $2, o_cat
+	call opt_brcode_
+	movl $3, o_cat
+	ret
+opt_brcode_:
 	movl %eax, ob_t
 	movl %edx, ob_n
 	movl %ecx, ob_tpc
@@ -2227,6 +2441,11 @@ opt_brcode:
 # (eax, patch with patch_here) when NOT taken
 	.globl opt_brl_test
 opt_brl_test:
+	movl $2, o_cat
+	call opt_brl_test_
+	movl $3, o_cat
+	ret
+opt_brl_test_:
 	call br_cmp
 	movl br_cc, %eax
 	xorl $1, %eax
@@ -2248,10 +2467,10 @@ opt_entry:
 	movl jit_ptr, %ebx		# entry
 	.ifdef PROFILE
 	pushl c_n
-	pushl c_host
+	HPUSH
 	pushl c_blk
 	movl $0, c_n
-	movl $0, c_host
+	HZERO
 	movl $0, c_blk
 	call prof_begin
 	movl $1, %eax
@@ -2263,7 +2482,7 @@ opt_entry:
 	jb 1b
 	call prof_end
 	popl c_blk
-	popl c_host
+	HPOP
 	popl c_n
 	.endif
 	call load_homes

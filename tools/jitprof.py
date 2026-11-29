@@ -74,7 +74,7 @@ def load(prefix):
     import glob
     p = b''.join(open(f, 'rb').read() for f in sorted(glob.glob(prefix + 'prof??.bin')))
     g = b''.join(open(f, 'rb').read() for f in sorted(glob.glob(prefix + 'plog??.bin')))
-    recs = [struct.unpack_from('<IIIIi', p, k) for k in range(0, len(p), 32)]
+    recs = [struct.unpack_from('<IIIIiIII', p, k) for k in range(0, len(p), 32)]
     words = struct.unpack(f'<{len(g) // 4}I', g)
     return recs, words
 
@@ -97,11 +97,15 @@ def main():
     blocks = collections.Counter()
     bhost = collections.Counter()
     bdesc = {}
-    for cnt, va, cyc, host, li in recs:
+    cat = [0, 0, 0]
+    for cnt, va, cyc, host, li, ct, cw, ce in recs:
         if cnt <= 0:
             continue
         G += cnt * cyc
         H += cnt * host
+        cat[0] += cnt * ct
+        cat[1] += cnt * cw
+        cat[2] += cnt * ce
         blocks[(va, cyc)] += cnt * cyc
         bhost[(va, cyc)] += cnt * host
         bdesc[(va, cyc)] = (li, cnt)
@@ -112,6 +116,9 @@ def main():
                 if k + 1 < len(ws):
                     pairs[(opname(w), opname(ws[k + 1]))] += cnt
     print(f'guest {G}  host {H}  host/guest {H / max(G, 1):.3f}')
+    g = max(G, 1)
+    print(f'per guest insn: templates {cat[0] / g:.3f}  cache moves {cat[1] / g:.3f}  '
+          f'edges {cat[2] / g:.3f}  opt code {(H - sum(cat)) / g:.3f}')
     print(f'\nguest ops (dynamic share):')
     for n, c in ops.most_common(top):
         print(f'  {n:10} {100 * c / G:6.2f}%')

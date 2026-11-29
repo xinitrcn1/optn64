@@ -98,8 +98,11 @@ c_op:		.space 4		# &op_tab[id]
 c_epc:		.space 4
 c_end:		.space 4		# first address past the block's page
 c_cu1:		.space 4		# block already checked Status.CU1
-	.globl c_host, c_blk
+	.globl c_host, c_blk, c_cat, o_cat, o_tcat
 c_host:		.space 4		# fast-path host instructions in the block so far
+c_cat:		.space 16		# the same by kind (HPUSH in defs.inc)
+o_cat:		.space 4		# kind of what opt.s emits now (3 = its own code)
+o_tcat:		.space 4		# kind of templates emitted now (0, 2 = edges)
 c_blk:		.space 4		# vaddr of the block being compiled
 
 	.balign 4096
@@ -404,6 +407,8 @@ emit_tpl:
 	movl %eax, %esi
 	movzwl 4(%esi), %eax		# fast-path host instructions
 	addl %eax, c_host
+	movl o_tcat, %ecx
+	addl %eax, c_cat(,%ecx,4)
 	movzwl (%esi), %ecx		# bytes
 	movzwl 2(%esi), %ebx		# patches
 	addl $8, %esi
@@ -797,7 +802,7 @@ rec_block:
 	addl $0x1000, %eax
 	movl %eax, c_end
 	movl $0, c_n
-	movl $0, c_host
+	HZERO
 	movl %esi, c_blk
 	movl $0, c_cu1
 	movl %esi, %eax
@@ -1163,6 +1168,12 @@ prof_new:
 	movl %ecx, 8(%edx)
 	movl c_host, %eax
 	movl %eax, 12(%edx)
+	movl c_cat, %eax		# template, cache moves, edges
+	movl %eax, 20(%edx)
+	movl c_cat+4, %eax
+	movl %eax, 24(%edx)
+	movl c_cat+8, %eax
+	movl %eax, 28(%edx)
 	movl $-1, 16(%edx)
 	cmpl $4096, %ecx		# implausible path length: no words
 	ja 9f

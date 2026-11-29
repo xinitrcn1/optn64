@@ -256,6 +256,11 @@ emit_to:
 	pushl %eax
 	call opt_flush			# edges see every register in gpr[]
 	popl %eax
+	movl $2, o_tcat
+	call 1f
+	movl $0, o_tcat
+	ret
+1:
 	movl %eax, fv+K_ARG0*4
 	movl c_n, %ecx
 	movl %ecx, fv+K_CYC*4
@@ -285,7 +290,7 @@ emit_block:
 	movl lead(,%eax,4), %esi	# pc
 	movl %esi, c_blk
 	movl $0, c_n
-	movl $0, c_host
+	HZERO
 	movl $0, c_cu1
 	call opt_block_start
 .Leb:
@@ -395,20 +400,24 @@ emit_block:
 	call new_label			# conditional: not taken -> fall-through
 	movl %eax, br_lbl
 	movl %eax, fv+K_J0*4
+	movl $2, o_tcat
 	movl $tpl_U_IFNOT, %eax
 	call emit_tpl
+	movl $0, o_tcat
 	jmp 11f
 10:	cmpl $OK_JR, %eax
 	jne 11f
 	movl c_n, %edx			# register target
 	movl %edx, fv+K_CYC*4
+	movl $2, o_tcat
 	movl $tpl_U_JR, %eax
 	call emit_tpl
+	movl $0, o_tcat
 	jmp 12f
-11:	pushl c_host			# both exits share the path so far
+11:	HPUSH				# both exits share the path so far
 	movl br_tgt, %eax		# taken / jump
 	call emit_to
-	popl c_host
+	HPOP
 	movl br_kind, %eax
 	cmpl $OK_J, %eax
 	je 12f
@@ -496,12 +505,12 @@ try_fbranch:
 	call opt_flush_local		# both paths start from this state
 	call opt_brl_test		# not taken: skip the delay slot
 	pushl %eax
-	pushl c_host
+	HPUSH
 	call fb_delay
 	movl %ebx, %eax
 	movl br_tgt, %edx
 	call opt_goto
-	popl c_host
+	HPOP
 	popl %eax
 	call patch_here
 	movl %edi, %eax
