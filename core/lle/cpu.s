@@ -80,9 +80,21 @@ time_now:
 
 # count_now() -> eax = COP0 Count
 count_now:
-	call time_now
+	cmpl $0, cnt_pend
+	jne 2f
+1:	call time_now
 	addl count_off, %eax
 	ret
+2:	movl cyc_lo, %eax
+	subl cnt_land, %eax
+	jns 3f
+	movl cnt_val, %eax
+	ret
+3:	movl $0, cnt_pend
+	jmp 1b
+	.bss
+count_ph:	.space 4
+	.text
 
 # ev_schedule(eax=event, edx=ticks from now)
 	.globl ev_schedule
@@ -192,12 +204,17 @@ cpu_run:
 	subl ev_dead, %eax
 	jns .Levents
 .Lirq:	movl cop0+C0_STATUS*4, %eax	# interrupts: IE && !EXL && !ERL
+	xorl %ecx, %ecx			# and a pending enabled one: the line
 	movl %eax, %edx
 	andl $7, %edx
 	cmpl $1, %edx
-	jne .Lfetch
+	jne 1f
 	andl cop0+C0_CAUSE*4, %eax
 	testl $0xFF00, %eax
+	setnz %cl
+1:	movl irq_d1, %edx		# taken when it was up after each of the
+	movl %ecx, irq_d1		# last two instructions (n64-systemtest
+	andl %edx, %ecx			# SoftwareInterrupt hazards)
 	jnz .Linterrupt
 .Lfetch:
 	movl pc, %eax
@@ -211,19 +228,119 @@ cpu_run:
 	movl %edx, npc
 	call fetch			# eax = cur_pc -> ebx = instruction
 	movl %eax, %ebx
-	addl $1, cyc_lo			# one pipeline cycle per instruction
+	movl %eax, cur_insn
+	movl $1, %ecx			# one pipeline cycle per instruction
+	movl ld_dest, %edx		# load interlock: the previous load's
+	testl %edx, %edx		# rt against this instruction's raw rs
+	jz 2f				# and rt fields, used or not
+	movl $0, ld_dest		# (n64-systemtest "CPU register dependency")
+	movl %ebx, %eax			# COP1 moves: rs is a sub-opcode;
+	shrl $26, %eax			# LWC1/LDC1/SWC1/SDC1: rt is an FPR
+	movzbl il_fields(%eax), %eax
+	testl $1, %eax
+	jz 5f
+	pushl %eax
+	movl %ebx, %eax
+	shrl $21, %eax
+	andl $31, %eax
+	cmpl %edx, %eax
+	popl %eax
+	je 3f
+5:	testl $2, %eax
+	jz 2f
+	movl %ebx, %eax
+	shrl $16, %eax
+	andl $31, %eax
+	cmpl %edx, %eax
+	jne 2f
+3:	incl %ecx
+2:	movl fp_dest, %edx		# FPU result used by the next FPU
+	testl %edx, %edx		# operation (fs or ft): one cycle
+	jz 2f				# (n64-systemtest "COP1 register
+	movl $0, fp_dest		# dependency")
+	decl %edx
+	movl %ebx, %eax
+	andl $0xFE000000, %eax
+	cmpl $0x46000000, %eax		# COP1 with CO set
+	jne 2f
+	movl %ebx, %eax
+	shrl $11, %eax
+	andl $31, %eax
+	cmpl %edx, %eax
+	je 8f
+	movl %ebx, %eax
+	shrl $16, %eax
+	andl $31, %eax
+	cmpl %edx, %eax
+	jne 2f
+8:	incl %ecx
+2:	movl %ebx, %eax			# (D)MTC0 to Random, EntryLo0/1, 7 and
+	andl $0xFFC00000, %eax		# EntryHi takes two cycles
+	cmpl $0x40800000, %eax
+	je 6f
+	cmpl $0x40A00000, %eax
+	jne 7f
+6:	movl %ebx, %eax
+	shrl $11, %eax
+	andl $31, %eax
+	btl %eax, mtc0_slow
+	adcl $0, %ecx
+7:	addl %ecx, cyc_lo
 	adcl $0, cyc_hi
 	incl icount
 	movl %ebx, %eax
 	shrl $26, %eax
 	call *op_primary(,%eax,4)
+	cmpl $0, fl_redo		# a stall: fetch npc again
+	je 9f
+	movl $0, fl_redo
+	call fl_prefetch
+9:	movl cur_insn, %eax		# a load (or MFC0/DMFC0) delays its rt
+	movl %eax, %edx
+	shrl $26, %edx
+	cmpb $0, ld_prod(%edx)
+	je .Lstep
+	cmpl $0x10, %edx
+	jne 4f
+	testl $0x03C00000, %eax		# COP0: only MFC0 / DMFC0
+	jnz .Lstep
+4:	shrl $16, %eax
+	andl $31, %eax
+	movl %eax, ld_dest
 	jmp .Lstep
+	.section .rodata
+il_fields:				# fields an interlock compares: 1 rs, 2 rt
+	.byte 3,3,3,3,3,3,3,3, 3,3,3,3,3,3,3,3
+	.byte 3,2,3,3,3,3,3,3, 3,3,3,3,3,3,3,3	# COP1: rt only
+	.byte 3,3,3,3,3,3,3,3, 3,3,3,3,3,3,3,3
+	.byte 3,1,3,3,3,1,3,3, 3,1,3,3,3,1,3,3	# LWC1 LDC1 SWC1 SDC1: rs only
+	.balign 4
+mtc0_slow:	.long 0x0000048E		# Random EntryLo0 EntryLo1 7 EntryHi
+ld_prod:				# primary opcodes that load into rt
+	.byte 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0
+	.byte 1,0,0,0,0,0,0,0, 0,0,1,1,0,0,0,0	# COP0 (MFC0), LDL, LDR
+	.byte 1,1,1,1,1,1,1,1, 0,0,0,0,0,0,0,0	# LB .. LWU
+	.byte 1,0,0,0,1,0,0,1, 0,0,0,0,0,0,0,0	# LL, LLD, LD
+	.text
+	.bss
+	.globl cur_insn, fp_dest
+irq_d1:		.space 4		# the interrupt line one instruction ago
+rnd_base_old:	.space 4		# Random before a Wired write lands
+rnd_wired_old:	.space 4
+cnt_land:	.space 4		# cycle a Count write lands
+cnt_val:	.space 4
+cnt_pend:	.space 4
+cur_insn:	.space 4
+fp_dest:	.space 4		# fd + 1 of the last FPU operation
+ld_dest:	.space 4
+	.text
 
 .Levents:
 	call run_events
 	jmp .Lirq
 
 .Linterrupt:				# taken before the instruction at pc
+	movl $0, irq_d1
 	movl pc, %eax
 	movl %eax, cur_pc
 	movl ds_next, %eax
@@ -499,6 +616,11 @@ random_now:
 	movl icount, %eax
 	subl rnd_base, %eax
 	movl cop0+C0_WIRED*4, %ebx
+	jns 2f				# a Wired write not landed yet: the old
+	movl icount, %eax		# count and bound (n64-systemtest
+	subl rnd_base_old, %eax		# "Random (read early)")
+	movl rnd_wired_old, %ebx
+2:
 	movl $32, %ecx
 	subl %ebx, %ecx			# period
 	jg 1f
@@ -552,11 +674,20 @@ c0_write:
 .Lw_status:
 	call fetch_flush
 	jmp fpu_mode			# FR may have changed (fpu.s)
-.Lw_count:
+.Lw_count:				# it lands two cycles later; reads
+	movl cyc_lo, %eax		# before that see the value written, and
+	andl $1, %eax			# Count moves on from there (n64-systemtest
+	movl %eax, count_ph		# "MTC0/MFC0 COUNT hazards", "Half cycle
+	movl %ecx, cnt_val		# calibration")
+	movl cyc_lo, %eax
+	addl $2, %eax
+	movl %eax, cnt_land
+	movl $1, cnt_pend
 	pushl %ecx
 	call time_now
 	popl %ecx
 	subl %eax, %ecx
+	decl %ecx
 	movl %ecx, count_off
 	jmp timer_resched
 .Lw_compare:
@@ -564,6 +695,10 @@ c0_write:
 	andl $~CAUSE_IP7, cop0+C0_CAUSE*4
 	jmp timer_resched
 .Lw_wired:
+	movl rnd_base, %eax
+	movl %eax, rnd_base_old
+	movl cop0+C0_WIRED*4, %eax
+	movl %eax, rnd_wired_old
 	andl $63, %ecx
 	movl %ecx, cop0+C0_WIRED*4
 	movl icount, %eax		# Random restarts at 31

@@ -34,12 +34,17 @@ xlat:
 	movl xa_lo, %eax
 	movl xa_hi, %edx
 	jnz .Lx64
-	# 32-bit addressing: the address must be a sign-extended 32-bit value
+	# 32-bit addressing: a value that is not sign-extended is an address
+	# error, unless its low word is in kuseg: then it goes to the TLB,
+	# which still compares R and VPN2 39:32 (n64-systemtest "Address error
+	# vs TLB miss" / "Mapped kuseg address with upper address bits set")
 	movl %eax, %ecx
 	sarl $31, %ecx
 	cmpl %ecx, %edx
-	jne .Ladderr
-	call mode_kernel
+	je 1f
+	testl %eax, %eax
+	js .Ladderr
+1:	call mode_kernel
 	movl xa_lo, %eax
 	jz .Lx32_ns			# user or supervisor
 	cmpl $0x80000000, %eax

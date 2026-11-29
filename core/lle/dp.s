@@ -382,7 +382,31 @@ c_fill_rect:				# as an edge-walker primitive (flip set)
 	movl $0, ew+28
 	jmp edgewalk
 
-c_tri:	movl $0, %ecx			# the edge coefficients
+c_tri:
+	.ifdef DEBUG
+	cmpl $0, dbg_trilog
+	je 3f
+	DMSG "rdp:tri"
+	xorl %ecx, %ecx
+2:	DMSG "|"
+	movl cmd_buf(,%ecx,4), %edx
+	DHEX %edx
+	incl %ecx
+	cmpl $8, %ecx
+	jb 2b
+	DMSG "|clip|"
+	DHEX clip_xh
+	DHEX clip_yh
+	DHEX clip_xl
+	DHEX clip_yl
+	DMSG "|fb|"
+	DHEX fb_addr
+	DHEX fb_width
+	DHEX fill_color
+	DNL
+3:
+	.endif
+	movl $0, %ecx			# the edge coefficients
 1:	movl cmd_buf(,%ecx,4), %eax
 	movl %eax, ew(,%ecx,4)
 	incl %ecx
@@ -748,3 +772,9 @@ fill_px:				# edi = pixel index
 
 pif_written:
 	ret
+	.ifdef DEBUG
+	.data
+	.globl dbg_trilog
+dbg_trilog:	.long 1			# log triangle commands (debug builds)
+	.text
+	.endif

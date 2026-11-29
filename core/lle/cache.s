@@ -206,8 +206,167 @@ dc_wr32:
 	ret
 
 	.globl uc_charge
-uc_charge:				# an uncached word access
-	CHARGE UC_WORD
+uc_charge:				# an uncached read (eax = physical): it
+	pushl %eax			# waits for the write buffer, then the bus;
+	call wb_drain			# 3 more cycles in the RDRAM bank the VI
+	popl %eax			# is scanning (n64-systemtest "Load from
+	CHARGE UC_WORD-1		# uncached (with VI enabled/disabled)"):
+	testl $3, vi_regs		# median 32 cycles; refresh now and then
+	jz 2f				# (mean ~33.3 VI off, 32.5 VI on); 4 more
+	pushl %eax			# in the bank the VI scans
+	xorl vi_regs+4, %eax
+	testl $0x00F00000, %eax
+	popl %eax
+	jnz 1f
+	CHARGE 4
+1:	pushl %eax
+	movl $2, %eax			# VI on: a quarter wait 2
+	call rdram_refresh_n
+	popl %eax
+	ret
+2:	pushl %eax
+	movl $5, %eax			# VI off: a quarter wait 5 (mean 33.3: the
+					# 32.54 and 34.07 builds both accept it)
+	call rdram_refresh_n
+	popl %eax
+	ret
+
+	.section .rodata
+cache_cost:				# by rt field (op << 2 | cache): extra cycles
+	.byte 5,4,0,0, 6,5,0,0, 6,5,0,0, 0,6,0,0	# index inv/wbinv, load tag, store tag, CDE
+	.byte 5,4,0,0, 5,4,0,0, 5,4,0,0, 0,0,0,0	# hit inv, hit wbinv / fill, hit wb
+	.text
+
+# rdram_refresh: RDRAM refresh now and then holds up a line fill
+# (n64-systemtest "Load Miss": median 41 cycles, mean 42.5 NTSC / 44.05
+# PAL): a quarter of the fills wait 6 cycles (NTSC), a third 9 (PAL),
+# chosen pseudo-randomly so deterministic loops cannot alias it.
+	.bss
+ref_x:	.space 4
+	.text
+rdram_refresh_n:			# eax = cycles a quarter of the reads wait
+	pushl %edx
+	pushl %eax
+	movl ref_x, %eax
+	imull $1103515245, %eax
+	addl $12345, %eax
+	movl %eax, ref_x
+	shrl $16, %eax
+	andl $0xFFFF, %eax
+	cmpl $0x4000, %eax
+	popl %eax
+	jae 1f
+	addl %eax, cyc_lo
+	adcl $0, cyc_hi
+1:	popl %edx
+	ret
+rdram_refresh:
+	pushl %edx
+	movl ref_x, %eax
+	imull $1103515245, %eax
+	addl $12345, %eax
+	movl %eax, ref_x
+	shrl $16, %eax
+	andl $0xFFFF, %eax
+	cmpl $0, tv_type
+	je 2f
+	cmpl $0x4000, %eax		# 1/4
+	jae 9f
+	CHARGE 6
+	jmp 9f
+2:	cmpl $0x5555, %eax		# 1/3
+	jae 9f
+	CHARGE 9
+9:	popl %edx
+	ret
+
+# The uncached write buffer (n64-systemtest "4 element write-buffer"):
+# up to four stores retire at once and drain one after another, UC_WORD
+# cycles a word; a fifth waits for the oldest; reads drain it first.
+	.bss
+wb_t:	.space 16			# finish cycles (ring)
+wb_head:	.space 4
+wb_n:	.space 4
+	.globl wb_merge
+wb_merge:	.space 4
+	.text
+wb_purge:				# drop finished entries
+1:	cmpl $0, wb_n
+	je 2f
+	movl wb_head, %ecx
+	movl wb_t(,%ecx,4), %eax
+	subl cyc_lo, %eax
+	jg 2f
+	incl %ecx
+	andl $3, %ecx
+	movl %ecx, wb_head
+	decl wb_n
+	jmp 1b
+2:	ret
+	.globl wb_push, wb_drain
+wb_push:				# a store of one word
+	pushl %ecx
+	pushl %edx
+	cmpl $0, wb_merge		# the second word of a doubleword store
+	je 3f				# lengthens the same entry
+	movl $0, wb_merge
+	cmpl $0, wb_n
+	je 3f
+	movl wb_head, %ecx
+	addl wb_n, %ecx
+	decl %ecx
+	andl $3, %ecx
+	addl $8, wb_t(,%ecx,4)		# (a doubleword is one bus transfer:
+					# 40 cycles; four drain within
+					# n64-systemtest's 70-loop gap)
+	popl %edx
+	popl %ecx
+	ret
+3:	call wb_purge
+	cmpl $4, wb_n
+	jb 1f
+	movl wb_head, %ecx		# full: wait for the oldest
+	movl wb_t(,%ecx,4), %eax
+	subl cyc_lo, %eax
+	addl %eax, cyc_lo
+	adcl $0, cyc_hi
+	call wb_purge
+1:	movl cyc_lo, %edx		# start = max(now, last finish)
+	cmpl $0, wb_n
+	je 2f
+	movl wb_head, %ecx
+	addl wb_n, %ecx
+	decl %ecx
+	andl $3, %ecx
+	movl wb_t(,%ecx,4), %eax
+	movl %eax, %ecx
+	subl %edx, %ecx
+	jle 2f
+	movl %eax, %edx
+2:	addl $UC_WORD, %edx
+	movl wb_head, %ecx
+	addl wb_n, %ecx
+	andl $3, %ecx
+	movl %edx, wb_t(,%ecx,4)
+	incl wb_n
+	popl %edx
+	popl %ecx
+	ret
+wb_drain:
+	pushl %ecx
+	cmpl $0, wb_n
+	je 1f
+	movl wb_head, %ecx
+	addl wb_n, %ecx
+	decl %ecx
+	andl $3, %ecx
+	movl wb_t(,%ecx,4), %eax
+	movl $0, wb_n
+	subl cyc_lo, %eax
+	jle 1f
+	addl %eax, cyc_lo
+	adcl $0, cyc_hi
+1:	popl %ecx
 	ret
 
 # ------------------------------------------------------------------ CACHE
@@ -216,6 +375,14 @@ uc_charge:				# an uncached word access
 # index operations that were not translated)
 	.globl cache_op
 cache_op:
+	pushl %eax			# a CACHE operation stalls the pipeline
+	call fetch_stall
+	movl (%esp), %eax		# for a fixed time by operation
+	andl $31, %eax			# (n64-systemtest "Timing: CACHE
+	movzbl cache_cost(%eax), %eax	# instruction operations")
+	addl %eax, cyc_lo
+	adcl $0, cyc_hi
+	popl %eax
 	pushl %esi
 	pushl %edi
 	movl %edx, %esi			# vaddr

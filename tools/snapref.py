@@ -120,3 +120,8 @@ def main():
 
 if __name__ == '__main__':
     main()
+
+def index(rom):
+    idx = asset(rom, dfs_file(rom, 'tests.pack.idx'))
+    n = struct.unpack('>I', idx[:4])[0]
+    return [struct.unpack('>III', idx[4 + 12 * k:16 + 12 * k]) for k in range(n)], dfs_file(rom, 'tests.pack')
