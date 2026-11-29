@@ -113,6 +113,7 @@ Private calls for drivers (`core/dos/dos.inc`, `o64_call` in `dos.s`):
 | `O64_REGION` 0x6F360006 | virt, len, pattern | 0; pages there read as the 32-bit pattern until written (present ones are dropped first) |
 | `O64_DISCARD` 0x6F360007 | virt, len | 0; whole pages in the range are dropped and their frames freed: the next touch gets the region's contents again (zeros, pattern, file) |
 | `O64_MEMINFO` 0x6F360008 | – | 4 KiB frames free or evictable |
+| `O64_TRAP` 0x6F360009 | virt, len | 0; touching those pages ends the run (exception report with the EIP): memory that must stay untouched |
 | `O64_ATEXIT` 0x6F360010 | fn | 0; `fn` (flat, near `ret`, core segments, on the bottom of the core's stack) is called once when the run ends, before the loader leaves protected mode: drivers stop their DMA |
 | `O64_DUMP` 0x6F360011 | virt, lenp | 0; at the end the loader writes `DUMP.BIN` = `[virt, virt + *lenp)` (debug captures) |
 | `O64_ENV` 0x6F360012 | – | linear (= virtual) address of the DOS environment block (`NAME=value` strings, NUL each, an empty one last): `BLASTER`, `ULTRASND`, ... |
@@ -129,13 +130,23 @@ XRGB8888), `LOG.TXT` and `DUMP.BIN` (`O64_DUMP`, if set).
 
 Memory: only touched pages take frames. The DOS core (`dos_early`, before
 the ROM and the boot code) sizes itself to `O64_MEMINFO`: below 24 MiB the
-game is told 4 MiB of RDRAM (`osMemSize`; the Expansion Pak half is never
-touched); of what remains after RDRAM and ~3 MiB of tables, half goes to
+machine has 4 MiB of RDRAM (`rdram_eff`: no Expansion Pak). Telling the
+game (`osMemSize`) is not enough, since libultra probes memory: every
+address path follows `rdram_eff` (the KSEG0/KSEG1 map, the TLB path,
+`phys_ptr`, the recompiler's direct-access guards, unit discovery, the
+libdragon boot), above it is open bus (reads 0, writes dropped), and the
+loader traps it (`O64_TRAP`). That also bounds `blk_tab` (a code pointer
+per RDRAM word with code). Of what remains after RDRAM and ~3 MiB of tables, half goes to
 the code caches (3/4 main, 1/4 cold; `jit_lim_*` / `cold_lim_res`, from
 512 KiB up to the full 16 + 16 MiB) and the rest is left to the ROM's
 page cache. The software TLB tables are pattern regions (`VSLOW`), and a
 code-cache flush discards `blk_tab` and the used cache pages instead of
-clearing them.
+clearing them. The loader's report lists resident pages per region (RDRAM
+per MiB, the core's data as runs, to map onto symbols).
+
+On a 486 (86Box i486DX2-66, 16 MiB, no TSC, VESA on a Cirrus GD5430):
+Mario Party 3 frames 1–30 at 84 ms/frame; Paper Mario 600 frames at
+633 ms/frame, 4 MiB RDRAM, 14 MiB in use, no ROM page evicted.
 
 ## The DOS core: `optn64-core-dos`
 
