@@ -153,7 +153,7 @@ mi_r:
 
 mi_w:
 	REGIX
-	cmpl $0, %eax
+	testl %eax, %eax
 	je 1f
 	cmpl $3, %eax
 	je 2f
@@ -1113,7 +1113,7 @@ dp_r:
 
 dp_w:
 	REGIX
-	cmpl $0, %eax
+	testl %eax, %eax
 	je 1f
 	cmpl $1, %eax
 	je 2f

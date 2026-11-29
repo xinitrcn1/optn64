@@ -105,7 +105,7 @@ div64u:
 	xorl %esi, %esi			# remainder edi:esi
 	xorl %edi, %edi
 	movl $64, %ebp
-1:	shll $1, %eax			# shift n left into the remainder
+1:	addl %eax, %eax			# shift n left into the remainder
 	rcll $1, %edx
 	rcll $1, %esi
 	rcll $1, %edi
@@ -519,7 +519,7 @@ op_cop2:
 	movl %eax, %ebx
 	shrl $16, %ebx
 	andl $31, %ebx			# rt
-	cmpl $0, %ecx
+	testl %ecx, %ecx
 	je 2f
 	cmpl $2, %ecx
 	je 2f

@@ -112,7 +112,7 @@ jpeg_task:
 	leal 8(%ebx), %eax
 	call jrd32
 	movl %eax, jmode
-	cmpl $0, %eax
+	testl %eax, %eax
 	je 4f
 	cmpl $2, %eax
 	jne 9f

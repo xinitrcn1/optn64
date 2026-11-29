@@ -662,7 +662,7 @@ blend:
 	call bl_color
 	movl %eax, %edi
 	movl 4(%esi), %eax		# A
-	cmpl $0, %eax
+	testl %eax, %eax
 	jne 1f
 	movzbl px+S_COMB*4+3, %ecx
 	jmp 4f
@@ -676,7 +676,7 @@ blend:
 	jmp 4f
 3:	xorl %ecx, %ecx
 4:	movl 12(%esi), %eax		# B
-	cmpl $0, %eax
+	testl %eax, %eax
 	jne 5f
 	movl $255, %edx
 	subl %ecx, %edx
@@ -739,7 +739,7 @@ blend:
 
 # bl_color(eax=selector) -> eax = colour (0 input, 1 memory, 2 blend, 3 fog)
 bl_color:
-	cmpl $0, %eax
+	testl %eax, %eax
 	jne 1f
 	movl bl_in, %eax
 	ret
@@ -790,7 +790,7 @@ fb_write:
 	movl %eax, %ecx
 	shrl $19, %ecx
 	andl $31, %ecx
-	shll $1, %ecx
+	addl %ecx, %ecx
 	orl %ecx, %edx
 	orl $1, %edx
 	movl pix_addr, %eax

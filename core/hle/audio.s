@@ -1041,7 +1041,7 @@ n_interleave:				# count (w0>>12)&0xff0, out (u16)w0, L w1>>16, R (u16)w1
 	andl $0xFF0, %ecx
 	shrl $1, %ecx			# samples per channel... count/2 bytes -> count/4
 	shrl $1, %ecx
-	shll $1, %ecx
+	addl %ecx, %ecx
 	movzwl au_w0, %edi
 	shrl $1, %edi
 	movl au_w1, %esi

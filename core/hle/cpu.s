@@ -396,7 +396,7 @@ cpu_exception:
 	jae 9f
 	cmpl $11, %eax			# interrupts and lazy-FPU traps are routine
 	je 9f
-	cmpl $0, %eax
+	testl %eax, %eax
 	je 9f
 	incl exc_logged
 	DMSG "cpu: exception "

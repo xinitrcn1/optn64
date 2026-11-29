@@ -247,7 +247,48 @@ E_RM:
 
 # E_RI: ALU /xr on register xm with immediate xi (83 ib or 81 id)
 E_RI:
-	movl xi, %eax
+	movl xi, %eax			# short forms (the emitted code never
+	movl xr, %edx			# reads CF / AF after an ALU immediate,
+	cmpl $7, %edx			# nor flags after an and)
+	jne 11f
+	testl %eax, %eax		# cmp $0 -> test r, r (same CF/ZF/SF/OF)
+	jnz 10f
+	movl $0x85, xo
+	jmp 18f
+11:	cmpl $4, %edx			# and $0xFF / $0xFFFF -> movzx
+	jne 12f
+	cmpl $0xFFFF, %eax
+	je 13f
+	cmpl $0xFF, %eax
+	jne 10f
+	cmpl $EBX, xm			# (byte registers only)
+	ja 10f
+	movl $0x0FB6, xo
+	jmp 14f
+13:	movl $0x0FB7, xo
+14:
+18:	pushl xr			# ModRM r = r/m = xm; xr kept
+	movl xm, %eax
+	movl %eax, xr
+	call E_RR
+	popl xr
+	ret
+12:	testl %edx, %edx		# add / sub $+-1 -> inc / dec
+	jz 15f
+	cmpl $5, %edx
+	jne 10f
+	negl %eax
+15:	cmpl $1, %eax
+	je 16f
+	cmpl $-1, %eax
+	jne 10f
+	movl $0x48, %eax		# dec
+	jmp 17f
+16:	movl $0x40, %eax		# inc
+17:	addl xm, %eax
+	movl %eax, xo
+	jmp e_op
+10:	movl xi, %eax
 	addl $128, %eax
 	cmpl $256, %eax
 	jae 1f
@@ -281,7 +322,18 @@ E_AI:
 
 # mov_ri(eax=reg, edx=imm)
 mov_ri:
-	pushl %edx
+	testl %edx, %edx		# 0: xorl r, r (no emitted flag reader
+	jnz 1f				# follows a register load)
+	pushl xr
+	pushl xm
+	movl $0x31, xo
+	movl %eax, xr
+	movl %eax, xm
+	call E_RR
+	popl xm
+	popl xr
+	ret
+1:	pushl %edx
 	addl $0xB8, %eax
 	movl %eax, xo
 	call e_op
@@ -1464,7 +1516,7 @@ fold_alu:
 	call g_src
 	movl %ecx, o_akind
 	movl %edx, o_aval
-	cmpl $0, %ecx			# a not in a register: into %eax
+	testl %ecx, %ecx			# a not in a register: into %eax
 	je 6f
 	movl $EAX, %eax
 	call mov_desc
@@ -1474,7 +1526,7 @@ fold_alu:
 	je 7f
 	movl o_rt, %eax			# b now: register, memory or constant
 	call g_src
-	cmpl $0, %ecx
+	testl %ecx, %ecx
 	jne 12f
 	movl o_aval, %eax		# both registers: 39 /r cmp r/m(a), r(b)
 	movl %eax, xm
@@ -2253,7 +2305,7 @@ st_fast:
 	movl $2, xi
 4:	call E_RI
 	call v_src			# value: a byte register or %eax
-	cmpl $0, %ecx
+	testl %ecx, %ecx
 	jne 5f
 	cmpl $8, o_kind
 	jne 6f
@@ -2277,7 +2329,7 @@ st_fast:
 	call v_src
 	cmpl $2, %ecx
 	je 1f
-	cmpl $0, %ecx
+	testl %ecx, %ecx
 	jne 2f
 	cmpl $8, o_kind
 	jne 3f
@@ -2342,7 +2394,7 @@ st_sp_op:
 	jnz .Lmem_flush
 	movl %edx, o_aval		# guest address
 	call v_src			# value in a register (byte: al..bl)
-	cmpl $0, %ecx
+	testl %ecx, %ecx
 	jne 1f
 	cmpl $8, o_kind
 	jne 2f
@@ -3584,7 +3636,7 @@ opt_far:
 	.globl opt_save_btarget, opt_jr
 opt_save_btarget:
 	call g_src
-	cmpl $0, %ecx
+	testl %ecx, %ecx
 	je 1f
 	movl $EAX, %eax			# via %eax
 	call mov_desc
@@ -4476,7 +4528,7 @@ insn_fud:
 	andl $31, %ecx
 	cmpl $16, %ecx
 	jae 10f
-	cmpl $0, %ecx			# mfc1: fs read
+	testl %ecx, %ecx			# mfc1: fs read
 	je 6f
 	cmpl $1, %ecx			# dmfc1: its pair
 	je 7f
