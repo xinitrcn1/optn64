@@ -15,6 +15,9 @@ _start:
 	call raster_init
 	call flash_init
 	call eeprom_init
+	.ifdef DOS
+	call dos_init			# drivers (core/dos)
+	.endif
 
 	subl $8, %esp			# rates: audio 0 (none yet), VI field rate
 	movl $0, (%esp)

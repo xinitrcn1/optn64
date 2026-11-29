@@ -61,7 +61,7 @@ ASFLAGS+=	${OPTDEFS}
 GEN=		${B}/gen
 INCS=		core/common/defs.inc core/hle/rdp.inc ${GEN}/layout.inc
 
-all: ${B}/optn64 ${B}/optn64-lle ${B}/optn64-core ${B}/optn64-core-lle ${EXTRA}
+all: ${B}/optn64 ${B}/optn64-lle ${B}/optn64-core ${B}/optn64-core-lle ${B}/optn64-core-dos ${EXTRA}
 
 ${GEN}/rdptab.inc: tools/genrdptab.py
 	@mkdir -p ${GEN}
@@ -118,6 +118,35 @@ ${B}/lle/${s:.s=.o}: core/lle/${s} core/lle/lle.inc ${INCS} ${GEN}/rsptab.inc ${
 	@mkdir -p ${B}/lle
 	${AS_lle} ${ASFLAGS} --defsym LLE=1 -I core/common -I core/lle -I ${GEN} -o ${.TARGET} core/lle/${s}
 .endfor
+
+# The DOS core (run by dos/O64.COM): the HLE sources again with --defsym
+# DOS=1, plus every core/dos/*.s (drivers: sound, video).
+DOS_SRCS!=	cd core/dos && ls *.s
+OBJS_dos=	${B}/dos/rec_gen.o
+${B}/dos/rec_gen.o: ${GEN}/hle/rec_gen.s ${INCS}
+	@mkdir -p ${B}/dos
+	${AS_hle} ${ASFLAGS} --defsym HLE=1 --defsym DOS=1 -I core/common -I ${GEN} -I ${GEN}/hle -o ${.TARGET} ${GEN}/hle/rec_gen.s
+.for s in ${COMMON_SRCS}
+OBJS_dos+=	${B}/dos/common_${s:.s=.o}
+${B}/dos/common_${s:.s=.o}: core/common/${s} ${INCS} ${GEN}/hle/rec_kinds.inc
+	@mkdir -p ${B}/dos
+	${AS_hle} ${ASFLAGS} --defsym HLE=1 --defsym DOS=1 -I core/common -I ${GEN} -I ${GEN}/hle -o ${.TARGET} core/common/${s}
+.endfor
+.for s in ${HLE_SRCS}
+OBJS_dos+=	${B}/dos/${s:.s=.o}
+${B}/dos/${s:.s=.o}: core/hle/${s} ${INCS} ${GEN}/hle/rec_kinds.inc
+	@mkdir -p ${B}/dos
+	${AS_hle} ${ASFLAGS} --defsym HLE=1 --defsym DOS=1 -I core/common -I core/hle -I ${GEN} -I ${GEN}/hle -o ${.TARGET} core/hle/${s}
+.endfor
+.for s in ${DOS_SRCS}
+OBJS_dos+=	${B}/dos/dos_${s:.s=.o}
+${B}/dos/dos_${s:.s=.o}: core/dos/${s} core/dos/dos.inc ${INCS} ${GEN}/hle/rec_kinds.inc
+	@mkdir -p ${B}/dos
+	${AS_hle} ${ASFLAGS} --defsym HLE=1 --defsym DOS=1 -I core/common -I core/hle -I core/dos -I ${GEN} -I ${GEN}/hle -o ${.TARGET} core/dos/${s}
+.endfor
+
+${B}/optn64-core-dos: ${OBJS_dos} core/common/core.ld
+	${LD} ${CORE_LDFLAGS} -o ${.TARGET} ${OBJS_dos}
 
 ${B}/optn64-core: ${OBJS_hle} core/common/core.ld
 	${LD} ${CORE_LDFLAGS} -o ${.TARGET} ${OBJS_hle}
