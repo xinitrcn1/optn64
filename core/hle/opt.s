@@ -3252,3 +3252,84 @@ cu1_pre:
 	cmpl $0x35, %ecx
 	je cu1_check
 	ret
+
+# ------------------------------------------------------------------ linking
+# opt_far(eax=target vaddr in KSEG0 RDRAM, outside this unit) -- the edge
+# after a block (cache written back, c_n final): charge, yield at the slice
+# end, else "jmp X".  X starts as a cold resolver that finds the target's
+# entry stub in blk_tab, re-points the jmp straight at it and jumps; while
+# the target is not compiled it leaves for the dispatcher.  A killed target
+# stub forwards (codetrack.s dead_entry), so links never go stale.
+	.globl opt_far
+	.bss
+of_t:	.space 4
+of_p:	.space 4
+	.text
+opt_far:
+	movl %eax, of_t
+	movl $2, o_cat
+	call prof_begin
+	call charge
+	movl $0xE, %eax			# jle yield (cold)
+	call jcc32
+	pushl %eax
+	call jmp32			# jmp resolver (re-pointed when linked)
+	movl %eax, of_p
+	xorl %eax, %eax
+	call prof_end
+	call cold_on
+	popl %eax
+	call patch_here			# yield
+	movl of_t, %eax
+	call exit_pc
+	movl of_p, %eax			# resolver
+	call patch_here
+	movl $0x8B, xo			# movl blk_tab[phys], %ecx
+	movl $ECX, xr
+	movl of_t, %eax
+	leal blk_tab-0x80000000(%eax), %eax
+	movl %eax, xa
+	call E_RA
+	movl $0x85, xo			# testl %ecx, %ecx
+	movl $ECX, xr
+	movl $ECX, xm
+	call E_RR
+	movl $4, %eax			# jz miss
+	call jcc32
+	pushl %eax
+	movl $0x81, xo			# cmpl $T, -4(%ecx)
+	movl $7, xr
+	movl $ECX, xm
+	movl $-4, xa
+	call E_RM
+	movl of_t, %eax
+	call od
+	movl $5, %eax			# jne miss
+	call jcc32
+	pushl %eax
+	movl $0x89, xo			# movl %ecx, %eax
+	movl $ECX, xr
+	movl $EAX, xm
+	call E_RR
+	movl $0x2D, %eax		# subl $P + 4, %eax
+	call ob
+	movl of_p, %eax
+	addl $4, %eax
+	call od
+	movl $0xA3, %eax		# movl %eax, P
+	call ob
+	movl of_p, %eax
+	call od
+	movl $0xFF, %eax		# jmp *%ecx
+	call ob
+	movl $0xE1, %eax
+	call ob
+	popl %eax			# miss
+	call patch_here
+	popl %eax
+	call patch_here
+	movl of_t, %eax
+	call exit_pc
+	call cold_off
+	movl $3, o_cat
+	ret

@@ -290,6 +290,9 @@ emit_to:
 1:	popl %eax
 	IN_RAM %eax
 	jae 2f
+	.ifndef NO_LINK
+	jmp opt_far			# linked on first use
+	.endif
 	addl $blk_tab, %ecx		# &blk_tab[phys]
 	movl %ecx, fv+K_ARG1*4
 	movl $tpl_U_FAR, %eax

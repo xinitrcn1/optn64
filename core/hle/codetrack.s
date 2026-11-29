@@ -96,6 +96,9 @@ inval_line:
 	jae 2f
 	cmpl %ebp, %edx
 	jbe 2f
+	.ifdef HLE
+	call kill_stubs			# linked jumps into it now forward
+	.endif
 	leal blk_tab(%eax), %edi	# forget its entry points
 	movl %edx, %ecx
 	subl %eax, %ecx
@@ -163,3 +166,70 @@ unit_reset:
 	rep stosl
 	popl %edi
 	ret
+
+	.ifdef HLE
+# kill_stubs(eax=phys lo, edx=phys hi) -- every unit entry stub in the range
+# becomes "call dead_entry": jumps linked straight to it (opt_far) then
+# look the address up again instead of running dead code.  Unit stubs are
+# recognised by their KSEG0 header word.  Keeps every register.
+kill_stubs:
+	pushl %eax
+	pushl %ecx
+	pushl %edx
+	pushl %esi
+	pushl %edi
+	movl %eax, %ecx
+1:	cmpl %edx, %ecx
+	jae 9f
+	movl blk_tab(%ecx), %edi
+	testl %edi, %edi
+	jz 2f
+	movl -4(%edi), %esi
+	subl $0x80000000, %esi
+	cmpl $RDRAM_SIZE, %esi
+	jae 2f
+	movb $0xE8, (%edi)		# call dead_entry
+	movl $dead_entry-5, %esi
+	subl %edi, %esi
+	movl %esi, 1(%edi)
+2:	addl $4, %ecx
+	jmp 1b
+9:	popl %edi
+	popl %esi
+	popl %edx
+	popl %ecx
+	popl %eax
+	ret
+
+# dead_entry -- reached from a killed entry stub with its return address
+# (stub + 5) on the guest stack: find the code compiled for the stub's
+# address now; if there is some, the stub jumps there from now on, else the
+# dispatcher compiles it.  Uses eax/ecx/edx only (not guest state here).
+	.bss
+dead_ret:	.space 4
+	.text
+	.globl dead_entry
+dead_entry:
+	popl dead_ret
+	movl dead_ret, %eax
+	movl -9(%eax), %eax		# header word of the stub
+	leal 0x80000000(%eax), %edx
+	cmpl $RDRAM_SIZE, %edx
+	jae 1f
+	movl blk_tab(%edx), %ecx
+	testl %ecx, %ecx
+	jz 1f
+	cmpl %eax, -4(%ecx)
+	jne 1f
+	movl dead_ret, %edx		# the stub becomes "jmp new entry"
+	movb $0xE9, -5(%edx)
+	movl %ecx, %eax
+	subl %edx, %eax
+	movl %eax, -4(%edx)
+	jmp *%ecx
+1:	movl %eax, pc			# not compiled: the dispatcher
+	movl %esp, gpr+29*8
+	movl %ebp, gpr+30*8
+	movl host_sp, %esp
+	ret
+	.endif
