@@ -2581,6 +2581,21 @@ ceil_half:
 	.popsection
 	.endm
 
+# SPAN_INR i, out -- to \out unless span value i (fixed point) is within
+# 0..0xFFFFFF at the first and the last pixel (ecx = pixels - 1)
+	.macro SPAN_INR i, out
+	movl span_step+\i*4, %eax
+	imull %ecx, %eax
+	jo \out
+	movl span_fix+\i*4, %edx
+	cmpl $0xFFFFFF, %edx
+	ja \out
+	addl %edx, %eax
+	jo \out
+	cmpl $0xFFFFFF, %eax
+	ja \out
+	.endm
+
 # SPAN_ST -- s, t, chunk count and pixel address to the next pixel
 	.macro SPAN_ST
 	movl span_ds, %eax
@@ -2633,7 +2648,19 @@ span:
 	cmpl $0, span_tex
 	jne 1f
 	movl $0x7FFFFFFF, span_n
-1:	cmpl $0, pp_shd
+	# a span whose linear values stay in range at both ends (no 32-bit
+	# overflow between) needs no clamps: the bytes are read as they are
+1:	leal -1(%ebx), %ecx
+	SPAN_INR 0, .Lsp_clamp
+	cmpl $0, pp_shd
+	je .Lspf_in
+	SPAN_INR 1, .Lspx
+	SPAN_INR 2, .Lspx
+	SPAN_INR 3, .Lspx
+	SPAN_INR 4, .Lspx
+	jmp .Lspx_in
+.Lsp_clamp:
+	cmpl $0, pp_shd
 	je .Lspx_flat
 .Lspx:
 	cmpl $0, span_n
@@ -2674,6 +2701,48 @@ span:
 .Lspf_chunk:
 	call persp_chunk
 	jmp .Lspf_chb
+	.popsection
+.Lspx_in:				# shade, all in range
+	cmpl $0, span_n
+	je .Lspi_chunk
+.Lspi_chb:
+	movzwl span_fix+1, %eax		# depth: bits 23:8
+	movl %eax, pix_z
+	.irp i, 0, 1, 2, 3		# shade: bits 23:16
+	movb span_fix+4+\i*4+2, %al
+	movb %al, px+S_SHADE*4+\i
+	.endr
+	call pp_pixel
+	.irp i, 0, 1, 2, 3, 4
+	movl span_step+\i*4, %eax
+	addl %eax, span_fix+\i*4
+	.endr
+	SPAN_ST
+	decl %ebx
+	jnz .Lspx_in
+	popl %ebx
+	ret
+.Lspf_in:				# no shade, depth in range
+	cmpl $0, span_n
+	je .Lspfi_chunk
+.Lspfi_chb:
+	movzwl span_fix+1, %eax
+	movl %eax, pix_z
+	call pp_pixel
+	movl span_step, %eax
+	addl %eax, span_fix
+	SPAN_ST
+	decl %ebx
+	jnz .Lspf_in
+	popl %ebx
+	ret
+	.pushsection .text, 1
+.Lspi_chunk:
+	call persp_chunk
+	jmp .Lspi_chb
+.Lspfi_chunk:
+	call persp_chunk
+	jmp .Lspfi_chb
 	.popsection
 .Lspx_flat:				# the combiner and blender read no shade
 	cmpl $0, span_n
