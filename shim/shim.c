@@ -41,13 +41,29 @@ static struct {
 	const char *dump;/* directory for PPM dumps */
 	long every;      /* dump every Nth frame */
 	bool nopace;     /* do not throttle to the VI rate */
+	long state_at[16]; /* request a state dump after these frames */
+	int nstate;
+	struct { uint32_t at, word, len; } press[32];
+	int npress;
 } dbg = { .every = 1 };
+
+/* Scripted input: OR in the controller words scheduled for frame n. */
+static uint32_t scripted(uint32_t n, uint32_t word)
+{
+	for (int i = 0; i < dbg.npress; i++)
+		if (n >= dbg.press[i].at && n < dbg.press[i].at + dbg.press[i].len)
+			word |= dbg.press[i].word;
+	return word;
+}
 
 static void usage(void)
 {
 	fprintf(stderr,
 	    "usage: optn64 [--headless] [--frames N] [--dump DIR] [--every N]\n"
-	    "              [--nopace] game.n64\n");
+	    "              [--nopace] [--press FRAME:HEXWORD[:LEN]]... [--state-at N]\n"
+	    "              game.n64\n"
+	    "  --press holds controller word bits (layout.def BTN_* << 16) for LEN\n"
+	    "  frames (default 5) starting at FRAME\n");
 	exit(2);
 }
 
@@ -244,6 +260,16 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "--frames") && i + 1 < argc) dbg.frames = atol(argv[++i]);
 		else if (!strcmp(a, "--dump") && i + 1 < argc) dbg.dump = argv[++i];
 		else if (!strcmp(a, "--every") && i + 1 < argc) dbg.every = atol(argv[++i]);
+		else if (!strcmp(a, "--state-at") && i + 1 < argc && dbg.nstate < 16)
+			dbg.state_at[dbg.nstate++] = atol(argv[++i]);
+		else if (!strcmp(a, "--press") && i + 1 < argc && dbg.npress < 32) {
+			unsigned at, word, len = 5;
+			if (sscanf(argv[++i], "%u:%x:%u", &at, &word, &len) < 2)
+				usage();
+			dbg.press[dbg.npress].at = at;
+			dbg.press[dbg.npress].word = word;
+			dbg.press[dbg.npress++].len = len;
+		}
 		else if (a[0] == '-') usage();
 		else if (!rom) rom = a;
 		else usage();
@@ -282,7 +308,7 @@ int main(int argc, char **argv)
 	uint32_t tw = 0, th = 0, vi_hz = 60;
 	[[maybe_unused]] uint32_t frame = 0;
 	SDL_Gamepad *pad = nullptr;
-	uint8_t *payload = malloc(4 + FB_MAX_W * FB_MAX_H * 4);
+	uint8_t *payload = malloc(16 + 0x00800000); /* largest: a debug RDRAM dump */
 	if (!payload)
 		die("malloc");
 
@@ -316,7 +342,7 @@ int main(int argc, char **argv)
 			break;
 		}
 		memcpy(&len, hdr + 4, 4);
-		if (len > 4 + FB_MAX_W * FB_MAX_H * 4 || !read_full(payload, len)) {
+		if (len > 16 + 0x00800000 || !read_full(payload, len)) {
 			fprintf(stderr, "optn64: bad message from core\n");
 			status = 1;
 			break;
@@ -334,6 +360,20 @@ int main(int argc, char **argv)
 				vi_hz = 60;
 			continue;
 		}
+#ifdef OPTN64_DEBUG
+		if (hdr[0] == MSG_DBGDUMP && len >= 16) {
+			char path[1024], name[17] = { 0 };
+			memcpy(name, payload, 16);
+			snprintf(path, sizeof path, "%s/s%06u_%s", dbg.dump ? dbg.dump : ".", frame, name);
+			FILE *f = fopen(path, "wb");
+			if (f) {
+				fwrite(payload + 16, 1, len - 16, f);
+				fclose(f);
+			}
+			fprintf(stderr, "optn64: wrote %s\n", path);
+			continue;
+		}
+#endif
 		if (hdr[0] != MSG_FRAME || len < 4)
 			continue;
 
@@ -373,7 +413,14 @@ int main(int argc, char **argv)
 		else if (now - next > 100000000ull)
 			next = now; /* fell behind by >100 ms: resync */
 		SDL_PumpEvents();
-		if (!send_msg(MSG_INPUT, &(uint32_t){ read_input(pad) }, 4))
+		uint32_t in = read_input(pad);
+#ifdef OPTN64_DEBUG
+		in = scripted(frame, in);
+		for (int k = 0; k < dbg.nstate; k++)
+			if (frame == (uint32_t)dbg.state_at[k])
+				send_msg(MSG_DBGREQ, nullptr, 0);
+#endif
+		if (!send_msg(MSG_INPUT, &in, 4))
 			break;
 #ifdef OPTN64_DEBUG
 		if (dbg.frames && frame >= (uint32_t)dbg.frames)

@@ -1207,6 +1207,14 @@ stats_field:
 	DHEX st_px
 	DMSG " cimg "
 	DHEX cimg_addr
+	DMSG " irq "
+	DHEX st_irq
+	DMSG " mi "
+	DHEX mi_regs+8
+	DMSG "/"
+	DHEX mi_regs+12
+	DMSG " sp "
+	DHEX sp_regs+16
 	DMSG " pc "
 	DHEX pc
 	DNL

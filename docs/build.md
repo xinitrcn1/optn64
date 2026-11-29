@@ -26,6 +26,8 @@ Debug builds add stderr diagnostics in the core (`DMSG`/`DHEX` macros in
 | `--dump DIR` | write each frame as `DIR/fNNNNNN.ppm` |
 | `--every N` | dump only every Nth frame |
 | `--nopace` | do not throttle to the VI rate |
+| `--state-at N` | after frame N the core sends RDRAM, CPU (gpr, hi, lo, fpr, cop0, pc) and SP memory; written as `sNNNNNN_rdram.bin` etc. into the `--dump` directory; repeatable; read with `tools/n64state.py` |
+| `--press F:HEX[:N]` | hold controller word `HEX` (`BTN_*<<16`, PIF format) for N frames from frame F; repeatable |
 
 Keep dumps and logs under `work/` (gitignored), e.g.
 

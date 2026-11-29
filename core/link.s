@@ -148,6 +148,12 @@ wait_input:
 	je 2f
 	cmpl $MSG_EXIT, %eax
 	je 3f
+	.ifdef DEBUG
+	cmpl $MSG_DBGREQ, %eax
+	jne 5f
+	movl $1, dbg_req
+5:
+	.endif
 	movl %edx, %eax
 	call link_skip
 	jmp 1b
@@ -155,6 +161,77 @@ wait_input:
 	jne gone
 	movl $input_word, %edx
 	movl $4, %ecx
-	jmp read_full
+	call read_full
+	.ifdef DEBUG
+	cmpl $0, dbg_req
+	je 4f
+	movl $0, dbg_req
+	call dbg_dump_state
+4:
+	.endif
+	ret
 3:	movl $EXIT_OK, %eax
 	jmp plat_exit
+
+	.ifdef DEBUG
+	.bss
+dbg_req:	.space 4
+dbg_hdr:	.space MSG_HDR + 16
+	.text
+# dbg_blob(eax=name zstr, edx=data, ecx=len) -- MSG_DBGDUMP to the shim
+	.globl dbg_blob
+dbg_blob:
+	pushl %esi
+	pushl %edi
+	pushl %ebx
+	movl %edx, %ebx
+	pushl %ecx
+	movb $MSG_DBGDUMP, dbg_hdr
+	leal 16(%ecx), %edx
+	movl %edx, dbg_hdr+4
+	movl %eax, %esi
+	movl $dbg_hdr+MSG_HDR, %edi
+	movl $16, %ecx
+1:	lodsb
+	stosb
+	testb %al, %al
+	jz 2f
+	decl %ecx
+	jnz 1b
+2:	movl $dbg_hdr, %edx
+	movl $MSG_HDR+16, %ecx
+	call write_full
+	popl %ecx
+	movl %ebx, %edx
+	call write_full
+	popl %ebx
+	popl %edi
+	popl %esi
+	ret
+
+# dbg_dump_state -- RDRAM, CPU and RCP registers
+dbg_dump_state:
+	movl $n_rdram, %eax
+	movl $rdram, %edx
+	movl $0x00800000, %ecx
+	call dbg_blob
+	movl $n_cpu, %eax
+	movl $gpr, %edx
+	movl $32*8+16+32*8+32*4+4, %ecx	# gpr hi lo fpr cop0 pc
+	call dbg_blob
+	movl $n_spmem, %eax
+	movl $spmem, %edx
+	movl $0x2000, %ecx
+	call dbg_blob
+	movl $n_trace, %eax		# block trace ring and its position
+	movl $trace_ring, %edx
+	movl $65536*4+4, %ecx
+	call dbg_blob
+	ret
+	.section .rodata
+n_rdram: .asciz "rdram.bin"
+n_cpu:	.asciz "cpu.bin"
+n_spmem: .asciz "spmem.bin"
+n_trace: .asciz "trace.bin"
+	.text
+	.endif

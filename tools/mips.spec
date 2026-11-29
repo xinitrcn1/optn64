@@ -165,6 +165,14 @@ tpl X_JX			# helper set pc
 	ret
 end
 
+tpl X_CU1			# before a block's first COP1 instruction:
+	testl $0x20000000, cop0+12*4	# Status.CU1 clear -> Coprocessor Unusable
+	jnz 1f				# (libultra saves FPRs lazily on this trap)
+	movl $EPC, %edx
+	call op_cop1_unusable
+1:
+end
+
 tpl X_IDLE			# "b ." with nop delay: burn the rest of the timeslice
 	movl $PC, pc
 	movl $0, cyc_left

@@ -92,6 +92,7 @@ c_insn:		.space 4
 c_op:		.space 4		# &op_tab[id]
 c_epc:		.space 4
 c_end:		.space 4		# first address past the block's page
+c_cu1:		.space 4		# block already checked Status.CU1
 
 	.balign 4096
 	.globl blk_tab, page_code
@@ -223,9 +224,10 @@ timer_resched:
 	jmp ev_schedule
 
 timer_fire:
-	call count_now
-	cmpl cop0+C0_COMPARE*4, %eax
-	jne timer_resched		# early re-check
+	call count_now			# fire once Count has reached Compare;
+	subl cop0+C0_COMPARE*4, %eax	# slices can overshoot by a tick or two
+	cmpl $0x10000000, %eax
+	jae timer_resched		# not there yet: early re-check
 	orl $CAUSE_IP7, cop0+C0_CAUSE*4
 	movl $1, irq_check
 	jmp timer_resched
@@ -260,11 +262,20 @@ cpu_run:
 	jz .Lcompile
 	cmpl %eax, -4(%ecx)		# block was compiled for this vaddr?
 	jne .Lcompile
+	.ifdef DEBUG
+	call trace_pc
+	.endif
 	call *%ecx
 	jmp .Lloop
 
 .Lcompile:
 	call rec_block			# eax=vaddr edx=phys -> eax=code
+	.ifdef DEBUG
+	movl %eax, %ecx
+	movl pc, %eax
+	call trace_pc
+	movl %ecx, %eax
+	.endif
 	call *%eax
 	jmp .Lloop
 
@@ -286,6 +297,9 @@ cpu_run:
 	andl cop0+C0_CAUSE*4, %eax
 	testl $0xFF00, %eax
 	jz .Lfetch
+	.ifdef DEBUG
+	incl st_irq
+	.endif
 	xorl %eax, %eax			# ExcCode 0: interrupt
 	movl pc, %edx
 	jmp cpu_exception
@@ -308,6 +322,23 @@ cpu_run:
 	.globl cpu_exception
 cpu_exception:
 	movl disp_esp, %esp
+	.ifdef DEBUG
+	cmpl $40, exc_logged
+	jae 9f
+	cmpl $11, %eax			# interrupts and lazy-FPU traps are routine
+	je 9f
+	cmpl $0, %eax
+	je 9f
+	incl exc_logged
+	DMSG "cpu: exception "
+	DHEX %eax
+	DMSG " epc "
+	DHEX %edx
+	DMSG " status "
+	DHEX cop0+C0_STATUS*4
+	DNL
+9:
+	.endif
 	shll $2, %eax
 	movl cop0+C0_CAUSE*4, %ecx
 	andl $~(0x7C | CAUSE_BD), %ecx
@@ -526,9 +557,25 @@ emit_exit:
 	movl %edx, fv+K_CYC*4
 	jmp emit_tpl
 
-# emit_cur -- emit the current instruction's template unless it is dead
+# emit_cur -- emit the current instruction's template unless it is dead.
+# The block's first COP1-class instruction is preceded by a CU1 check.
 emit_cur:
-	call skip_dest
+	cmpl $0, c_cu1
+	jne 2f
+	movl c_insn, %eax
+	shrl $26, %eax
+	cmpl $0x11, %eax		# COP1
+	je 3f
+	movl %eax, %ecx
+	andl $0x37, %ecx		# LWC1 31 LDC1 35 SWC1 39 SDC1 3D
+	cmpl $0x31, %ecx
+	je 3f
+	cmpl $0x35, %ecx
+	jne 2f
+3:	movl $1, c_cu1
+	movl $tpl_X_CU1, %eax
+	call emit_tpl
+2:	call skip_dest
 	jnz 1f
 	movl c_op, %eax
 	movl (%eax), %eax
@@ -561,6 +608,7 @@ rec_block:
 	addl $0x1000, %eax
 	movl %eax, c_end
 	movl $0, c_n
+	movl $0, c_cu1
 	movl %esi, %eax
 
 .Lnext_insn:
@@ -817,6 +865,15 @@ op_eret:
 	movl $1, irq_check
 	ret
 
+	.globl op_cop1_unusable
+op_cop1_unusable:			# edx = epc; Cause.CE = 1
+	movl cop0+C0_CAUSE*4, %eax
+	andl $~0x30000000, %eax
+	orl $0x10000000, %eax
+	movl %eax, cop0+C0_CAUSE*4
+	movl $11, %eax
+	jmp cpu_exception
+
 	.globl op_syscall, op_break, op_trap, op_reserved
 op_syscall:
 	movl $8, %eax
@@ -841,4 +898,30 @@ op_reserved:
 	.bss
 	.globl tlb_refill
 jit_flush_req:	.space 4
+	.ifdef DEBUG
+exc_logged:	.space 4
+	.globl st_irq
+st_irq:		.space 4
+	.endif
 tlb_refill:	.space 4
+
+	.ifdef DEBUG
+# trace_pc(eax=pc) -- ring of the last 65536 dispatched blocks
+	.globl trace_ring, trace_pos
+	.bss
+	.balign 4
+trace_ring:	.space 65536*4
+trace_pos:	.space 4
+	.text
+trace_pc:
+	pushl %edx
+	movl trace_pos, %edx
+	cmpl %eax, trace_ring-4(,%edx,4)	# collapse repeats (spin loops)
+	je 1f
+	movl %eax, trace_ring(,%edx,4)
+	incl %edx
+	andl $0xFFFF, %edx
+	movl %edx, trace_pos
+1:	popl %edx
+	ret
+	.endif
