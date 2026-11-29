@@ -29,11 +29,10 @@
 
 	.set KSEG0,		0x80000000
 	.set RDRAM_SIZE,	0x00800000
-	.ifndef FPC			# x87 value cache: off unless FPC=1.  It is
-	.set NO_FPC, 1			# bit-identical on the corpus, but does not pay
-	.endif				# before FPR liveness, and values kept on the
-					# stack have the x87 exponent range (a single
-					# underflow would round later than per-op stores)
+					# x87 value cache: on unless NO_FPC=1 (values
+					# kept on the stack have the x87 exponent range:
+					# a single-precision underflow would round later
+					# than per-op stores; none in the corpus)
 	.ifndef OPTMASK			# debugging: classes to compile here
 	.set OPTMASK, 0xFF		# 1 rr 2 imm 4 lui 8 slt 16 shift 32 load 64 store 128 nop-ops
 	.endif
@@ -401,6 +400,8 @@ opt_reset:
 	movl $-2, o_fmask
 	movl $0, in_stub
 	movl $-1, o_skip
+	movl $-1, o_ffmask
+	movl $0, lzc
 	ret
 
 # opt_count(eax=insn) -- discovery saw this instruction (keeps registers)
@@ -495,6 +496,8 @@ opt_block_start:
 	movl $0, gok			# no base checks unless this block emits them
 	movl $0, fpn			# x87 stack empty, double precision
 	movl $0, fppc
+	movl $0, lzc			# no remembered loads
+	movl $-1, o_ffmask
 	xorl %ecx, %ecx
 1:	btl %ecx, ohome
 	jnc 2f
@@ -641,6 +644,7 @@ g_read:
 g_write:
 	pushl %ebx
 	movl %eax, %ebx
+	call lz_base			# remembered loads through it: now
 	btrl %ebx, gok			# a guarded base changes: checks per access
 	movl $0, gk(,%ebx,4)
 	btrl %ebx, gkm
@@ -662,6 +666,11 @@ g_write:
 g_const:
 	testl %eax, %eax
 	jz 9f
+	pushl %eax
+	pushl %edx
+	call lz_base
+	popl %edx
+	popl %eax
 	btrl %eax, gok
 	cmpl $29, %eax
 	je 2f
@@ -1535,8 +1544,8 @@ fold_alu:
 	movl %eax, o_fpd
 	.ifndef NO_FPC
 	.ifndef FPC_NOLD
-	call fp_direct			# $sp or checked base: onto the x87 stack
-	jnc .Lfpld
+	call fp_lazy_ld			# direct address: remembered, not loaded
+	jnc .Lyes
 	.endif
 	.endif
 	movl $0x23, %eax		# as lw (then the cached copy is dropped)
@@ -1547,6 +1556,13 @@ fold_alu:
 	movl fv+K_FT*4, %eax
 	movl %eax, o_fpv
 	.ifndef NO_FPC
+	call lz_spill			# (a store may alias a remembered load)
+	movl o_fpv, %eax
+	call lz_find			# a remembered load stored again: as memory
+	testl %eax, %eax
+	js 2f
+	call lz_mat
+2:	movl o_fpv, %eax
 	call fp_find
 	testl %eax, %eax
 	js 1f
@@ -1619,6 +1635,8 @@ fp_direct:
 	call cu1_check			# mtc1 rt, fs
 	movl fv+K_FS*4, %eax		# (a cached copy is stale now)
 	call fp_drop
+	movl fv+K_FS*4, %eax
+	call lz_forget
 	movl o_rt, %eax
 	call g_src
 	cmpl $1, %ecx
@@ -1646,6 +1664,12 @@ fp_direct:
 1:	call cu1_check			# mfc1 rt, fs
 	movl fv+K_FS*4, %eax		# a cached value goes to memory first
 	call fp_store_entry
+	movl fv+K_FS*4, %eax
+	call lz_find
+	testl %eax, %eax
+	js 3f
+	call lz_mat
+3:
 	cmpl $0, o_rt
 	je .Lyes
 	movl o_rt, %eax
@@ -1745,6 +1769,7 @@ fp_direct:
 
 .Lsd:					# sd rt, off(base): high = tag == low ? hi : sext
 	CLASS 64
+	call lz_spill
 	call ld_base
 	jc .Lno
 	cmpl $0, o_rt
@@ -2019,6 +2044,8 @@ ld_base:
 	call E_RA
 	movl o_fpd, %eax		# a cached copy is stale now
 	call fp_drop
+	movl o_fpd, %eax
+	call lz_forget
 	jmp .Lyes
 
 .Lmem_flush:				# leave it to the template
@@ -2026,6 +2053,7 @@ ld_base:
 
 .Lstore:
 	CLASS 64
+	call lz_spill
 	cmpl $29, o_rs
 	je .Lstore_sp
 	movl o_rs, %eax
@@ -2513,8 +2541,11 @@ opt_goto_:
 	movl %edx, %esi
 	movl o_liveout, %eax
 	movl %eax, o_fmask
+	movl o_fliveout, %eax
+	movl %eax, o_ffmask
 	call opt_flush_local
 	movl $-2, o_fmask
+	movl $-1, o_ffmask
 	.ifndef EXACT_TIME		# forward edge: charge only, no slice check
 	cmpl cur, %ebx			# (backward edges and unit exits still check)
 	jbe 2f
@@ -3659,13 +3690,24 @@ e_op_rm_disp32:
 # (and like the templates' compute-then-fstps).  Edges and FPU templates
 # write dirty entries back and empty the stack (fp_flush); slow paths write
 # them back without popping (fp_sync).
-	.set FPMAX, 6
+	.set FPMAX, 7
+	.set LZMAX, 6
 	.bss
 	.globl fpn
 fpn:	.space 4		# entries on the x87 stack
 fppc:	.space 4		# precision control switched to single
 fpa:	.space 8*4		# FPR address per entry
 fpd:	.space 8*4		# entry differs from memory
+fpnum:	.space 8*4		# its FPR number (liveness)
+	.globl o_ffmask
+o_ffmask:	.space 4	# FPRs an edge write-back keeps (liveness)
+o_flive:	.space 4	# FPRs live after the current instruction
+o_fnum:	.space 4		# fp_push: the result's FPR number
+lzc:	.space 4		# remembered loads: FPR = guest word at base + disp
+lza:	.space LZMAX*4		# FPR address (32-bit view)
+lzn:	.space LZMAX*4		# FPR number
+lzg:	.space LZMAX*4		# base guest register
+lzo:	.space LZMAX*4		# displacement
 	.text
 
 # fp_find(eax=address) -> eax = entry or -1 (keeps ecx? no; edx kept)
@@ -3714,6 +3756,31 @@ fp_flush:
 	js 3f
 	cmpl $0, fpd(,%ebx,4)
 	je 2f
+	.ifndef FPC_NODEAD
+	.ifdef FDLO
+	cmpl $FDLO, nunits
+	jbe 5f
+	cmpl $FDHI, nunits
+	ja 5f
+	.endif
+	movl fpnum(,%ebx,4), %eax	# dead from here: just pop it
+	btl %eax, o_ffmask
+	.ifdef FDLO
+	jc 5f
+	DMSG "dead fpr store skipped: blk "
+	DHEX c_blk
+	DMSG " fpr "
+	DHEX %eax
+	DMSG " mask "
+	DHEX o_ffmask
+	DMSG " pc "
+	DHEX c_pc
+	DNL
+	jmp 2f
+	.endif
+	jnc 2f
+5:
+	.endif
 	movl $0xD9, xo			# fstps FPR
 	movl $3, xr
 	movl fpa(,%ebx,4), %eax
@@ -3724,6 +3791,7 @@ fp_flush:
 	call fp_x
 	jmp 1b
 3:	movl $0, fpn
+	call lz_flush			# remembered loads still live: to memory
 	cmpl $0, fppc
 	je 4f
 	movl $0, fppc
@@ -3736,6 +3804,7 @@ fp_flush:
 
 # fp_sync -- (slow paths) dirty entries to memory, stack unchanged
 fp_sync:
+	call lz_sync
 	pushl %ebx
 	movl fpn, %ebx
 1:	decl %ebx
@@ -3779,6 +3848,9 @@ fp_totop:
 	movl fpd(,%eax,4), %edx
 	xchgl %edx, fpd(,%ecx,4)
 	movl %edx, fpd(,%eax,4)
+	movl fpnum(,%eax,4), %edx
+	xchgl %edx, fpnum(,%ecx,4)
+	movl %edx, fpnum(,%eax,4)
 9:	ret
 
 # fp_drop(eax=address) -- memory now has the newer value: forget the entry
@@ -3827,6 +3899,8 @@ fp_push:
 	testl %eax, %eax
 	js 1f
 	movl $1, fpd(,%eax,4)		# fstp %st(fpn - k): into its slot, pop
+	movl o_fnum, %ecx
+	movl %ecx, fpnum(,%eax,4)
 	movl fpn, %ecx
 	subl %eax, %ecx
 	leal 0xDDD8(%ecx), %eax
@@ -3834,6 +3908,8 @@ fp_push:
 1:	movl fpn, %ecx			# a new entry on top
 	movl %edx, fpa(,%ecx,4)
 	movl $1, fpd(,%ecx,4)
+	movl o_fnum, %eax
+	movl %eax, fpnum(,%ecx,4)
 	incl fpn
 	ret
 
@@ -3842,7 +3918,10 @@ fpo_reg:	.long 0xD8C0, 0xD8E0, 0xD8C8, 0xD8F0	# add sub mul div st(0), st(i)
 fpo_mem:	.long 0, 4, 1, 6			# D8 /n: the same with m32
 	.text
 
-# .Lfpop -- add.s sub.s mul.s div.s fd, fs, ft
+# .Lfpop -- add.s sub.s mul.s div.s fd, fs, ft: fs to the top (in place if
+# it dies here, else a copy; from a remembered load or memory if not on the
+# stack), then the operation with ft (a slot, a remembered load as a memory
+# operand, or the FPR in memory); the result becomes fd
 .Lfpop:
 	movl c_insn, %edi
 	andl $63, %edi
@@ -3851,32 +3930,69 @@ fpo_mem:	.long 0, 4, 1, 6			# D8 /n: the same with m32
 	call cu1_check
 	call fp_begin
 	call fp_room
+	movl c_pc, %eax
+	call flive_at
+	movl %eax, o_flive
+	movl o_sa, %eax			# (the result's FPR number)
+	movl %eax, o_fnum
 	movl fv+K_FS*4, %eax
 	call fp_find
 	movl %eax, %esi			# fs entry
 	testl %esi, %esi
-	js 1f
-	movl fpn, %ecx
-	decl %ecx
-	cmpl %ecx, %esi			# fd = fs at the top: in place
-	jne 1f
-	movl fv+K_FD*4, %eax
+	js 2f
+	.ifdef FPC_NOINPL
+	jmp 1f
+	.endif
+	movl o_rd, %eax			# fs dies here and is not also ft: in place
+	btl %eax, o_flive
+	jc 1f
+	movl fv+K_FT*4, %eax
 	cmpl fv+K_FS*4, %eax
-	jne 1f
-	xorl %ebx, %ebx			# (no push: st indices as they are)
+	je 1f
+	movl %esi, %eax
+	call fp_totop
+	xorl %ebx, %ebx
 	call fpop_ft
 	call fp_round
-	movl $1, fpd(,%esi,4)
+	movl fpn, %ecx			# the top is fd now
+	decl %ecx
+	movl fv+K_FD*4, %eax
+	call fp_kill			# (an older slot of fd is stale)
+	movl fpn, %ecx
+	decl %ecx
+	movl fv+K_FD*4, %eax
+	movl %eax, fpa(,%ecx,4)
+	movl o_sa, %eax
+	movl %eax, fpnum(,%ecx,4)
+	movl $1, fpd(,%ecx,4)
+	movl fv+K_FD*4, %eax
+	call lz_forget
 	jmp .Lyes
-1:	testl %esi, %esi		# push fs: fld %st(i) or flds FS
-	js 2f
-	movl fpn, %eax
+1:	movl fpn, %eax			# copy: fld %st(i)
 	subl %esi, %eax
 	decl %eax
 	addl $0xD9C0, %eax
 	call fp_x
 	jmp 3f
-2:	movl $0xD9, xo
+2:	movl fv+K_FS*4, %eax		# remembered load: flds off(base)
+	call lz_find
+	testl %eax, %eax
+	js 4f
+	pushl %eax
+	call lz_opnd
+	movl $0xD9, xo
+	movl $0, xr
+	call E_RM
+	popl %eax
+	movl o_rd, %ecx			# (fs dead after: forget it, unless it is
+	btl %ecx, o_flive		# also ft: fpop_ft still reads it)
+	jc 3f
+	movl fv+K_FT*4, %ecx
+	cmpl fv+K_FS*4, %ecx
+	je 3f
+	call lz_remove
+	jmp 3f
+4:	movl $0xD9, xo			# flds FS
 	movl $0, xr
 	movl fv+K_FS*4, %eax
 	movl %eax, xa
@@ -3886,27 +4002,289 @@ fpo_mem:	.long 0, 4, 1, 6			# D8 /n: the same with m32
 	call fp_round
 	movl fv+K_FD*4, %eax
 	call fp_push
+	movl fv+K_FD*4, %eax
+	call lz_forget
 	jmp .Lyes
 
-# fpop_ft(edi=funct, ebx=extra depth) -- st(0) op= ft (cached slot or m32)
+# fpop_ft(edi=funct, ebx=extra depth) -- st(0) op= ft
 fpop_ft:
 	movl fv+K_FT*4, %eax
 	call fp_find
 	testl %eax, %eax
 	js 1f
-	movl fpn, %ecx
+	movl fpn, %ecx			# a slot
 	subl %eax, %ecx
 	decl %ecx
-	addl %ebx, %ecx			# st(i) of ft
+	addl %ebx, %ecx
 	movl fpo_reg(,%edi,4), %eax
 	addl %ecx, %eax
 	jmp fp_x
-1:	movl $0xD8, xo
+1:	movl fv+K_FT*4, %eax		# a remembered load: memory operand
+	call lz_find
+	testl %eax, %eax
+	js 2f
+	pushl %eax
+	call lz_opnd
+	movl $0xD8, xo
+	movl fpo_mem(,%edi,4), %eax
+	movl %eax, xr
+	call E_RM
+	popl %eax
+	movl o_rt, %ecx			# (ft dead after: forget it)
+	btl %ecx, o_flive
+	jc 9f
+	jmp lz_remove
+2:	movl $0xD8, xo			# the FPR in memory
 	movl fpo_mem(,%edi,4), %eax
 	movl %eax, xr
 	movl fv+K_FT*4, %eax
 	movl %eax, xa
 	jmp E_RA
+9:	ret
+
+# fp_kill(eax=address, ecx=entry to keep or -1) -- other slots holding
+# that FPR are stale: unnamed (popped at the flush, never stored)
+fp_kill:
+	movl fpn, %edx
+1:	decl %edx
+	js 9f
+	cmpl %ecx, %edx
+	je 1b
+	cmpl fpa(,%edx,4), %eax
+	jne 1b
+	movl $0, fpa(,%edx,4)
+	movl $0, fpd(,%edx,4)
+	jmp 1b
+9:	ret
+
+# fp_lazy_ld -- lwc1 ft, off(base) with a direct address (CF clear): the
+# FPR's old values are dead; if it is read later, remember the guest word
+fp_lazy_ld:
+	.ifdef LZLO
+	cmpl $LZLO, nunits
+	jbe 7f
+	cmpl $LZHI, nunits
+	jbe 6f
+7:	stc
+	ret
+6:
+	.endif
+	.ifdef LZBLK
+	cmpl $LZBLK, c_blk
+	jne 7b
+	.endif
+	call fp_direct
+	jc 9f
+	movl o_fpd, %eax		# old values of ft: stale
+	movl $-1, %ecx
+	call fp_kill
+	movl o_fpd, %eax
+	call lz_forget
+	movl c_pc, %eax			# never read: nothing at all
+	call flive_at
+	movl o_rt, %edx
+	btl %edx, %eax
+	jnc 8f
+	cmpl $LZMAX, lzc		# full: the oldest to memory
+	jb 1f
+	xorl %eax, %eax
+	call lz_mat
+1:
+	.ifdef LZLO
+	DMSG "lazy: blk "
+	DHEX c_blk
+	DMSG " pc "
+	DHEX c_pc
+	DNL
+	.endif
+	movl lzc, %ecx
+	movl o_fpd, %eax
+	movl %eax, lza(,%ecx,4)
+	movl o_rt, %eax
+	movl %eax, lzn(,%ecx,4)
+	movl o_rs, %eax
+	movl %eax, lzg(,%ecx,4)
+	movl o_imm, %eax
+	movl %eax, lzo(,%ecx,4)
+	incl lzc
+8:	clc
+9:	ret
+
+# lz_find(eax=FPR address) -> eax = remembered load or -1
+lz_find:
+	movl lzc, %ecx
+1:	decl %ecx
+	js 2f
+	cmpl lza(,%ecx,4), %eax
+	jne 1b
+	movl %ecx, %eax
+	ret
+2:	movl $-1, %eax
+	ret
+
+# lz_remove(eax=index)
+lz_remove:
+	decl lzc
+	movl lzc, %ecx
+	movl lza(,%ecx,4), %edx
+	movl %edx, lza(,%eax,4)
+	movl lzn(,%ecx,4), %edx
+	movl %edx, lzn(,%eax,4)
+	movl lzg(,%ecx,4), %edx
+	movl %edx, lzg(,%eax,4)
+	movl lzo(,%ecx,4), %edx
+	movl %edx, lzo(,%eax,4)
+	ret
+
+# lz_forget(eax=FPR address) -- its remembered load is stale
+lz_forget:
+	call lz_find
+	testl %eax, %eax
+	js 1f
+	jmp lz_remove
+1:	ret
+
+# lz_opnd(eax=index) -- xm/xa = its guest word as a host memory operand
+lz_opnd:
+	movl lzo(,%eax,4), %ecx
+	movl %ecx, xa
+	movl lzg(,%eax,4), %eax
+	cmpl $29, %eax
+	je 1f
+	pushl xa
+	call g_read			# (unchanged since: lz_base would have run)
+	call lock
+	popl xa
+	movl %eax, xm
+	ret
+1:	movl $ESP, xm
+	ret
+
+# lz_emit(eax=index) -- movl off(base), %eax ; movl %eax, FPR
+lz_emit:
+	pushl lza(,%eax,4)
+	call lz_opnd
+	movl $0x8B, xo
+	movl $EAX, xr
+	call E_RM
+	popl xa
+	movl $0x89, xo
+	movl $EAX, xr
+	jmp E_RA
+
+# lz_mat(eax=index) -- the remembered load to the FPR in memory, forgotten
+lz_mat:
+	pushl %eax
+	call lz_emit
+	popl %eax
+	jmp lz_remove
+
+# lz_spill -- before a guest store: remembered loads still read later go to
+# memory, the others are forgotten
+lz_spill:
+	pushl %ebx
+	movl c_pc, %eax
+	call flive_at
+	movl %eax, %ebx
+	movl c_insn, %eax		# and what this instruction itself reads
+	call insn_fud
+	orl %eax, %ebx
+1:	movl lzc, %eax
+	decl %eax
+	js 9f
+	movl lzn(,%eax,4), %ecx
+	btl %ecx, %ebx
+	jc 2f
+	call lz_remove
+	jmp 1b
+2:	call lz_mat
+	jmp 1b
+9:	popl %ebx
+	ret
+
+# lz_flush -- (fp_flush) live ones (o_ffmask) to memory; all forgotten
+lz_flush:
+1:	movl lzc, %eax
+	decl %eax
+	js 9f
+	movl lzn(,%eax,4), %ecx
+	btl %ecx, o_ffmask
+	jc 2f
+	call lz_remove
+	jmp 1b
+2:	call lz_mat
+	jmp 1b
+9:	ret
+
+# lz_sync -- (slow paths, cold) every remembered load to memory, kept.
+# Never changes the register cache (the hot path did not run this): the
+# base from its register if cached, else from gpr[] into %edx
+lz_sync:
+	pushl %ebx
+	xorl %ebx, %ebx
+1:	cmpl lzc, %ebx
+	jae 9f
+	movl lzo(,%ebx,4), %eax
+	movl %eax, xa
+	movl lzg(,%ebx,4), %eax
+	movl $ESP, xm
+	cmpl $29, %eax
+	je 3f
+	cmpl $0, gk(,%eax,4)		# (a base is never a known constant here)
+	jne 2f
+	movl gh(,%eax,4), %ecx
+	testl %ecx, %ecx
+	js 2f
+	movl %ecx, xm
+	jmp 3f
+2:	movl %eax, %edx			# movl gpr[base], %edx
+	movl $EDX, %eax
+	pushl xa
+	call load_g
+	popl xa
+	movl $EDX, xm
+3:	movl $0x8B, xo			# movl off(base), %eax ; movl %eax, FPR
+	movl $EAX, xr
+	call E_RM
+	movl lza(,%ebx,4), %eax
+	movl %eax, xa
+	movl $0x89, xo
+	movl $EAX, xr
+	call E_RA
+	incl %ebx
+	jmp 1b
+9:	popl %ebx
+	ret
+
+# lz_base(eax=guest register about to change) -- loads through it: now
+lz_base:
+	pushl %ebx
+	pushl %esi
+	movl %eax, %esi
+	movl lzc, %ebx
+1:	decl %ebx
+	js 9f
+	cmpl lzg(,%ebx,4), %esi
+	jne 1b
+	movl %ebx, %eax
+	call lz_mat
+	movl lzc, %ebx			# (indices moved: rescan)
+	jmp 1b
+9:	popl %esi
+	popl %ebx
+	ret
+
+# flive_at(eax=pc) -> eax = FPRs live after it (all outside the walk)
+	.globl flive_at
+flive_at:
+	subl la_base, %eax
+	shrl $2, %eax
+	cmpl la_n, %eax
+	jae 1f
+	movl fla_tab(,%eax,4), %eax
+	ret
+1:	movl $-1, %eax
+	ret
 
 # cop1_class -> ZF set if c_insn is a COP1-class instruction
 cop1_class:

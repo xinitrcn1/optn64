@@ -1060,8 +1060,11 @@ try_fbranch:
 	movl o_liveout, %eax
 	call br_uses
 	movl %eax, o_fmask
+	movl o_fliveout, %eax
+	movl %eax, o_ffmask
 	call opt_flush_local
 	movl $-2, o_fmask
+	movl $-1, o_ffmask
 	movl %ebx, %eax
 	movl %edi, %edx
 	movl br_tgt, %ecx
@@ -1076,8 +1079,12 @@ try_fbranch:
 	call live_at
 	call br_uses			# and what the compare itself reads
 	movl %eax, o_fmask
+	movl %esi, %eax
+	call flive_at
+	movl %eax, o_ffmask
 	call opt_flush_local		# both paths start from this state
 	movl $-2, o_fmask
+	movl $-1, o_ffmask
 	call opt_brl_test		# not taken: skip the delay slot
 	pushl %eax
 	HPUSH
