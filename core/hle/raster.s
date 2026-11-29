@@ -1285,6 +1285,27 @@ cx_build:
 	movl %eax, CX_NA(%edi)
 	movl cx_a(,%eax,4), %eax
 	movl %eax, CX_KA(%edi)
+	cmpl $2, CX_NR(%edi)		# R,G,B copied from one colour: a word
+	jne 1f
+	movl CX_P+12(%edi), %eax
+	movl %eax, %ecx
+	subl $px, %ecx
+	testl $3, %ecx
+	jnz 1f
+	leal 1(%eax), %ecx
+	cmpl CX_P+16+12(%edi), %ecx
+	jne 1f
+	incl %ecx
+	cmpl CX_P+32+12(%edi), %ecx
+	jne 1f
+	movl $cx_copy3, CX_KR(%edi)
+	cmpl $2, CX_NA(%edi)		# and its alpha: the whole word
+	jne 1f
+	incl %ecx
+	cmpl CX_P+48+12(%edi), %ecx
+	jne 1f
+	movl $cx_copy4, CX_KR(%edi)
+1:
 	xorl %ebp, %ebp			# the inputs actually read, by slot
 1:	movl CX_NR(%edi), %ecx
 	cmpl $3, %ebp
@@ -1450,6 +1471,16 @@ cx_rgb_copy:
 	CXCOPY 1
 	CXCOPY 2
 	jmp *CX_KA(%esi)
+cx_copy3:				# R,G,B of one colour (alpha follows)
+	movl CX_P+12(%esi), %eax
+	movl (%eax), %eax
+	movl %eax, cc_out
+	jmp *CX_KA(%esi)
+cx_copy4:				# one colour whole
+	movl CX_P+12(%esi), %eax
+	movl (%eax), %eax
+	movl %eax, px+S_COMB*4
+	ret
 cx_a_gen:
 	CXGEN 3
 	movl cc_out, %eax
