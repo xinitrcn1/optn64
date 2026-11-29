@@ -75,8 +75,8 @@ io_w32:
 
 	.section .rodata
 	.balign 4
-io_rtab: .long rdreg_r, sp_r, dp_r, io_r_none, mi_r, vi_r, ai_r, pi_r, ri_r, si_r
-io_wtab: .long rdreg_w, sp_w, dp_w, io_w_none, mi_w, vi_w, ai_w, pi_w, ri_w, si_w
+io_rtab: .long rdreg_r, sp_r, dp_r, dps_r, mi_r, vi_r, ai_r, pi_r, ri_r, si_r
+io_wtab: .long rdreg_w, sp_w, dp_w, dps_w, mi_w, vi_w, ai_w, pi_w, ri_w, si_w
 	.text
 
 io_r_none:

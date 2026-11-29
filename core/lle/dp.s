@@ -1051,6 +1051,42 @@ fill_px:				# edi = pixel index
 
 pif_written:
 	ret
+
+# DP span registers (0x04200000): TBIST, TEST_MODE, BUFTEST_ADDR,
+# BUFTEST_DATA.  In test mode the 128-word span buffer is readable and
+# writable; reads of word i come back masked by i mod 4: two full words,
+# the low byte, nothing (snapper64 "RDP Test-Mode - Span R/W").
+	.bss
+dps_regs:	.space 16
+span_tbuf:	.space 128*4
+	.text
+	.globl dps_r, dps_w
+dps_r:	andl $0xC, %eax
+	cmpl $0xC, %eax
+	je 1f
+	movl dps_regs(%eax), %eax
+	ret
+1:	movl dps_regs+8, %ecx
+	andl $127, %ecx
+	movl span_tbuf(,%ecx,4), %eax
+	movl %ecx, %edx
+	andl $3, %edx
+	cmpl $2, %edx
+	jb 2f
+	je 3f
+	xorl %eax, %eax
+	ret
+3:	andl $0xFF, %eax
+2:	ret
+dps_w:	andl $0xC, %eax
+	cmpl $0xC, %eax
+	je 1f
+	movl %edx, dps_regs(%eax)
+	ret
+1:	movl dps_regs+8, %ecx
+	andl $127, %ecx
+	movl %edx, span_tbuf(,%ecx,4)
+	ret
 	.ifdef DEBUG
 	.data
 	.globl dbg_trilog
