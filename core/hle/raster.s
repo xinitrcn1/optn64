@@ -2639,6 +2639,85 @@ raster_texrect:
 	decl %edi
 	jnz .Ltfc8\@
 	.endm
+# TFC8P -- TFC8 when s steps one texel per pixel: pixel pairs on word
+# boundaries of the image are one 32-bit store (the first pixel in the high
+# half, as RDRAM keeps a guest word)
+	.macro TFC8P
+	testl $2, %ebp			# to a word boundary
+	jz .Ltfp1\@
+	pushl %edi
+	movl $1, %edi
+	TFC8
+	popl %edi
+	decl %edi
+	jz .Ltfpe\@
+.Ltfp1\@:
+	cmpl $2, %edi
+	jb .Ltfpt\@
+.Ltfpl\@:
+	movl %ebx, %eax
+	sarl $16, %eax
+	leal 1(%eax), %edx
+	xorl tf_xs, %eax
+	xorl tf_xs, %edx
+	addl tf_row, %eax
+	addl tf_row, %edx
+	andl $0xFFF, %eax
+	andl $0xFFF, %edx
+	movzbl tmem(%eax), %eax
+	movzbl tmem(%edx), %edx
+	movl %edx, tf_lidx
+	movl pal16(,%eax,4), %eax
+	movl pal16(,%edx,4), %edx
+	movl tf_thr24, %ecx
+	cmpl %ecx, %eax
+	jb .Ltfps\@
+	cmpl %ecx, %edx
+	jb .Ltfps\@
+	.ifdef DEBUG
+	addl $2, st_px
+	.endif
+	shll $16, %eax
+	movw %dx, %ax
+	movl %ebp, %ecx
+	andl $RDRAM_MASK, %ecx
+	movl %eax, rdram(%ecx)
+.Ltfpn\@:
+	addl $4, %ebp
+	addl $0x20000, %ebx
+	subl $2, %edi
+	cmpl $2, %edi
+	jae .Ltfpl\@
+.Ltfpt\@:
+	testl %edi, %edi		# the last pixel
+	jz .Ltfpe\@
+	TFC8
+	jmp .Ltfpe\@
+.Ltfps\@:				# a pair with a pixel the compare drops
+	cmpl %ecx, %eax
+	jb 1f
+	.ifdef DEBUG
+	incl st_px
+	.endif
+	movl %ebp, %ecx
+	xorl $2, %ecx
+	andl $RDRAM_MASK, %ecx
+	movw %ax, rdram(%ecx)
+	movl tf_thr24, %ecx
+1:	cmpl %ecx, %edx
+	jb .Ltfpn\@
+	.ifdef DEBUG
+	incl st_px
+	.endif
+	movl %ebp, %ecx
+	addl $2, %ecx
+	xorl $2, %ecx
+	andl $RDRAM_MASK, %ecx
+	movw %dx, rdram(%ecx)
+	jmp .Ltfpn\@
+.Ltfpe\@:
+	.endm
+
 	.macro TFC4
 .Ltfc4\@:
 	movl %ebx, %eax
@@ -2728,7 +2807,11 @@ raster_texrect:
 	je 4f
 	TFA 0
 	jmp 2f
-3:	TFC8
+3:	cmpl $0x10000, tr_sx		# one texel per pixel: two at a time
+	je 6f
+	TFC8
+	jmp 5f
+6:	TFC8P
 	jmp 5f
 4:	TFC4
 5:	movl tf_lidx, %eax		# the last texel, decoded
