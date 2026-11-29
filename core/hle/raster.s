@@ -50,6 +50,9 @@ pp_bl:		.space 8*4		# P A M B for cycle 0, then cycle 1
 pp_memrd:	.space 4
 pp_cvgmix:	.space 4		# this pixel blends by its alpha coverage
 pp_shd:		.space 4		# shade read per pixel
+pp_cxuse:	.space 4		# slots the combiner reads (bit per slot)
+pp_smp0:	.space 4		# texel 0 / 1 sampled per pixel (pp_tex0 /
+pp_smp1:	.space 4		# pp_tex1 less inputs the formula ignores)
 pp_zsrc:	.space 4		# &pix_z or &prim_z
 pp_zbias:	.space 4		# 0 or DECAL_BIAS
 pp_astg:	.space 4		# alpha compare or alpha coverage stage
@@ -239,6 +242,7 @@ pp_setup:
 	CCF %edx, 3, 7, ac_abd_map
 	CCF %edx, 18, 7, ac_c_map
 	CCF %edx, 0, 7, ac_abd_map
+	movl $0, pp_cxuse
 	movl $pp_cc, %esi		# the per-pixel form
 	movl $pp_cx, %edi
 	call cx_build
@@ -321,27 +325,25 @@ pp_setup:
 	movl $pp_bl+16, %esi
 	movl $pp_bx+BX_SZ, %edi
 	call bx_build
-	# shade needed per pixel: a combiner input or the blender's A
-	movl $8, %ecx
-	cmpl $0, pp_two
-	je 2f
-	movl $16, %ecx
-2:	xorl %edx, %edx
-	cmpl $2, pp_bl+4
-	je 4f
-	cmpl $2, pp_bl+20
-	je 4f
-3:	movl pp_cc-4(,%ecx,4), %edx
-	cmpl $px+S_SHADE*4, %edx
-	je 4f
-	cmpl $px+S_SHADEA*4, %edx
-	je 4f
-	decl %ecx
-	jnz 3b
+	# what is read per pixel: texels, shade (combiner or the blender's A)
 	xorl %edx, %edx
-	jmp 5f
-4:	movl $1, %edx
-5:	movl %edx, pp_shd
+	btl $S_T0, pp_cxuse
+	adcl $0, %edx
+	movl %edx, pp_smp0
+	xorl %edx, %edx
+	btl $S_T1, pp_cxuse
+	adcl $0, %edx
+	movl %edx, pp_smp1
+	xorl %edx, %edx
+	btl $S_SHADE, pp_cxuse
+	adcl $0, %edx
+	cmpl $2, pp_bl+4
+	jne 2f
+	movl $1, %edx
+2:	cmpl $2, pp_bl+20
+	jne 3f
+	movl $1, %edx
+3:	movl %edx, pp_shd
 	movl $pix_z, pp_zsrc		# per-pixel forms of the flags
 	cmpl $0, pp_zprim
 	je 1f
@@ -644,12 +646,12 @@ ia4_tab: .long 0x00000000, 0xFF000000, 0x00242424, 0xFF242424
 # tp_prep_all -- tp0 / tp1 for the tiles the combiner samples
 tp_prep_all:
 	pushl %edi
-	cmpl $0, pp_tex0
+	cmpl $0, pp_smp0
 	je 1f
 	movl pp_t0, %ecx
 	movl $tp0, %edi
 	call tp_prep
-1:	cmpl $0, pp_tex1
+1:	cmpl $0, pp_smp1
 	je 2f
 	movl pp_t1, %ecx
 	movl $tp1, %edi
@@ -1210,7 +1212,9 @@ cc_eval:
 	.set CX_KR,	0	# code for R,G,B
 	.set CX_KA,	4	# code for A
 	.set CX_P,	8	# 4 channels x A B C D byte addresses
-	.set CX_SZ,	72
+	.set CX_NR,	72	# the kinds as numbers (cx_kind)
+	.set CX_NA,	76
+	.set CX_SZ,	80
 	.bss
 	.balign 4
 pp_cx:		.space 2*CX_SZ
@@ -1272,15 +1276,49 @@ cx_build:
 	movl %esi, %ebx			# R,G,B kind
 	xorl %ecx, %ecx
 	call cx_kind
+	movl %eax, CX_NR(%edi)
 	movl cx_rgb(,%eax,4), %eax
 	movl %eax, CX_KR(%edi)
 	leal 16(%esi), %ebx		# A kind
 	movl $3, %ecx
 	call cx_kind
+	movl %eax, CX_NA(%edi)
 	movl cx_a(,%eax,4), %eax
 	movl %eax, CX_KA(%edi)
+	xorl %ebp, %ebp			# the inputs actually read, by slot
+1:	movl CX_NR(%edi), %ecx
+	cmpl $3, %ebp
+	jne 2f
+	movl CX_NA(%edi), %ecx
+2:	movl %ebp, %ebx
+	shll $4, %ebx
+	leal CX_P(%edi,%ebx), %ebx
+	cmpl $2, %ecx
+	je 4f				# copy: D
+	movl (%ebx), %eax		# A, C
+	call cx_mark
+	movl 8(%ebx), %eax
+	call cx_mark
+	cmpl $1, %ecx
+	je 5f
+	movl 4(%ebx), %eax		# general: B, D too
+	call cx_mark
+4:	movl 12(%ebx), %eax
+	call cx_mark
+5:	incl %ebp
+	cmpl $4, %ebp
+	jb 1b
 	popl %ebp
 	popl %ebx
+	ret
+
+# cx_mark(eax=input byte address) -- its slot into pp_cxuse
+cx_mark:
+	pushl %eax
+	subl $px, %eax
+	shrl $2, %eax
+	btsl %eax, pp_cxuse
+	popl %eax
 	ret
 
 # cx_addr(eax=slot pointer, edx=channel) -> eax = the input byte's address
@@ -1309,6 +1347,8 @@ cx_addr:
 cx_kind:
 	movl 8(%ebx), %eax
 	cmpl $px+S_ZERO*4, %eax		# C = 0: D
+	je 8f
+	cmpl $px+S_LODF*4, %eax		# (LOD fraction: always 0, no mipmaps)
 	je 8f
 	movl (%ebx), %edx
 	cmpl 4(%ebx), %edx		# A = B: D
@@ -1714,14 +1754,14 @@ pp_pixel:
 	cmpl %edx, %eax
 	ja .Lreject
 1:	pushl %esi
-	cmpl $0, pp_tex0
+	cmpl $0, pp_smp0
 	je 4f
 	movl $tp0, %esi
 	movl pix_s, %eax
 	movl pix_t, %edx
 	call ts_run
 	movl %eax, px+S_T0*4
-4:	cmpl $0, pp_tex1
+4:	cmpl $0, pp_smp1
 	je 5f
 	movl $tp1, %esi
 	movl pix_s, %eax
@@ -2306,8 +2346,8 @@ raster_tri:
 	movl tri_v+8, %edx
 	call slope
 
-	movl pp_tex0, %eax
-	orl pp_tex1, %eax
+	movl pp_smp0, %eax
+	orl pp_smp1, %eax
 	movl %eax, span_tex
 	call tp_prep_all
 
