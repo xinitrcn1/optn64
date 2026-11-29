@@ -44,8 +44,10 @@ timg_w:		.space 4
 rdp_half1:	.space 4		# texture rectangle s/t and ds/dt words
 rdp_half2:	.space 4
 pp_dirty:	.space 4		# pixel pipeline must be re-derived
-	.globl tmem_gen
-tmem_gen:	.space 4		# TMEM loads so far (raster.s's palette)
+	.globl tmem_gen, tlut_gen
+tmem_gen:	.space 4		# TMEM loads so far
+tlut_gen:	.space 4		# loads that may write TMEM's upper half
+					# (the TLUT: raster.s's decoded palette)
 	.globl fog_c, blend_c, timg_addr
 
 	.text
@@ -322,7 +324,11 @@ rc_loadblock:
 	andl $0xFFF, 4(%esp)		# dxt
 	movl 8(%esp), %ecx
 	movl T_TMEM(%ecx), %edi
-	xorl %ebx, %ebx			# word index
+	leal 8(%edi,%ebp,8), %eax	# into the upper half (+ a swap's slack)?
+	cmpl $0x800, %eax
+	jbe 1f
+	incl tlut_gen
+1:	xorl %ebx, %ebx			# word index
 	testl $3, %esi
 	jz .Llb_fast
 1:	cmpl %ebp, %ebx
@@ -379,6 +385,7 @@ rc_loadblock:
 # RG at tmem + 2i, BA at 0x800 + tmem + 2i; odd lines (by dxt per 64-bit
 # word of a half) are word-swapped.
 .Lblock32:
+	incl tlut_gen			# (B,A in the upper half)
 	movl (%esp), %eax
 	movl %eax, %esi			# source texel index = ult*w + uls
 	andl $0xFFF, %esi
@@ -459,7 +466,18 @@ rc_loadtile:
 	shll %cl, %eax
 	shrl $1, %eax
 	movl %eax, 4(%esp)
-	xorl %edi, %edi			# row number within the tile
+	cmpl $3, timg_size		# into the upper half? (32-bit: B,A are)
+	je 2f
+	movl (%esp), %eax		# end = tmem + (rows - 1) * line + bytes
+	decl %eax
+	imull T_LINE(%ebp), %eax
+	addl T_TMEM(%ebp), %eax
+	addl 4(%esp), %eax
+	addl $8, %eax			# (a swap's slack)
+	cmpl $0x800, %eax
+	jbe 3f
+2:	incl tlut_gen
+3:	xorl %edi, %edi			# row number within the tile
 1:	cmpl $0, (%esp)
 	je 9f
 	movl %ebx, %esi			# src = timg + (row*w + uls) << size >> 1
@@ -559,6 +577,7 @@ rc_loadtile:
 rc_loadtlut:
 	call *rk_tload
 	incl tmem_gen
+	incl tlut_gen
 	TILEPTR %edx
 	pushl %ebx
 	pushl %esi

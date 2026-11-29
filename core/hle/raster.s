@@ -778,7 +778,7 @@ tp_prep:
 	ret
 
 # The TLUT decoded (256 entries at 0x800 + i*8, RGBA16 or IA16 by pp_tlut)
-# into pal_tab, again only after a TMEM load (tmem_gen) or a mode change:
+# into pal_tab, again only after a TMEM load that may reach the TLUT (tlut_gen) or a mode change:
 # CI texels are then one 1 KiB table read instead of two TMEM bytes and
 # a read of the 256 KiB rgba16_lut.
 	.bss
@@ -792,7 +792,7 @@ pal_check:				# (keeps ecx, edx, esi, edi)
 	incl %eax
 	cmpl pal_mode, %eax
 	jne 1f
-	movl tmem_gen, %eax
+	movl tlut_gen, %eax
 	cmpl pal_gen, %eax
 	jne 1f
 	ret
@@ -802,7 +802,7 @@ pal_check:				# (keeps ecx, edx, esi, edi)
 	movl pp_tlut, %eax
 	incl %eax
 	movl %eax, pal_mode
-	movl tmem_gen, %eax
+	movl tlut_gen, %eax
 	movl %eax, pal_gen
 	xorl %ebx, %ebx
 2:	movl %ebx, %ecx
