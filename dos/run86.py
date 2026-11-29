@@ -6,7 +6,8 @@ powers off) or the timeout, as the manager socket's server: takes a
 screenshot every --shots seconds (VMDIR/screenshots/) and sends scancodes
 (--key 5:1c = Enter at 5 s; needs the local 'screenshot' / 'key' socket
 commands).  --done ends the run once FILE exists on the FAT image IMG
-(partition at 1 MiB; some boards' APM power-off leaves 86Box running).
+(IMG@@OFFSET, else the partition at 1 MiB; some boards' APM power-off
+leaves 86Box running).
 86Box (dos/86box.patch) gets O64_DEBUGCON=VMDIR/con.txt (guest port 0xE9
 console) and O64_EXITPORT=1 (a byte to port 0xEA ends it with that exit
 code, printed as guest=N); --regs appends the CPU state to con.txt every S
@@ -45,7 +46,8 @@ except socket.timeout:
 def done_now():
     if not done:
         return False
-    r = subprocess.run(['mdir', '-b', '-i', done[0] + '@@1048576', '::/' + done[1]],
+    img = done[0] if '@@' in done[0] else done[0] + '@@1048576'
+    r = subprocess.run(['mdir', '-b', '-i', img, '::/' + done[1]],
                        env=dict(os.environ, MTOOLS_SKIP_CHECK='1'),
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return r.returncode == 0

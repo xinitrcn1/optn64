@@ -11,7 +11,7 @@
 # ';'-separated, e.g. "BLASTER=A220 I5 D1 H5 T6").  Needs 86Box with
 # dos/86box.patch (screenshot / key / regs commands, the 0xE9 console and
 # 0xEA exit ports) at $BOX, ROMs at $ROMS.  The boot and ROM disks are
-# shared (dos/mkdisks.sh, $O64_CACHE); OUT keeps out.img (the run's disk),
+# shared (dos/mkdisks.sh, $O64_CACHE); OUT keeps boot.img (the run's disk),
 # vm/con.txt (the loader's console: messages, report, the core's fd 2),
 # and the result files.  $REGS: CPU state into con.txt every so many s.
 set -e
@@ -61,32 +61,23 @@ hdc = internal
 
 [Hard disks]
 hdd_01_parameters = 63, 16, 65, 0, ide
-hdd_01_fn = $C/boot.img
+hdd_01_fn = $abs/boot.img
 hdd_01_ide_channel = 0:0
-hdd_02_parameters = 63, 16, 1040, 0, ide
-hdd_02_fn = $C/roms.img
+hdd_02_parameters = 63, 16, 1000, 0, ide
+hdd_02_fn = $C/roms3.img
 hdd_02_ide_channel = 0:1
-hdd_03_parameters = 63, 16, 65, 0, ide
-hdd_03_fn = $abs/out.img
-hdd_03_ide_channel = 1:0
 
 ${CFG_EXTRA}
 CFG
 rm -rf $out/vm/screenshots
-# the machine's NVRAM from the cache (86Box saves it at the 0xEA exit; a
-# blank one stops the BIOS at a prompt: ESC every 4 s for a minute then)
-mkdir -p $out/vm/nvr
-[ -d $C/nvr-$m ] && cp $C/nvr-$m/* $out/vm/nvr/ 2>/dev/null || true
+# ESC every 4 s for a minute: a fresh VM's BIOS stops at an NVRAM prompt
+# (harmless once DOS runs)
 keys=""; for t in 4 8 12 16 20 24 28 32 36 40 44 48 52 56 60; do keys="$keys --key $t:01"; done
-[ -d $C/nvr-$m ] && keys=""
-python3 dos/run86.py $out/vm --timeout ${TIMEOUT:-3600} --shots ${SHOTS:-0} --regs ${REGS:-0} $keys --done $out/out.img:LOG.TXT || true
-if [ ! -d $C/nvr-$m ] && [ -s $out/vm/con.txt ]; then
-	mkdir -p $C/nvr-$m.new && cp $out/vm/nvr/* $C/nvr-$m.new/ && mv $C/nvr-$m.new $C/nvr-$m || true
-fi
+python3 dos/run86.py $out/vm --timeout ${TIMEOUT:-3600} --shots ${SHOTS:-0} --regs ${REGS:-0} $keys --done $out/boot.img@@32256:RUN/LOG.TXT || true
 export MTOOLS_SKIP_CHECK=1
 [ -s $out/vm/con.txt ] && tail -n ${CONLINES:-4} $out/vm/con.txt
 for f in RESULT.TXT TIMES.BIN FRAME.RAW LOG.TXT DUMP.BIN; do
-	mcopy -o -i $out/out.img@@1048576 ::/$f $out/$f 2>/dev/null || rm -f $out/$f
+	mcopy -o -i $out/boot.img@@32256 ::/RUN/$f $out/$f 2>/dev/null || rm -f $out/$f
 done
 python3 - $out <<'PY'
 import struct, sys, os
