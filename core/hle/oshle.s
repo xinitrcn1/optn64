@@ -34,7 +34,9 @@ hle_sigs:
 	.long 0x1000005b
 	.long 0
 	.globl hle_fn
-hle_fn:	.long 0, 0, hle_bzero, hle_bcopy	# by kind
+hle_fn:	.long 0, 0, hle_bzero, hle_bcopy, os_dispatch, os_yield	# by kind
+	.globl hle_cyc
+hle_cyc:	.long 8, 8, 8, 8, 100, 170	# cycles charged per kind
 	.text
 
 # hle_thunk(eax=routine) -- like the helper thunks: off the guest stack, at
@@ -206,6 +208,506 @@ hle_bcopy:
 	ret
 9:	xorl %eax, %eax
 	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+
+# ------------------------------------------------------------------ threads
+# libultra's __osDispatchThread and __osEnqueueAndYield, natively.  The
+# globals they use are taken from the guest code itself (see match_dispatch
+# / match_yield): the run queue, __osRunningThread, __OSGlobalIntMask, the
+# RCP interrupt-mask table, and in some SDKs a profiler hook / previous
+# thread variable.  OSThread: next 0, priority 4, queue 8, state 0x10 (u16),
+# fp 0x18, context 0x20: at..t9 (1..25), gp sp s8 ra (28..31) as u64, lo
+# 0x108, hi 0x110, sr 0x118, pc 0x11c, rcp 0x128, fpcsr 0x12c, f0..f30
+# (even, u64) from 0x130.  Status, EPC and FCR31 go through the COP0/COP1
+# helpers and the RCP mask through mem_w32, so their side effects are the
+# usual ones; the routine ends with op_eret (pc set) and the caller leaves
+# for the dispatcher.
+
+	.set C_SR, 0x118
+	.set C_PC, 0x11C
+	.set C_RCP, 0x128
+	.set C_FPCSR, 0x12C
+	.set C_FP, 0x130
+
+	.bss
+d_R:	.space 4		# &run queue head
+d_T:	.space 4		# &__osRunningThread
+d_M:	.space 4		# &__OSGlobalIntMask
+d_H:	.space 4		# &profiler hook (0: none)
+d_I:	.space 4		# __osRcpImTable
+y_P:	.space 4		# &previous-thread variable (0: none)
+m_R:	.space 4		# (a match in progress)
+m_T:	.space 4
+m_M:	.space 4
+m_H:	.space 4
+m_I:	.space 4
+m_P:	.space 4
+	.text
+
+	.section .rodata
+	# context offset of GPR n (0: not saved / restored)
+ctx_off:	.long 0, 0x20, 0x28, 0x30, 0x38, 0x40, 0x48, 0x50
+	.long 0x58, 0x60, 0x68, 0x70, 0x78, 0x80, 0x88, 0x90
+	.long 0x98, 0xA0, 0xA8, 0xB0, 0xB8, 0xC0, 0xC8, 0xD0
+	.long 0xD8, 0xE0, 0, 0, 0xE8, 0xF0, 0xF8, 0x100
+	.text
+
+# kseg0_ok(eax=guest pointer) -> CF clear if a word-aligned KSEG0 RDRAM
+# address (then the host address is the same)
+kseg0_ok:
+	testl $3, %eax
+	jnz 9f
+	leal -0x80000000(%eax), %ecx
+	cmpl $RDRAM_SIZE-0x200, %ecx
+	jae 9f
+	clc
+	ret
+9:	stc
+	ret
+
+# pair(edx=lui word, ecx=addiu/lw/sw word) -> eax = hi << 16 + sext(lo)
+pair:
+	movl %edx, %eax
+	shll $16, %eax
+	movswl %cx, %ecx
+	addl %ecx, %eax
+	ret
+
+# find_pair(esi=code, ebx=index, edx=addiu opcode prefix, ecx=lui prefix)
+# -> eax = constant from the nearest addiu (with that prefix) at or before
+# word ebx and its lui before it (up to 6 back); CF set if none
+find_pair:
+	pushl %edi
+	movl $11, %edi			# the addiu: up to 10 back
+1:	decl %edi
+	jz 9f
+	movl (%esi,%ebx,4), %eax
+	shrl $16, %eax
+	cmpl %edx, %eax
+	je 2f
+	decl %ebx
+	jmp 1b
+2:	pushl (%esi,%ebx,4)		# the addiu; now its lui, up to 6 before
+	movl $7, %edi
+3:	decl %ebx
+	decl %edi
+	jz 8f
+	movl (%esi,%ebx,4), %eax
+	shrl $16, %eax
+	cmpl %ecx, %eax
+	jne 3b
+	movl (%esi,%ebx,4), %edx
+	popl %ecx
+	call pair
+	popl %edi
+	clc
+	ret
+8:	addl $4, %esp
+9:	popl %edi
+	stc
+	ret
+
+# match_dispatch(eax=entry) -> CF clear and d_* set if __osDispatchThread
+	.globl match_dispatch
+match_dispatch:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	movl %eax, %esi
+	call kseg0_ok
+	jc 9f
+	movl (%esi), %eax		# lui a0, R ; jal __osPopThread ; addiu a0, a0, R
+	shrl $16, %eax
+	cmpl $0x3C04, %eax
+	jne 9f
+	movl 8(%esi), %eax
+	shrl $16, %eax
+	cmpl $0x2484, %eax
+	jne 9f
+	movl (%esi), %edx
+	movl 8(%esi), %ecx
+	call pair
+	movl %eax, m_R
+	movl 12(%esi), %eax		# lui at, T ; sw v0, T(at)
+	shrl $16, %eax
+	cmpl $0x3C01, %eax
+	jne 9f
+	movl 16(%esi), %eax
+	shrl $16, %eax
+	cmpl $0xAC22, %eax
+	jne 9f
+	movl 12(%esi), %edx
+	movl 16(%esi), %ecx
+	call pair
+	movl %eax, m_T
+	cmpl $0x24080004, 20(%esi)	# state = OS_STATE_RUNNING
+	jne 9f
+	cmpl $0xA4480010, 24(%esi)
+	jne 9f
+	movl $7, %ebx			# andi t0, t0, 0xff00: the mask load before it
+1:	cmpl $0x3108FF00, (%esi,%ebx,4)
+	je 2f
+	incl %ebx
+	cmpl $40, %ebx
+	jb 1b
+	jmp 9f
+2:	movl %ebx, %edi
+	movl $0x2508, %edx
+	movl $0x3C08, %ecx
+	call find_pair
+	jc 9f
+	movl %eax, m_M
+	movl $0, d_H			# a profiler hook (jalr t0) before it?
+	movl $7, %ebx
+3:	cmpl %edi, %ebx
+	jae 5f
+	cmpl $0x0100F809, (%esi,%ebx,4)
+	je 4f
+	incl %ebx
+	jmp 3b
+4:	decl %ebx			# its pointer: the lui/addiu t0 before it
+	movl $0x2508, %edx
+	movl $0x3C08, %ecx
+	call find_pair
+	jc 9f
+	movl %eax, m_H
+5:	movl %edi, %ebx			# the RCP mask table: addu k1, k1, k0
+6:	cmpl $0x037AD821, (%esi,%ebx,4)
+	je 7f
+	incl %ebx
+	cmpl $170, %ebx
+	jb 6b
+	jmp 9f
+7:	decl %ebx
+	movl $0x275A, %edx
+	movl $0x3C1A, %ecx
+	call find_pair
+	jc 9f
+	movl %eax, m_I
+	xorl %ebx, %ebx			# and an eret
+8:	cmpl $0x42000018, (%esi,%ebx,4)
+	je 10f
+	incl %ebx
+	cmpl $180, %ebx
+	jb 8b
+9:	stc
+	jmp 11f
+10:	movl m_R, %eax			# matched: commit (a partial match leaves
+	movl %eax, d_R			# the globals of earlier hooks alone)
+	movl m_T, %eax
+	movl %eax, d_T
+	movl m_M, %eax
+	movl %eax, d_M
+	movl m_H, %eax
+	movl %eax, d_H
+	movl m_I, %eax
+	movl %eax, d_I
+	clc
+11:	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+
+# match_yield(eax=entry) -> CF clear if __osEnqueueAndYield (and its
+# __osDispatchThread matched: d_* set, y_P)
+	.globl match_yield
+match_yield:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	movl %eax, %esi
+	call kseg0_ok
+	jc 9f
+	movl (%esi), %eax		# lui a1, T ; lw a1, T(a1)
+	shrl $16, %eax
+	cmpl $0x3C05, %eax
+	jne 9f
+	movl 4(%esi), %eax
+	shrl $16, %eax
+	cmpl $0x8CA5, %eax
+	jne 9f
+	movl (%esi), %edx
+	movl 4(%esi), %ecx
+	call pair
+	movl %eax, %edi			# T
+	movl $0, m_P			# lui at, P ; sw a1, P(at)?
+	movl 8(%esi), %eax
+	shrl $16, %eax
+	cmpl $0x3C01, %eax
+	jne 1f
+	movl 12(%esi), %eax
+	shrl $16, %eax
+	cmpl $0xAC25, %eax
+	jne 1f
+	movl 8(%esi), %edx
+	movl 12(%esi), %ecx
+	call pair
+	movl %eax, m_P
+1:	xorl %ebx, %ebx			# mfc0 t0, Status ; ori t0, t0, 2
+2:	cmpl $0x40086000, (%esi,%ebx,4)
+	je 3f
+	incl %ebx
+	cmpl $6, %ebx
+	jb 2b
+	jmp 9f
+3:	movl $40, %ebx			# j __osDispatchThread near the end
+4:	movl (%esi,%ebx,4), %eax
+	movl %eax, %edx
+	shrl $26, %edx
+	cmpl $2, %edx
+	je 5f
+	incl %ebx
+	cmpl $90, %ebx
+	jb 4b
+	jmp 9f
+5:	andl $0x03FFFFFF, %eax
+	shll $2, %eax
+	movl %esi, %edx
+	andl $0xF0000000, %edx
+	orl %edx, %eax
+	call match_dispatch
+	jc 9f
+	cmpl d_T, %edi
+	jne 9f
+	movl m_P, %eax
+	movl %eax, y_P
+	clc
+	jmp 10f
+9:	stc
+10:	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+
+# os_dispatch -- native __osDispatchThread (eax = 1 done, 0 declined)
+	.globl os_dispatch
+os_dispatch:
+	pushl %ebx
+	call disp_check
+	jc 9f
+	call disp_core
+	movl $1, %eax
+	popl %ebx
+	ret
+9:	xorl %eax, %eax
+	popl %ebx
+	ret
+
+# disp_check -> CF set if the native dispatch must not run (a profiler
+# hook set, a queue head that is not plain RDRAM)
+disp_check:
+	movl d_H, %eax
+	testl %eax, %eax
+	jz 1f
+	cmpl $0, (%eax)
+	jne 9f
+1:	movl d_R, %eax
+	call kseg0_ok
+	jc 9f
+	movl d_R, %eax
+	movl (%eax), %eax
+	call kseg0_ok
+	jc 9f
+	movl d_T, %eax
+	call kseg0_ok
+	jc 9f
+	movl d_M, %eax
+	call kseg0_ok
+	ret
+9:	stc
+	ret
+
+# disp_core -- pop the run queue and run its head (keeps esi, edi)
+disp_core:
+	pushl %esi
+	movl d_R, %ecx			# __osPopThread
+	movl (%ecx), %ebx
+	movl (%ebx), %eax
+	movl %eax, (%ecx)
+	movl d_T, %ecx			# __osRunningThread = t; state = RUNNING
+	movl %ebx, (%ecx)
+	movw $4, 0x12(%ebx)		# (u16 at 0x10: host halfword at ^2)
+	movl C_SR(%ebx), %eax		# Status: the thread's, interrupt mask merged
+	movl d_M, %ecx
+	movl (%ecx), %edx
+	andl $0xFF00, %edx
+	movl %eax, %ecx
+	andl $0xFF00, %ecx
+	andl %edx, %ecx
+	andl $0xFFFF00FF, %eax
+	orl %ecx, %eax
+	movl %eax, gpr+27*8
+	movl $0x409B6000, %eax		# mtc0 k1, Status
+	xorl %edx, %edx
+	call op_mtc0
+	movl $1, %esi			# GPRs (64-bit: high word first in RDRAM)
+1:	movl ctx_off(,%esi,4), %ecx
+	testl %ecx, %ecx
+	jz 2f
+	movl 4(%ebx,%ecx), %eax
+	movl (%ebx,%ecx), %edx
+	movl %eax, gpr(,%esi,8)
+	movl %edx, gpr+4(,%esi,8)
+	movl %eax, gpr_tag(,%esi,4)
+2:	incl %esi
+	cmpl $32, %esi
+	jb 1b
+	movl 0x10C(%ebx), %eax		# lo, hi
+	movl %eax, r_lo
+	movl 0x108(%ebx), %eax
+	movl %eax, r_lo+4
+	movl 0x114(%ebx), %eax
+	movl %eax, r_hi
+	movl 0x110(%ebx), %eax
+	movl %eax, r_hi+4
+	movl C_PC(%ebx), %eax		# EPC
+	movl %eax, gpr+27*8
+	movl $0x409B7000, %eax		# mtc0 k1, EPC
+	xorl %edx, %edx
+	call op_mtc0
+	cmpl $0, 0x18(%ebx)		# the FPU, if the thread uses it
+	je 4f
+	movl C_FPCSR(%ebx), %eax
+	movl %eax, gpr+27*8
+	movl $0x44DBF800, %eax		# ctc1 k1, FCR31
+	xorl %edx, %edx
+	call op_ctc1
+	xorl %esi, %esi
+3:	movl %esi, %eax			# ldc1 f(2i): 64-bit view per FR
+	movl $1, %edx
+	call fpr_addr
+	movl C_FP+4(%ebx,%esi,4), %edx
+	movl %edx, (%eax)
+	movl C_FP(%ebx,%esi,4), %edx
+	movl %edx, 4(%eax)
+	addl $2, %esi
+	cmpl $32, %esi
+	jb 3b
+4:	movl C_RCP(%ebx), %eax		# RCP mask: table[rcp & (mask >> 16)]
+	movl d_M, %ecx
+	movl (%ecx), %edx
+	shrl $16, %edx
+	andl %edx, %eax
+	addl %eax, %eax
+	addl d_I, %eax
+	xorl $2, %eax
+	movzwl (%eax), %edx
+	movl %edx, gpr+27*8		# (k0 / k1 as the guest code leaves them)
+	movl $0xA430000C, gpr+26*8
+	movl $0xA430000C, %eax
+	xorl %ecx, %ecx
+	call mem_w32
+	movl $0x42000018, %eax		# eret
+	xorl %edx, %edx
+	call op_eret
+	popl %esi
+	ret
+
+# os_yield -- native __osEnqueueAndYield(a0 = queue or 0): save the running
+# thread's callee-saved context, enqueue it, dispatch
+	.globl os_yield
+os_yield:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	call disp_check
+	jc 9f
+	movl d_T, %eax			# a1 = running thread
+	movl (%eax), %ebx
+	movl %ebx, %eax
+	call kseg0_ok
+	jc 9f
+	movl gpr+4*8, %edi		# a0 = queue (0: none)
+	testl %edi, %edi
+	jz 1f
+	movl %edi, %eax
+	call kseg0_ok
+	jc 9f
+	movl (%edi), %eax
+	call kseg0_ok
+	jc 9f
+1:	movl y_P, %eax			# (SDKs with a previous-thread variable)
+	testl %eax, %eax
+	jz 2f
+	movl %ebx, (%eax)
+2:	movl cop0+12*4, %eax		# sr = Status | EXL
+	orl $2, %eax
+	movl %eax, C_SR(%ebx)
+	movl $16, %esi			# s0..s7, gp, sp, s8, ra (64-bit, GETHI)
+3:	cmpl $24, %esi
+	jne 4f
+	movl $28, %esi
+4:	movl ctx_off(,%esi,4), %ecx
+	movl gpr(,%esi,8), %eax
+	movl %eax, 4(%ebx,%ecx)
+	movl %eax, %edx
+	sarl $31, %edx
+	cmpl gpr_tag(,%esi,4), %eax
+	jne 5f
+	movl gpr+4(,%esi,8), %edx
+5:	movl %edx, (%ebx,%ecx)
+	incl %esi
+	cmpl $32, %esi
+	jb 3b
+	movl gpr+31*8, %eax		# pc = ra
+	movl %eax, C_PC(%ebx)
+	cmpl $0, 0x18(%ebx)		# FPU: fpcsr, f20..f30
+	je 7f
+	movl fcr31, %eax
+	movl %eax, C_FPCSR(%ebx)
+	movl $20, %esi
+6:	movl %esi, %eax
+	movl $1, %edx
+	call fpr_addr
+	movl 4(%eax), %edx
+	movl %edx, C_FP(%ebx,%esi,4)
+	movl (%eax), %edx
+	movl %edx, C_FP+4(%ebx,%esi,4)
+	addl $2, %esi
+	cmpl $32, %esi
+	jb 6b
+7:	movl C_SR(%ebx), %eax		# interrupt mask bits merged into sr
+	movl %eax, %edx
+	andl $0xFF00, %edx
+	jz 8f
+	movl d_M, %ecx
+	movl (%ecx), %ecx
+	notl %ecx
+	andl $0xFF00, %ecx
+	orl %ecx, %edx
+	andl $0xFFFF00FF, %eax
+	orl %edx, %eax
+	movl %eax, C_SR(%ebx)
+8:	movl mi_regs+12, %eax		# rcp = MI mask (+ masked-off saved bits)
+	testl %eax, %eax
+	jz 10f
+	movl d_M, %ecx
+	movl (%ecx), %ecx
+	shrl $16, %ecx
+	notl %ecx
+	andl $0x3F, %ecx
+	andl C_RCP(%ebx), %ecx
+	orl %ecx, %eax
+10:	movl %eax, C_RCP(%ebx)
+	testl %edi, %edi		# __osEnqueueThread(a0, a1)
+	jz 13f
+	movl 4(%ebx), %edx		# priority
+	movl %edi, %esi			# t9 = queue
+11:	movl (%esi), %eax		# t8 = *t9
+	cmpl %edx, 4(%eax)		# t8->priority < ours: insert before it
+	jl 12f
+	movl %eax, %esi
+	jmp 11b
+12:	movl %eax, (%ebx)
+	movl %ebx, (%esi)
+	movl %edi, 8(%ebx)
+13:	call disp_core
+	movl $1, %eax
+	jmp 14f
+9:	xorl %eax, %eax
+14:	popl %edi
 	popl %esi
 	popl %ebx
 	ret

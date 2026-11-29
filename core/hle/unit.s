@@ -349,13 +349,26 @@ emit_block:
 	HZERO
 	movl $0, c_cu1
 	call opt_block_start
-	cmpl $0, hook_kind		# a hooked function's entry: native code
+	cmpl $0, opt_fb			# a hooked function's entry: native code
+	jne 1f
+	pushl hook_kind
+	pushl unit_epc
+	cmpl unit_epc, %esi		# (the unit's entry: hle_probe decided)
+	je 3f
+	movl %esi, unit_epc		# any other leader: a known routine here?
+	movl $0, hook_kind
+	call hle_match
+3:	movl hook_kind, %eax
+	movl %eax, blk_hook
+	popl unit_epc
+	popl hook_kind
+	cmpl $0, blk_hook
 	je 1f
-	cmpl $0, opt_fb
-	jne 1f
-	cmpl unit_epc, %esi
-	jne 1f
-	call hle_emit			# -> eax: rel32 of "declined", or 0
+	pushl hook_kind
+	movl blk_hook, %eax
+	movl %eax, hook_kind
+	call hle_emit
+	popl hook_kind			# -> eax: rel32 of "declined", or 0
 	testl %eax, %eax
 	jnz 2f
 	addl $4, %esi
@@ -549,6 +562,7 @@ block_prescan:
 	.bss
 	.globl hook_kind, unit_epc
 hook_kind:	.space 4		# 0 none, 1 return at once
+blk_hook:	.space 4		# the hook of the block being compiled
 unit_epc:	.space 4		# the unit's entry
 hp_cache:	.space 4
 	.ifdef DEBUG
@@ -704,7 +718,9 @@ tmp_mask:	.long TEMPS
 # hle_emit -- the hooked entry (cache written back): charge a token 8
 # cycles and return through the jr $ra path
 hle_emit:
-	movl $8, c_n
+	movl hook_kind, %eax
+	movl hle_cyc(,%eax,4), %eax
+	movl %eax, c_n
 	call opt_flush
 	cmpl $1, hook_kind
 	jne 1f
@@ -717,9 +733,17 @@ hle_emit:
 	movl hle_fn(,%eax,4), %eax
 	call opt_hle_call		# -> eax = rel32 of its "declined" jz
 	pushl %eax
-	movl $31, %eax
+	cmpl $4, hook_kind
+	jae 2f
+	movl $31, %eax			# a leaf routine: return
 	xorl %edx, %edx
 	call opt_jr
+	popl %eax
+	ret
+2:	movl c_n, %edx			# thread switch: the helper set pc
+	movl %edx, fv+K_CYC*4
+	movl $tpl_X_JX, %eax
+	call emit_tpl
 	popl %eax
 	ret
 
@@ -756,7 +780,28 @@ hle_match:
 4:	movl 4(%esi), %ecx		# next entry
 	leal 8(%esi,%ecx,4), %esi
 	jmp 1b
-9:	popl %edi
+9:	cmpl $0, hook_kind		# thread switching, by its shape
+	jne 12f
+	movl unit_epc, %eax
+	.ifdef NO_HDISP
+	jmp 10f
+	.endif
+	call match_dispatch
+	jc 10f
+	movl $4, hook_kind
+	jmp 11f
+10:	movl unit_epc, %eax
+	.ifdef NO_HYIELD
+	jmp 12f
+	.endif
+	call match_yield
+	jc 12f
+	movl $5, hook_kind
+11:
+	.ifdef DEBUG
+	incl st_hle
+	.endif
+12:	popl %edi
 	popl %esi
 	ret
 
