@@ -58,6 +58,12 @@ audio_out:
 	addl $4, %edi
 	decl %ecx
 	jnz 3b
+	.ifdef DOS
+	movl $au_out, %eax		# the DOS sound card (core/dos/snd.s)
+	movl %ebx, %edx
+	movl au_rate_msg, %ecx
+	call snd_play
+	.endif
 	movl $MSG_AUDIO, %eax
 	movl $au_out, %edx
 	movl %ebx, %ecx

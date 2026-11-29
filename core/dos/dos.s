@@ -18,4 +18,4 @@ o64_call:
 # dos_init -- called once from _start before emulation (drivers hook in here)
 	.globl dos_init
 dos_init:
-	ret
+	jmp snd_init
