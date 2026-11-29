@@ -1285,6 +1285,13 @@ try_fbranch:
 	testl %eax, %eax
 	jz .Lfb_no
 	movl %eax, br_cc
+	cmpl $32, br_a			# bc1: not if the delay slot sets the
+	jne 15f				# condition (c.cond / ctc1); CU1 check now
+	movl 4(%esi), %eax
+	call writes_fcc
+	jnc .Lfb_no
+	call cu1_check
+15:
 	leal 8(%esi), %eax		# not-taken target inside the unit
 	call lead_find
 	testl %eax, %eax
@@ -1422,6 +1429,28 @@ br_uses:
 	btsl %ecx, %eax
 	movl br_b, %ecx
 	btsl %ecx, %eax
+	ret
+
+# writes_fcc(eax=insn) -> CF set if it cannot change FCR31 (not c.cond,
+# ctc1, or anything else in COP1 beyond the arithmetic and moves)
+writes_fcc:
+	movl %eax, %ecx
+	shrl $26, %ecx
+	cmpl $0x11, %ecx
+	jne 8f
+	movl %eax, %ecx
+	shrl $21, %ecx
+	andl $31, %ecx
+	cmpl $6, %ecx			# ctc1
+	je 9f
+	cmpl $16, %ecx
+	jb 8f
+	andl $63, %eax			# c.cond
+	cmpl $0x30, %eax
+	jae 9f
+8:	stc
+	ret
+9:	clc
 	ret
 
 # fb_delay -- the delay slot of the branch at esi

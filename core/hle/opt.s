@@ -1661,6 +1661,8 @@ fp_direct:
 	.ifndef FPC_NOOP
 	cmpl $16, o_rs
 	je .Lfpop
+	cmpl $20, o_rs			# cvt.s.w
+	je .Lfpcvtsw
 	.endif
 	.endif
 	cmpl $4, o_rs
@@ -2179,6 +2181,7 @@ ld_dest:
 
 # cu1_check -- before the block's first COP1-class instruction: Status.CU1
 # clear raises Coprocessor Unusable (cold path; libultra's lazy FPU save)
+	.globl cu1_check
 cu1_check:
 	cmpl $0, c_cu1
 	jne 9f
@@ -2688,7 +2691,23 @@ br_b:		.space 4
 # br_a / br_b set
 	.globl br_kind_of
 br_kind_of:
-	movl %eax, %edx
+	movl %eax, %edx			# bc1f / bc1t (+ likely): the FCR31 condition
+	andl $0xFFE20000, %edx
+	cmpl $0x45000000, %edx
+	jne 8f
+	.ifndef FPC_NOBC
+	movl $32, br_a			# (operand "32": the condition bit)
+	movl $0, br_b
+	testl $0x00010000, %eax
+	movl $4, %eax			# bc1f: taken if clear (je); bc1t: jne
+	jz 7f
+	movl $5, %eax
+7:	ret
+	.else
+	xorl %eax, %eax
+	ret
+	.endif
+8:	movl %eax, %edx
 	shrl $21, %edx
 	andl $31, %edx
 	movl %edx, br_a
@@ -2726,7 +2745,17 @@ br_cc_rim:	.long 0xC, 0xD			# jl jge
 # x86 condition in br_cc (the swap keeps beq/bne valid); eax = 0, or 1
 # (nothing emitted) if both are constants
 br_cmp:
-	pushl %ebx
+	cmpl $32, br_a			# bc1: testl $0x800000, fcr31
+	jne 1f
+	movl $0xF7, xo
+	movl $0, xr
+	movl $fcr31, xa
+	call E_RA
+	movl $0x00800000, %eax
+	OD
+	xorl %eax, %eax
+	ret
+1:	pushl %ebx
 	movl br_a, %eax
 	call g_src
 	movl %ecx, o_akind
@@ -3959,7 +3988,19 @@ fpo_mem:	.long 0, 4, 1, 6			# D8 /n: the same with m32
 	movl c_insn, %edi
 	andl $63, %edi
 	cmpl $3, %edi
-	ja .Lno
+	jbe 5f
+	cmpl $7, %edi			# sqrt abs mov neg
+	jbe .Lfpun
+	cmpl $0x0C, %edi		# round trunc ceil floor .w
+	jb .Lno
+	cmpl $0x0F, %edi
+	jbe .Lfpcvtw
+	cmpl $0x24, %edi		# cvt.w
+	je .Lfpcvtw
+	cmpl $0x30, %edi		# c.cond
+	jae .Lfpcmp
+	jmp .Lno
+5:
 	call cu1_check
 	call fp_begin
 	call fp_room
@@ -4512,3 +4553,259 @@ fud_pair:				# each read register's pair partner too
 	andl $0x55555555, %ecx
 	orl %ecx, %eax
 	ret
+
+# ------------------------------------------------------------------ more FPU
+# fs_top -> eax = 0: fs's own slot is the top now (it dies here), 1: a copy
+# (or a load) was pushed.  Uses o_flive, o_rd (fs), fv FS / FT.
+fs_top:
+	movl fv+K_FS*4, %eax
+	call fp_find
+	testl %eax, %eax
+	js 2f
+	movl o_rd, %ecx			# dies here: its slot
+	btl %ecx, o_flive
+	jc 1f
+	call fp_totop
+	xorl %eax, %eax
+	ret
+1:	movl fpn, %ecx			# live on: fld %st(i)
+	subl %eax, %ecx
+	decl %ecx
+	leal 0xD9C0(%ecx), %eax
+	call fp_x
+	movl $1, %eax
+	ret
+2:	movl fv+K_FS*4, %eax		# a remembered load: flds off(base)
+	call lz_find
+	testl %eax, %eax
+	js 3f
+	pushl %eax
+	call lz_opnd
+	movl $0xD9, xo
+	movl $0, xr
+	call E_RM
+	popl %eax
+	movl o_rd, %ecx
+	btl %ecx, o_flive
+	jc 4f
+	call lz_remove
+4:	movl $1, %eax
+	ret
+3:	movl $0xD9, xo			# flds FS
+	movl $0, xr
+	movl fv+K_FS*4, %eax
+	movl %eax, xa
+	call E_RA
+	movl $1, %eax
+	ret
+
+# fd_result(eax = fs_top's answer) -- the top is fd's new value
+fd_result:
+	testl %eax, %eax
+	jnz 1f
+	movl fpn, %ecx			# fs's slot becomes fd
+	decl %ecx
+	movl fv+K_FD*4, %eax
+	call fp_kill
+	movl fpn, %ecx
+	decl %ecx
+	movl fv+K_FD*4, %eax
+	movl %eax, fpa(,%ecx,4)
+	movl o_sa, %eax
+	movl %eax, fpnum(,%ecx,4)
+	movl $1, fpd(,%ecx,4)
+	jmp 2f
+1:	movl o_sa, %eax
+	movl %eax, o_fnum
+	movl fv+K_FD*4, %eax
+	call fp_push
+2:	movl fv+K_FD*4, %eax
+	jmp lz_forget
+
+# fp_pre -- the common start of a single-precision operation
+fp_pre:
+	call cu1_check
+	call fp_begin
+	call fp_room
+	movl c_pc, %eax
+	call flive_at
+	movl %eax, o_flive
+	ret
+
+# .Lfpun -- sqrt.s / abs.s / mov.s / neg.s fd, fs
+	.section .rodata
+fpun_op:	.long 0xD9FA, 0xD9E1, 0, 0xD9E0	# fsqrt fabs - fchs
+	.text
+.Lfpun:
+	call fp_pre
+	call fs_top
+	pushl %eax
+	movl fpun_op-16(,%edi,4), %eax
+	testl %eax, %eax
+	jz 1f
+	call fp_x
+1:	popl %eax
+	call fd_result
+	jmp .Lyes
+
+# .Lfpcvtsw -- cvt.s.w fd, fs: fildl from the integer's memory
+.Lfpcvtsw:
+	movl c_insn, %eax
+	andl $63, %eax
+	cmpl $0x20, %eax
+	jne .Lno
+	call fp_pre
+	movl fv+K_FS*4, %eax		# a float of fs on the stack: its bits first
+	call fp_store_entry
+	movl fv+K_FS*4, %eax
+	call lz_find
+	testl %eax, %eax
+	js 1f
+	call lz_opnd			# fildl off(base)
+	movl $0xDB, xo
+	movl $0, xr
+	call E_RM
+	jmp 2f
+1:	movl $0xDB, xo			# fildl FS
+	movl $0, xr
+	movl fv+K_FS*4, %eax
+	movl %eax, xa
+	call E_RA
+2:	movl $1, %eax
+	call fd_result
+	jmp .Lyes
+
+# .Lfpcvtw -- round/trunc/ceil/floor/cvt.w.s fd, fs: fistpl FD (fd now holds
+# an integer: no cached float of it)
+	.section .rodata
+fpcw_tab:	.long fpu_cw_near, fpu_cw_trunc, fpu_cw_ceil, fpu_cw_floor
+	.text
+.Lfpcvtw:
+	call fp_pre
+	call fs_top
+	testl %eax, %eax		# fs's own slot: fistp pops it
+	jnz 1f
+	decl fpn
+	jmp 2f
+1:
+2:	cmpl $0x24, %edi		# fixed rounding: fldcw around
+	je 3f
+	movl $0xD9, xo
+	movl $5, xr
+	movl fpcw_tab-0x30(,%edi,4), %eax
+	movl %eax, xa
+	call E_RA
+3:	movl $0xDB, xo			# fistpl FD
+	movl $3, xr
+	movl fv+K_FD*4, %eax
+	movl %eax, xa
+	call E_RA
+	cmpl $0x24, %edi
+	je 4f
+	movl $0xD9, xo			# fldcw fpu_cw_s
+	movl $5, xr
+	movl $fpu_cw_s, xa
+	call E_RA
+4:	movl fv+K_FD*4, %eax		# older floats of fd: stale
+	movl $-1, %ecx
+	call fp_kill
+	movl fv+K_FD*4, %eax
+	call lz_forget
+	jmp .Lyes
+
+# .Lfpcmp -- c.cond.s fs, ft: fucomip, then FCR31 bit 23 like FCOND
+.Lfpcmp:
+	call fp_pre
+	movl o_rd, %eax			# (fs's value stays: a copy to compare)
+	pushl o_flive
+	btsl %eax, o_flive
+	call fs_top
+	popl o_flive
+	movl fv+K_FT*4, %eax
+	call fp_find
+	testl %eax, %eax
+	js 1f
+	movl fpn, %ecx			# ft in a slot: fucomip %st(i) (pops the copy)
+	subl %eax, %ecx			# (one deeper: the copy)
+	leal 0xDFE8(%ecx), %eax
+	call fp_x
+	jmp 5f
+1:	movl fv+K_FT*4, %eax		# else ft pushed: fxch, fucomip st(1), fstp
+	call lz_find
+	testl %eax, %eax
+	js 2f
+	call lz_opnd
+	movl $0xD9, xo
+	movl $0, xr
+	call E_RM
+	jmp 3f
+2:	movl $0xD9, xo
+	movl $0, xr
+	movl fv+K_FT*4, %eax
+	movl %eax, xa
+	call E_RA
+3:	movl $0xD9C9, %eax		# fxch %st(1): fs copy on top
+	call fp_x
+	movl $0xDFE9, %eax		# fucomip %st(1)
+	call fp_x
+	movl $0xDDD8, %eax		# fstp %st(0)
+	call fp_x
+5:	movl %edi, %eax			# FCOND (c & 7), with %dl as scratch
+	andl $7, %eax
+	jmp *fcond_tab(,%eax,4)
+	.section .rodata
+fcond_tab:	.long 10f, 11f, 12f, 13f, 14f, 15f, 16f, 17f
+	.text
+10:	movl $0x31, xo			# false: xorl %eax, %eax
+	movl $EAX, xr
+	movl $EAX, xm
+	call E_RR
+	jmp 20f
+11:	movl $0x0F9A, %eax		# un: setp
+	jmp 18f
+12:	movl $0x0F94, %eax		# eq: sete + setnp
+	jmp 19f
+13:	movl $0x0F94, %eax		# ueq: sete
+	jmp 18f
+14:	movl $0x0F92, %eax		# olt: setb + setnp
+	jmp 19f
+15:	movl $0x0F92, %eax		# ult: setb
+	jmp 18f
+16:	movl $0x0F96, %eax		# ole: setbe + setnp
+	jmp 19f
+17:	movl $0x0F96, %eax		# ule: setbe
+18:	movl %eax, xo			# setcc %al ; movzbl %al, %eax
+	movl $0, xr
+	movl $EAX, xm
+	call E_RR
+	jmp 21f
+19:	movl %eax, xo			# setcc %al ; setnp %dl ; andb %dl, %al
+	movl $0, xr
+	movl $EAX, xm
+	call E_RR
+	movl $0x0F9B, xo
+	movl $EDX, xm
+	call E_RR
+	movl $0x20, xo
+	movl $EDX, xr
+	movl $EAX, xm
+	call E_RR
+21:	movl $0x0FB6, xo
+	movl $EAX, xr
+	movl $EAX, xm
+	call E_RR
+20:	movl $0xC1, xo			# shll $23, %eax
+	movl $4, xr
+	movl $EAX, xm
+	call E_RR
+	movl $23, %eax
+	OB
+	movl $4, xr			# andl $~0x800000, fcr31
+	movl $fcr31, xa
+	movl $~0x00800000, xi
+	call E_AI
+	movl $0x09, xo			# orl %eax, fcr31
+	movl $EAX, xr
+	movl $fcr31, xa
+	call E_RA
+	jmp .Lyes
