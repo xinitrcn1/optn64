@@ -27,6 +27,29 @@ isv_out:	.space 0x10000
 	.endif
 	.text
 
+# Cartridge writes (n64-systemtest tests/cart_memory/write.rs): the PI
+# keeps the first written word; the next read from the cartridge returns
+# it instead of ROM data, and it decays after a short while (between ~40
+# and ~330 CPU cycles on hardware).  STATUS.IOBUSY is set meanwhile.
+	.set CL_DECAY, 150
+	.bss
+cl_val:		.space 4
+cl_on:		.space 4
+cl_until:	.space 4
+	.text
+	.globl cart_latch_live
+cart_latch_live:			# -> ZF clear while the latch holds
+	cmpl $0, cl_on
+	je 1f
+	movl cyc_lo, %eax
+	subl cl_until, %eax
+	js 2f
+	movl $0, cl_on
+1:	xorl %eax, %eax			# ZF set
+	ret
+2:	orl $1, %eax			# ZF clear
+	ret
+
 # bus_r32(eax = physical) -> eax (the word containing it)
 	.globl bus_r32, bus_w32
 bus_r32:
@@ -69,7 +92,14 @@ bus_r32:
 	jb .Lr_isv
 1:
 	.endif
-	subl $0x10000000, %eax
+	pushl %eax			# a pending cartridge write answers first
+	call cart_latch_live
+	popl %eax
+	jz 2f
+	movl $0, cl_on
+	movl cl_val, %eax
+	ret
+2:	subl $0x10000000, %eax
 	cmpl rom_size, %eax
 	jae .Lr_zero
 	movl rom(%eax), %eax
@@ -122,6 +152,22 @@ bus_w32:
 	movl %edx, pifram(%eax)
 	jmp pif_written			# (rcp.s: the PIF reacts to command bytes)
 .Lw_cart:
+	cmpl $0x10000000, %eax		# domain 1 (ROM space): the PI latches
+	jb 2f				# the first write until it is read back
+	cmpl $0x1FC00000, %eax		# or decays
+	jae 2f
+	pushl %eax
+	pushl %edx
+	call cart_latch_live
+	popl %edx
+	popl %eax
+	jnz 2f
+	movl %edx, cl_val
+	movl $1, cl_on
+	movl cyc_lo, %ecx
+	addl $CL_DECAY, %ecx
+	movl %ecx, cl_until
+2:
 	.ifdef DEBUG
 	cmpl $0x13FF0014, %eax		# ISViewer length: print the buffer
 	je isv_print

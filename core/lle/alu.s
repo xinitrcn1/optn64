@@ -84,17 +84,24 @@ set_rd:
 	SETG %ecx
 	ret
 
-s_jr:	F_RS %eax
-	movl gpr(,%eax,8), %eax
+s_jr:	F_RS %ecx
+	movl gpr(,%ecx,8), %eax
+	movl gpr+4(,%ecx,8), %edx
 	jmp jump_to
-s_jalr:	F_RS %eax
-	movl gpr(,%eax,8), %eax		# read before rd may overwrite rs
-	pushl %eax
-	movl cur_pc, %eax
-	addl $8, %eax
-	call set_rd32
+s_jalr:	F_RS %ecx
+	pushl gpr+4(,%ecx,8)		# read before rd may overwrite rs
+	pushl gpr(,%ecx,8)
+	call link64			# link: after this jump's delay slot
+	call set_rd
 	popl %eax
+	popl %edx
 	jmp jump_to
+# link64 -> edx:eax = pc + 4 (64-bit)
+link64:	movl pc, %eax
+	movl pc_hi, %edx
+	addl $4, %eax
+	adcl $0, %edx
+	ret
 
 s_syscall:
 	movl $EXC_SYS, %eax
@@ -210,13 +217,18 @@ dsar:	F_RT %edx
 	F_RT %edi
 	.endm
 
-s_mult:
-	CHARGE 4
-	pushl %esi
+s_mult:					# rs (64-bit) times rt sign-extended from
+	CHARGE 4			# bit 34; the low 64 bits of the product
+	pushl %esi			# split into HI/LO (n64-systemtest MULT)
 	pushl %edi
-	RSRT
-	movl gpr(,%esi,8), %eax
-	imull gpr(,%edi,8)
+	call ld_ab			# (rs is used whole, rt as 35 bits)
+	movl m_b+4, %eax
+	shll $29, %eax
+	sarl $29, %eax
+	movl %eax, m_b+4
+	call mul64u
+	movl m_p, %eax
+	movl m_p+4, %edx
 	jmp set_hilo32
 s_multu:
 	CHARGE 4
@@ -703,9 +715,7 @@ r_bgezall:
 link_ra:
 	F_RS %ecx
 	pushl gpr+4(,%ecx,8)
-	movl cur_pc, %eax
-	addl $8, %eax
-	cltd
+	call link64
 	movl %eax, gpr+31*8
 	movl %edx, gpr+31*8+4
 	popl %eax
@@ -757,13 +767,15 @@ eq_rs_imm:
 # branch_taken: npc = cur_pc + 4 + (imm << 2); the next instruction is the
 # delay slot.  branch_skip (likely, not taken): the delay slot is skipped.
 	.globl branch_taken, branch_skip, jump_to
-branch_taken:
-	F_IMM %eax
-	shll $2, %eax
-	addl cur_pc, %eax
-	addl $4, %eax
-jump_to:
+branch_taken:				# pc + (imm << 2), 64-bit: pc is the
+	F_IMM %eax			# next fetch, which in a jump's delay
+	shll $2, %eax			# slot is the jump target (n64-systemtest
+	cltd				# "Within delay slot of J")
+	addl pc, %eax
+	adcl pc_hi, %edx
+jump_to:				# npc = edx:eax
 	movl %eax, npc
+	movl %edx, npc_hi
 	movl $1, ds_next
 	.ifdef DEBUG
 	movl trace_ring+65536*4, %ecx	# record the target
@@ -773,11 +785,17 @@ jump_to:
 	movl %ecx, trace_ring+65536*4
 	.endif
 	ret
-branch_skip:
+branch_skip:				# a likely branch not taken: the skipped
+	addl $1, cyc_lo			# delay slot still takes its cycle
+	adcl $0, cyc_hi
 	movl npc, %eax
+	movl npc_hi, %edx
 	movl %eax, pc
+	movl %edx, pc_hi
 	addl $4, %eax
+	adcl $0, %edx
 	movl %eax, npc
+	movl %edx, npc_hi
 	ret
 not_taken:
 	movl $1, ds_next
@@ -787,14 +805,12 @@ not_taken:
 op_j:	movl %ebx, %eax
 	andl $0x03FFFFFF, %eax
 	shll $2, %eax
-	movl cur_pc, %edx		# region of the delay slot
-	addl $4, %edx
+	movl pc, %edx			# region of the delay slot (64-bit)
 	andl $0xF0000000, %edx
 	orl %edx, %eax
+	movl pc_hi, %edx
 	jmp jump_to
-op_jal:	movl cur_pc, %eax
-	addl $8, %eax
-	cltd
+op_jal:	call link64			# (pc+4: right even in a delay slot)
 	movl %eax, gpr+31*8
 	movl %edx, gpr+31*8+4
 	jmp op_j

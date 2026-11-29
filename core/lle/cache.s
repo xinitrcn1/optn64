@@ -30,6 +30,8 @@ ic_data:	.space IC_LINES*32	# words in guest order, native endianness
 dc_tag:		.space DC_LINES*4
 dc_flags:	.space DC_LINES*4
 dc_data:	.space DC_LINES*16
+	.globl ic_missed, ic_flags
+ic_missed:	.space 4		# set by an I-cache miss
 	.text
 
 	.macro CHARGE n
@@ -52,7 +54,8 @@ ic_fetch:
 	jz 1f
 	cmpl %ecx, ic_tag(,%esi,4)
 	je 2f
-1:	pushl %eax			# miss: fill the line
+1:	movl $1, ic_missed		# miss: fill the line
+	pushl %eax
 	pushl %edx
 	movl %esi, %eax
 	call ic_fill
@@ -108,7 +111,10 @@ dc_line:
 	cmpl %ecx, dc_tag(,%esi,4)
 	je 9f
 	call dc_writeback		# victim
-1:	pushl %edx			# fill
+1:	pushl %eax			# a line fill (and any write-back) stalls
+	call fetch_stall		# the pipeline
+	popl %eax
+	pushl %edx			# fill
 	pushl %edi
 	pushl %ebx
 	movl %ecx, dc_tag(,%esi,4)
@@ -127,7 +133,10 @@ dc_line:
 	addl $4, %edi
 	decl %ebx
 	jnz 2b
+	call wb_drain
 	CHARGE DC_MISS
+	call rdram_refresh
+
 	popl %ebx
 	popl %edi
 	popl %edx
@@ -144,8 +153,7 @@ dc_writeback:
 	pushl %ecx
 	pushl %edi
 	pushl %ebx
-	andl $~2, dc_flags(,%esi,4)
-	movl dc_tag(,%esi,4), %edx
+	movl dc_tag(,%esi,4), %edx	# (dirty stays set: hardware keeps it)
 	shll $12, %edx
 	movl %esi, %eax			# + index bits 11:4 of the line
 	shll $4, %eax
@@ -406,8 +414,11 @@ cache_op:
 	cmpl $6, %eax
 	je .Li_hwb			# Hit Write Back
 	jmp .Lc_done
-.Li_inv:
+.Li_inv:				# also takes the address's physical tag
 	andl $~1, ic_flags(,%edx,4)
+	movl %edi, %eax
+	shrl $12, %eax
+	movl %eax, ic_tag(,%edx,4)
 	jmp .Lc_done
 .Li_ltag:
 	movl ic_tag(,%edx,4), %eax
@@ -494,9 +505,14 @@ i_hit:	testl $1, ic_flags(,%edx,4)
 	cmpl $6, %eax
 	je .Ld_hwb
 	jmp .Lc_done
-.Ld_wbinv:
+.Ld_wbinv:				# invalidations clear valid only; the
+	testl $1, dc_flags(,%esi,4)	# dirty bit survives; a valid line
+	jz .Lc_done			# takes the address's physical tag
 	call dc_writeback
-	andl $~3, dc_flags(,%esi,4)
+	andl $~1, dc_flags(,%esi,4)
+	movl %edi, %eax
+	shrl $12, %eax
+	movl %eax, dc_tag(,%esi,4)
 	jmp .Lc_done
 .Ld_ltag:
 	movl dc_tag(,%esi,4), %eax
@@ -514,38 +530,40 @@ i_hit:	testl $1, ic_flags(,%edx,4)
 	shrl $8, %ecx
 	andl $0x000FFFFF, %ecx
 	movl %ecx, dc_tag(,%esi,4)
-	shrl $6, %eax
-	andl $3, %eax
-	cmpl $3, %eax
-	sete %al
-	movzbl %al, %eax
-	movl %eax, dc_flags(,%esi,4)
+	testl $0x80, %eax		# PState 1x: valid (Clean and Dirty act
+	jnz 3f				# alike; the dirty bit is unchanged)
+	andl $~1, dc_flags(,%esi,4)	# 0x: invalid
 	jmp .Lc_done
-.Ld_cde:				# the line becomes paddr's, valid and dirty
-	movl dc_tag(,%esi,4), %eax	# (a different dirty line is written
-	movl %edi, %ecx			#  back first)
-	shrl $12, %ecx
-	cmpl %ecx, %eax
-	je 1f
-	call dc_writeback
-1:	movl %ecx, dc_tag(,%esi,4)
-	movl $3, dc_flags(,%esi,4)
+3:	orl $1, dc_flags(,%esi,4)
+	jmp .Lc_done
+.Ld_cde:				# Create Dirty Exclusive, as measured: a
+	movl dc_tag(,%esi,4), %eax	# line already holding paddr is left
+	movl %edi, %ecx			# alone; otherwise a dirty victim is
+	shrl $12, %ecx			# written back and the line takes paddr,
+	cmpl %ecx, %eax			# valid but (sic) not dirty
+	jne 1f
+	testl $1, dc_flags(,%esi,4)
+	jnz .Lc_done
+1:	call dc_writeback
+	movl %ecx, dc_tag(,%esi,4)
+	movl $1, dc_flags(,%esi,4)
 	jmp .Lc_done
 .Ld_hinv:
 	call d_hit
 	jne .Lc_done
-	andl $~3, dc_flags(,%esi,4)
+	andl $~1, dc_flags(,%esi,4)
 	jmp .Lc_done
 .Ld_hwbinv:
 	call d_hit
 	jne .Lc_done
 	call dc_writeback
-	andl $~3, dc_flags(,%esi,4)
+	andl $~1, dc_flags(,%esi,4)
 	jmp .Lc_done
-.Ld_hwb:
+.Ld_hwb:				# Hit Write Back leaves the line clean
 	call d_hit
 	jne .Lc_done
 	call dc_writeback
+	andl $~2, dc_flags(,%esi,4)
 	jmp .Lc_done
 d_hit:	testl $1, dc_flags(,%esi,4)
 	jz 1f
