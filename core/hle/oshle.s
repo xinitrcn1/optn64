@@ -306,6 +306,26 @@ hle_sigs:
 	.long 0x14200007, 0x00000000, 0x0300c825, 0x8f180000, 0x8f0e0004
 	.long 0x01cf082a, 0x1020fffb, 0x00000000, 0x8f380000, 0xacb80000
 	.long 0xaf250000, 0x03e00008, 0xaca40008
+	# IDO's 64-bit helpers (OoT / Smash): __ull_rem (__ll_rem the same
+	# words), __ull_div, __ll_div, __ll_mul (the shifts: unit.s inline)
+	.long 25, 15
+	.long 0xafa40000, 0xafa50004, 0xafa60008, 0xafa7000c, 0xdfaf0008
+	.long 0xdfae0000, 0x01cf001f, 0x15e00002, 0x00000000, 0x0007000d
+	.long 0x00001010, 0x0002183c, 0x0003183f, 0x03e00008, 0x0002103f
+	.long 26, 15
+	.long 0xafa40000, 0xafa50004, 0xafa60008, 0xafa7000c, 0xdfaf0008
+	.long 0xdfae0000, 0x01cf001f, 0x15e00002, 0x00000000, 0x0007000d
+	.long 0x00001012, 0x0002183c, 0x0003183f, 0x03e00008, 0x0002103f
+	.long 27, 23
+	.long 0xafa40000, 0xafa50004, 0xafa60008, 0xafa7000c, 0xdfaf0008
+	.long 0xdfae0000, 0x01cf001e, 0x00000000, 0x15e00002, 0x00000000
+	.long 0x0007000d, 0x6401ffff, 0x15e10005, 0x64010001, 0x00010ffc
+	.long 0x15c10002, 0x00000000, 0x0006000d, 0x00001012, 0x0002183c
+	.long 0x0003183f, 0x03e00008, 0x0002103f
+	.long 28, 12
+	.long 0xafa40000, 0xafa50004, 0xafa60008, 0xafa7000c, 0xdfaf0008
+	.long 0xdfae0000, 0x01cf001d, 0x00001012, 0x0002183c, 0x0003183f
+	.long 0x03e00008, 0x0002103f
 	.long 0x80000016	# strcmp (Paper Mario's libc), masked
 	.long 13	# words
 	.long 0x90860000, 0x24840000, 0x90a20000, 0x30c300ff, 0x304200ff
@@ -318,16 +338,19 @@ hle_fn:	.long 0, 0, hle_bzero, hle_bcopy, os_dispatch, os_yield, hle_yay0, os_ex
 	.long hle_setintmask, hle_rotatef, hle_normalize, hle_identf
 	.long hle_sinf_a, hle_cosf_a, hle_sinf_b, hle_cosf_b
 	.long hle_bytecopy, hle_strcmp, hle_memcpy, hle_enqueue
+	.long hle_ullrem, hle_ulldiv, hle_lldiv, hle_llmul
 	.globl hle_cyc
 hle_cyc:	.long 8, 8, 8, 8, 100, 170, 8, 110	# cycles charged per kind
 	.long 14, 70, 70, 300, 180, 40, 260, 40, 20
 	.long 63, 67, 63, 71			# (sinf / cosf adjust per path)
 	.long 9, 11, 6, 12			# (copies / strcmp: + per byte; enqueue + 6 per step)
+	.long 14, 14, 18, 12			# (__ll_div: 21 when b = -1)
 	.globl hle_host
 hle_host:	.long 0, 0, 40, 60, 500, 700, 40, 450	# host instructions a call costs
 	.long 12, 50, 50, 220, 140, 60, 120, 40, 20
 	.long 50, 50, 50, 50
 	.long 60, 40, 50, 30
+	.long 120, 120, 140, 50
 	.globl hle_epc_kinds
 hle_epc_kinds:	.long (1 << 9) | (1 << 10) | (1 << 13)	# store hle_epc, may return 2
 					# (estimates; for the profile ratio)
@@ -637,6 +660,176 @@ hle_memcpy:
 	popl %esi
 	popl %ebx
 	ret
+
+# IDO's __ull_rem / __ull_div / __ll_div / __ll_mul (a0:a1 op a2:a3): the
+# guest's own steps through the core's helpers -- the four stores at sp,
+# t6 = a0:a1 and t7 = a2:a3 as its ld leaves them, the ddivu / ddiv /
+# dmultu helper (HI / LO as the guest's), then v0 / v1 from mfhi / mflo by
+# dsll32 + dsra32 as the 64-bit shifts leave them (unit.s, opt.s SHX).  A
+# zero divisor and MIN / -1 (the guest's break) are declined.
+hle_ullrem:
+	pushl $0x01cf001f		# ddivu t6, t7 ; mfhi
+	pushl $r_hi
+	pushl $14			# (hle_cyc)
+	jmp ll_go
+hle_ulldiv:
+	pushl $0x01cf001f		# ddivu ; mflo
+	pushl $r_lo
+	pushl $14
+	jmp ll_go
+hle_lldiv:
+	pushl $0x01cf001e		# ddiv ; mflo
+	pushl $r_lo
+	pushl $18
+	jmp ll_go
+hle_llmul:
+	pushl $0x01cf001d		# dmultu ; mflo
+	pushl $r_lo
+	pushl $12
+ll_go:
+	movl gpr+29*8, %eax		# sw a0..a3, 0..12(sp)
+	movl $16, %ecx
+	call rd_range
+	jc 9f
+	movl 8(%esp), %ecx		# a divide: by zero is the guest's
+	xorl %edx, %edx			# (cycles beyond hle_cyc)
+	cmpl $0x01cf001d, %ecx
+	je 2f
+	movl gpr+6*8, %edx
+	orl gpr+7*8, %edx
+	jz 9f
+	xorl %edx, %edx
+	cmpl $0x01cf001e, %ecx		# __ll_div: b = -1 takes 3 more, and
+	jne 2f				# MIN / -1 is the guest's
+	cmpl $-1, gpr+6*8
+	jne 2f
+	cmpl $-1, gpr+7*8
+	jne 2f
+	cmpl $0x80000000, gpr+4*8
+	jne 1f
+	cmpl $0, gpr+5*8
+	je 9f
+1:	movl $3, %edx
+2:
+	.ifdef INL_EDGE			# (verification: as VERIFY_FIT)
+	movl (%esp), %ecx
+	addl %edx, %ecx
+	cmpl cyc_left, %ecx
+	jl 6f
+	movl (%esp), %ecx
+	addl %ecx, cyc_left
+	jmp 9f
+6:
+	.endif
+	subl %edx, cyc_left
+	movl gpr+4*8, %edx		# the stores
+	movl %edx, rdram(%eax)
+	movl gpr+5*8, %edx
+	movl %edx, rdram+4(%eax)
+	movl gpr+6*8, %edx
+	movl %edx, rdram+8(%eax)
+	movl gpr+7*8, %edx
+	movl %edx, rdram+12(%eax)
+	movl gpr+5*8, %eax		# ld t6, 0(sp): {a1, a0, tag a1}
+	movl %eax, gpr+14*8
+	movl %eax, gpr_tag+14*4
+	movl gpr+4*8, %eax
+	movl %eax, gpr+14*8+4
+	movl gpr+7*8, %eax		# ld t7, 8(sp)
+	movl %eax, gpr+15*8
+	movl %eax, gpr_tag+15*4
+	movl gpr+6*8, %eax
+	movl %eax, gpr+15*8+4
+	movl 8(%esp), %eax		# the helper
+	xorl %edx, %edx
+	cmpl $0x01cf001f, %eax
+	jne 3f
+	call op_ddivu
+	jmp 5f
+3:	cmpl $0x01cf001e, %eax
+	jne 4f
+	call op_ddiv
+	jmp 5f
+4:	call op_dmultu
+5:	movl 4(%esp), %ecx		# mfhi / mflo, dsll32 / dsra32:
+	movl (%ecx), %eax		# v0 = {hi, hi, tag lo}, v1 = {lo, lo, 0}
+	movl 4(%ecx), %edx
+	movl %edx, gpr+2*8
+	movl %edx, gpr+2*8+4
+	movl %eax, gpr_tag+2*4
+	movl %eax, gpr+3*8
+	movl %eax, gpr+3*8+4
+	movl $0, gpr_tag+3*4
+	addl $12, %esp
+	movl $1, %eax
+	ret
+9:	addl $12, %esp
+	xorl %eax, %eax
+	ret
+
+	.ifdef LLTEST
+# ll_selftest -- (debugging) the 64-bit natives on fixed operands, printed
+	.data
+ll_vec:	.long 0x00000001, 0x23456789, 0x00000000, 0x00001234	# a hi lo, b hi lo
+	.long 0xFFFFFFFF, 0xFFFFFF00, 0x00000000, 0x00000007
+	.long 0x80000000, 0x00000000, 0xFFFFFFFF, 0xFFFFFFFF
+	.long 0x12345678, 0x9ABCDEF0, 0xFFFFFFFF, 0xFFFFFFFD
+	.long 0x00000000, 0x00000005, 0x00000000, 0x00000000
+	.long 0
+ll_fns:	.long hle_ullrem, hle_ulldiv, hle_lldiv, hle_llmul, 0
+ll_ssp:	.space 4
+ll_done: .long 0
+	.text
+	.globl ll_selftest
+ll_selftest:
+	cmpl $0, ll_done
+	jne 9f
+	movl $1, ll_done
+	pushal
+	movl gpr+29*8, %eax
+	movl %eax, ll_ssp
+	movl $0x80300000, gpr+29*8
+	movl $ll_vec, %esi
+1:	cmpl $0, (%esi)
+	jne 2f
+	cmpl $0, 4(%esi)
+	jne 2f
+	cmpl $0, 12(%esi)
+	je 8f
+2:	movl $ll_fns, %edi
+3:	movl (%edi), %ebx
+	testl %ebx, %ebx
+	jz 7f
+	movl (%esi), %eax
+	movl %eax, gpr+4*8
+	movl 4(%esi), %eax
+	movl %eax, gpr+5*8
+	movl 8(%esi), %eax
+	movl %eax, gpr+6*8
+	movl 12(%esi), %eax
+	movl %eax, gpr+7*8
+	movl $0x55555555, gpr+2*8
+	movl $0x55555555, gpr+3*8
+	movl $1000000, cyc_left
+	call *%ebx
+	DMSG "lltest "
+	DHEX %eax
+	DMSG " "
+	DHEX gpr+2*8
+	DMSG " "
+	DHEX gpr+3*8
+	DMSG " cyc "
+	DHEX cyc_left
+	DNL
+	addl $4, %edi
+	jmp 3b
+7:	addl $16, %esi
+	jmp 1b
+8:	movl ll_ssp, %eax
+	movl %eax, gpr+29*8
+	popal
+9:	ret
+	.endif
 
 # rd4(eax=guest address) -> CF clear and eax = phys of an aligned RDRAM word
 rd4:

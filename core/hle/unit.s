@@ -1200,9 +1200,14 @@ inl_match:
 # kind of another native that can be called from the call site (a leaf
 # returning to ra, no thread switch, no entry needed), or 0; inl_cyc, range
 	.section .rodata
-inl_hkinds:	.long (1 << 2) | (1 << 3) | (1 << 11) | (1 << 12) | (1 << 14) | (1 << 15) | (1 << 16) | (15 << 17) | (15 << 21)
+inl_hkinds:	.long (1 << 2) | (1 << 3) | (1 << 11) | (1 << 12) | (1 << 14) | (1 << 15) | (1 << 16) | (15 << 17) | (255 << 21)
 	.text
 inl_hook:
+	.ifdef LLTEST
+	pushl %eax
+	call ll_selftest
+	popl %eax
+	.endif
 	.ifdef NO_INL_HOOK
 	xorl %eax, %eax
 	ret
@@ -1341,7 +1346,17 @@ try_inline:
 	je 6f
 	movl $2, %eax
 	call opt_inl_def
-	cmpl $6, inl_kind		# (v1: the 64-bit shifts)
+	movl inl_kind, %eax		# IDO's 64-bit natives: v1, t6, t7 too
+	subl $0x100+25, %eax
+	cmpl $3, %eax
+	ja 16f
+	movl $3, %eax
+	call opt_inl_def
+	movl $14, %eax
+	call opt_inl_def
+	movl $15, %eax
+	call opt_inl_def
+16:	cmpl $6, inl_kind		# (v1: the 64-bit shifts)
 	jae 6f
 	cmpl $3, inl_kind
 	jb 6f
