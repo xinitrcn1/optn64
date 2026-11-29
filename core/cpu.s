@@ -97,6 +97,9 @@ c_op:		.space 4		# &op_tab[id]
 c_epc:		.space 4
 c_end:		.space 4		# first address past the block's page
 c_cu1:		.space 4		# block already checked Status.CU1
+	.globl c_host, c_blk
+c_host:		.space 4		# fast-path host instructions in the block so far
+c_blk:		.space 4		# vaddr of the block being compiled
 
 	.balign 4096
 	.globl blk_tab, page_code
@@ -397,9 +400,11 @@ emit_tpl:
 	pushl %edi
 	pushl %ebp
 	movl %eax, %esi
+	movzwl 4(%esi), %eax		# fast-path host instructions
+	addl %eax, c_host
 	movzwl (%esi), %ecx		# bytes
 	movzwl 2(%esi), %ebx		# patches
-	addl $4, %esi
+	addl $8, %esi
 	movl jit_ptr, %edi
 	movl %edi, %ebp			# ebp = template start in the cache
 	rep movsb
@@ -429,8 +434,16 @@ emit_tpl:
 	subl %edi, %eax
 	movl %eax, (%edi)
 	jmp 5f
-6:	movl fv(,%eax,4), %eax		# hole: value + A
-	cmpl $1, %ecx
+6:
+	.ifdef PROFILE
+	cmpl $K_PROFC, %eax		# profile counter of this exit
+	jne 61f
+	call prof_new
+	jmp 62f
+61:
+	.endif
+	movl fv(,%eax,4), %eax		# hole: value + A
+62:	cmpl $1, %ecx
 	je 3f
 	addl %eax, (%edi)
 	jmp 5f
@@ -782,6 +795,8 @@ rec_block:
 	addl $0x1000, %eax
 	movl %eax, c_end
 	movl $0, c_n
+	movl $0, c_host
+	movl %esi, c_blk
 	movl $0, c_cu1
 	movl %esi, %eax
 
@@ -1095,5 +1110,63 @@ trace_pc:
 	andl $0xFFFF, %edx
 	movl %edx, trace_pos
 1:	popl %edx
+	ret
+	.endif
+
+	.ifdef PROFILE
+# Profile builds: every block exit owns a record {count, block vaddr, guest
+# instructions, fast-path host instructions, plog index of the guest words}
+# (32 bytes); the exit template increments count.  tools/jitprof.py reads
+# prof.bin / plog.bin from a --state-at dump.
+	.set PROF_MAX, 1 << 20
+	.set PLOG_MAX, 1 << 22
+	.bss
+	.balign 32
+	.globl prof_tab, prof_n, plog, plog_n
+prof_tab:	.space PROF_MAX*32
+prof_dummy:	.space 32
+prof_n:		.space 4
+plog_n:		.space 4
+plog:		.space PLOG_MAX*4
+	.text
+# prof_new() -> eax = &count of a new record (keeps every other register)
+prof_new:
+	pushl %ecx
+	pushl %edx
+	pushl %esi
+	pushl %edi
+	movl $prof_dummy, %edx
+	movl prof_n, %eax
+	cmpl $PROF_MAX, %eax
+	jae 9f
+	incl prof_n
+	shll $5, %eax
+	leal prof_tab(%eax), %edx
+	movl $0, (%edx)
+	movl c_blk, %esi
+	movl %esi, 4(%edx)
+	movl fv+K_CYC*4, %ecx
+	movl %ecx, 8(%edx)
+	movl c_host, %eax
+	movl %eax, 12(%edx)
+	movl $-1, 16(%edx)
+	cmpl $4096, %ecx		# implausible path length: no words
+	ja 9f
+	leal -0x80000000(%esi), %eax	# guest words: KSEG0 RDRAM only
+	cmpl $0x00800000, %eax
+	jae 9f
+	movl plog_n, %edi
+	leal (%edi,%ecx), %eax
+	cmpl $PLOG_MAX, %eax
+	ja 9f
+	movl %eax, plog_n
+	movl %edi, 16(%edx)
+	leal plog(,%edi,4), %edi
+	rep movsl
+9:	movl %edx, %eax
+	popl %edi
+	popl %esi
+	popl %edx
+	popl %ecx
 	ret
 	.endif

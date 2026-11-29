@@ -264,7 +264,9 @@ emit_block:
 	pushl %esi
 	movl %eax, cur
 	movl lead(,%eax,4), %esi	# pc
+	movl %esi, c_blk
 	movl $0, c_n
+	movl $0, c_host
 	movl $0, c_cu1
 .Leb:
 	movl cur, %ebx
@@ -321,11 +323,19 @@ emit_block:
 	movl %esi, br_pc
 	movl fv+K_TARGET*4, %eax
 	movl %eax, br_tgt
-	cmpl $0x1000FFFF, c_insn	# "b ." with a nop: idle
+	cmpl $0, 4(%esi)		# "b ." / "j ." with a nop: idle
 	jne 6f
-	cmpl $0, 4(%esi)
+	cmpl $0x1000FFFF, c_insn
+	je 15f
+	cmpl $OK_J, br_kind
 	jne 6f
-	movl %esi, fv+K_PC*4
+	cmpl %esi, br_tgt
+	jne 6f
+	movl c_insn, %eax
+	shrl $26, %eax
+	cmpl $2, %eax			# J, not JAL
+	jne 6f
+15:	movl %esi, fv+K_PC*4
 	movl $tpl_X_IDLE, %eax
 	call emit_tpl
 	addl $8, %esi
@@ -370,8 +380,10 @@ emit_block:
 	movl $tpl_U_JR, %eax
 	call emit_tpl
 	jmp 12f
-11:	movl br_tgt, %eax		# taken / jump
+11:	pushl c_host			# both exits share the path so far
+	movl br_tgt, %eax		# taken / jump
 	call emit_to
+	popl c_host
 	movl br_kind, %eax
 	cmpl $OK_J, %eax
 	je 12f

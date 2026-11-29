@@ -5,6 +5,10 @@
 #   make clean
 
 DEBUG?=		0
+PROFILE?=	0
+.if ${PROFILE} != 0
+DEBUG=		1
+.endif
 AS=		as --32 -march=i686
 LD=		ld.lld
 CC=		cc
@@ -24,6 +28,11 @@ ASFLAGS+=	--defsym DEBUG=1 -g
 CFLAGS+=	-DOPTN64_DEBUG -g -O1
 CORE_SRCS+=	debug.s replay.s
 EXTRA=		${B}/optn64-gfxreplay
+.if ${PROFILE} != 0
+B=		build/prof
+ASFLAGS+=	--defsym PROFILE=1
+GENAS=		--defsym PROFILE=1
+.endif
 .else
 B=		build/release
 CFLAGS+=	-O2 -DNDEBUG
@@ -42,7 +51,7 @@ ${GEN}/layout.h ${GEN}/layout.inc: tools/layout.def tools/genlayout.py
 
 ${GEN}/rec_gen.s ${GEN}/rec_kinds.inc: tools/mips.spec tools/genrec.py
 	@mkdir -p ${GEN}
-	${PYTHON} tools/genrec.py tools/mips.spec ${GEN} ${AS}
+	${PYTHON} tools/genrec.py tools/mips.spec ${GEN} ${AS} ${GENAS}
 
 ${B}/core/rec_gen.o: ${GEN}/rec_gen.s ${CORE_INCS}
 	@mkdir -p ${B}/core

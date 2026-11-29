@@ -63,6 +63,13 @@
 # Tables: primary special regimm cop0 cop0co cop1 bc1 cop1S cop1D cop1W cop1L
 
 %prelude
+	# profile builds: count executions of this exit (tools/jitprof.py)
+	.macro PROF
+	.ifdef PROFILE
+	incl PROFC
+	.endif
+	.endm
+
 	# leave compiled code: spill $sp/$fp, back to the dispatcher
 	.macro EXIT
 	movl %esp, gpr+29*8
@@ -163,12 +170,14 @@
 
 # ---------------------------------------------------------------- block exits (single blocks)
 tpl X_NEXT			# continue at ARG0
+	PROF
 	movl $ARG0, pc
 	subl $CYC, cyc_left
 	EXIT
 end
 
 tpl X_BRANCH			# taken -> TARGET, else ARG0
+	PROF
 	subl $CYC, cyc_left
 	cmpb $0, bflag
 	je 1f
@@ -181,6 +190,7 @@ end
 tpl X_LIKELY			# not taken: skip delay slot, exit to ARG0
 	cmpb $0, bflag
 	jne 1f
+	PROF
 	movl $ARG0, pc
 	subl $CYC, cyc_left
 	EXIT
@@ -188,12 +198,14 @@ tpl X_LIKELY			# not taken: skip delay slot, exit to ARG0
 end
 
 tpl X_JUMP
+	PROF
 	movl $TARGET, pc
 	subl $CYC, cyc_left
 	EXIT
 end
 
 tpl X_JR
+	PROF
 	movl btarget, %eax
 	movl %eax, pc
 	subl $CYC, cyc_left
@@ -201,6 +213,7 @@ tpl X_JR
 end
 
 tpl X_JX			# helper set pc
+	PROF
 	subl $CYC, cyc_left
 	EXIT
 end
@@ -223,6 +236,7 @@ end
 # A unit is one discovered function; its blocks jump to each other directly.
 
 tpl U_GOTO			# successor in this unit: charge, continue or yield
+	PROF
 	subl $CYC, cyc_left
 	jle 1f
 	jmp J0
@@ -236,6 +250,7 @@ tpl U_IFNOT			# not taken (bflag == 0) -> J0
 end
 
 tpl U_FAR			# constant target outside the unit (ARG0), ARG1 = &blk_tab[phys]
+	PROF
 	subl $CYC, cyc_left
 	jle 1f
 	movl ARG1, %ecx
@@ -249,12 +264,14 @@ tpl U_FAR			# constant target outside the unit (ARG0), ARG1 = &blk_tab[phys]
 end
 
 tpl U_SLOW			# constant target not in RDRAM/KSEG0: dispatcher
+	PROF
 	subl $CYC, cyc_left
 	movl $ARG0, pc
 	EXIT
 end
 
 tpl U_JR			# register target (btarget): inline lookup
+	PROF
 	subl $CYC, cyc_left
 	movl btarget, %eax
 	jle 1f

@@ -267,11 +267,25 @@ dbg_dump_state:
 	movl $trace_ring, %edx
 	movl $65536*4+4, %ecx
 	call dbg_blob
+	.ifdef PROFILE
+	movl $n_prof, %eax
+	movl $prof_tab, %edx
+	movl prof_n, %ecx
+	shll $5, %ecx
+	call dbg_blob
+	movl $n_plog, %eax
+	movl $plog, %edx
+	movl plog_n, %ecx
+	shll $2, %ecx
+	call dbg_blob
+	.endif
 	ret
 	.section .rodata
 n_rdram: .asciz "rdram.bin"
 n_cpu:	.asciz "cpu.bin"
 n_spmem: .asciz "spmem.bin"
 n_trace: .asciz "trace.bin"
+n_prof:	.asciz "prof.bin"
+n_plog:	.asciz "plog.bin"
 	.text
 	.endif
