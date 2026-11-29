@@ -21,11 +21,15 @@ CFLAGS=		-std=c23 -Wall -Wextra -Wpedantic ${SDL_CFLAGS}
 ASFLAGS=
 CORE_LDFLAGS=	-m elf_i386_fbsd -static --no-pie -z noexecstack -T core/common/core.ld
 
-COMMON_SRCS=	main.s plat.s link.s rom.s boot.s mem.s rcp.s cpu.s codetrack.s ops.s flash.s eeprom.s ai.s
-HLE_SRCS=	unit.s opt.s rsp.s rdp.s raster.s gfx.s audio.s jpeg.s
+# core/common: host glue only (platform, shim link, ROM intake, audio out);
+# every emulation piece is a core's own.
+COMMON_SRCS=	main.s plat.s link.s rom.s ai.s
+HLE_EMU=	cpu.s codetrack.s ops.s mem.s rcp.s boot.s flash.s eeprom.s
+HLE_SRCS=	${HLE_EMU} unit.s opt.s rsp.s rdp.s raster.s gfx.s audio.s jpeg.s
 LLE_SRCS=	rsp.s
-# until the LLE RDP exists the LLE core draws DP command lists with the HLE one
-LLE_BORROW=	rdp.s raster.s
+# until the LLE core has its own, it borrows the HLE core's CPU, memory map,
+# RCP registers, boot and save chips, and draws DP lists with the HLE RDP
+LLE_BORROW=	${HLE_EMU} rdp.s raster.s
 
 .if ${DEBUG} != 0
 B=		build/debug

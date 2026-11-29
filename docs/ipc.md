@@ -55,4 +55,4 @@ The core never touches files. The shim reads
 at start and sends them as `L` / `E`. The core sends them back after every
 FlashRAM erase/program or EEPROM block write, and the shim writes them
 atomically (`.tmp` + `rename`). EEPROM size (4 or 16 Kbit) comes from a
-small game-code table in `core/common/eeprom.s`.
+small game-code table in `core/hle/eeprom.s`.
