@@ -29,6 +29,11 @@
 
 	.set KSEG0,		0x80000000
 	.set RDRAM_SIZE,	0x00800000
+	.ifndef FPC			# x87 value cache: off unless FPC=1.  It is
+	.set NO_FPC, 1			# bit-identical on the corpus, but does not pay
+	.endif				# before FPR liveness, and values kept on the
+					# stack have the x87 exponent range (a single
+					# underflow would round later than per-op stores)
 	.ifndef OPTMASK			# debugging: classes to compile here
 	.set OPTMASK, 0xFF		# 1 rr 2 imm 4 lui 8 slt 16 shift 32 load 64 store 128 nop-ops
 	.endif
@@ -2495,6 +2500,24 @@ opt_goto_:
 	movl %eax, o_fmask
 	call opt_flush_local
 	movl $-2, o_fmask
+	.ifndef EXACT_TIME		# forward edge: charge only, no slice check
+	cmpl cur, %ebx			# (backward edges and unit exits still check)
+	jbe 2f
+	call prof_begin
+	call charge
+	cmpl $0, opt_fb
+	jne 3f
+	movl cur, %eax
+	incl %eax
+	cmpl %eax, %ebx
+	je 4f				# the next block: fall through
+3:	movl %ebx, %eax
+	call jmp_label
+4:	xorl %eax, %eax
+	call prof_end
+	jmp 9f
+2:
+	.endif
 	cmpl $0, opt_fb			# (a fallback copy is not followed by its next)
 	jne 1f
 	movl cur, %eax			# next block: fall through
@@ -2711,6 +2734,14 @@ opt_brcode_:
 	movl %ebx, ob_npc
 	call prof_begin
 	call charge
+	.ifndef EXACT_TIME		# both targets forward: no slice check
+	movl cur, %eax
+	cmpl %eax, ob_t
+	jbe 5f
+	cmpl %eax, ob_n
+	ja 6f
+5:
+	.endif
 	movl $0xE, %eax			# jle cold: compare there and exit
 	call jcc32
 	pushl %eax
@@ -2729,7 +2760,7 @@ opt_brcode_:
 	call exit_pc
 	call cold_off
 	addl $4, %esp
-	call br_cmp			# hot: compare, jump
+6:	call br_cmp			# hot: compare, jump
 	movl br_cc, %eax
 	movl ob_t, %edx
 	call jcc_label

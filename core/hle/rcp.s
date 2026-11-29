@@ -1238,14 +1238,18 @@ stats_field:
 	DHEX st_ph+28
 	.endif
 	DMSG " cc "
-	pushl %edx
+	pushl %eax			# (keeps every register: a time-dependent
+	pushl %edx			# value must never leak into emulation)
 	movl st_cc, %eax		# compile cycles per guest instruction
 	movl st_cc+4, %edx
 	cmpl $0, st_ci
 	je 7f
+	cmpl st_ci, %edx		# (quotient would overflow)
+	jae 7f
 	divl st_ci
 7:	DHEX %eax
 	popl %edx
+	popl %eax
 	DMSG " fz "
 	DHEX fz_st_pro
 	DMSG "/"
