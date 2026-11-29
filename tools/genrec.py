@@ -488,7 +488,13 @@ th_{h}:
 	movl %esp, gpr+29*8
 	movl %ebp, gpr+30*8
 	movl host_sp, %esp
+	.ifdef HLE			# helpers run at the core's x87 precision
+	fldcw fpu_cw
+	.endif
 	call {h}
+	.ifdef HLE
+	fldcw fpu_cw_s
+	.endif
 	movl gpr+29*8, %esp
 	movl gpr+30*8, %ebp
 	jmp *thunk_ret''')

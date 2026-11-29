@@ -152,7 +152,22 @@
 	fldcw \cw
 	.endm
 	.macro FRC_RESTORE
+	.ifdef HLE			# HLE compiled code runs at single precision
+	fldcw fpu_cw_s
+	.else
 	fldcw fpu_cw
+	.endif
+	.endm
+	# double-precision arithmetic: 53-bit precision around it (HLE)
+	.macro D_ON
+	.ifdef HLE
+	fldcw fpu_cw
+	.endif
+	.endm
+	.macro D_OFF
+	.ifdef HLE
+	fldcw fpu_cw_s
+	.endif
 	.endm
 	.macro FLD_S
 	flds FS
@@ -1381,29 +1396,39 @@ op SQRT.S cop1S 0x04
 	fstps FD
 end
 op ADD.D cop1D 0x00
+	D_ON
 	fldl FSD
 	faddl FTD
 	fstpl FDD
+	D_OFF
 end
 op SUB.D cop1D 0x01
+	D_ON
 	fldl FSD
 	fsubl FTD
 	fstpl FDD
+	D_OFF
 end
 op MUL.D cop1D 0x02
+	D_ON
 	fldl FSD
 	fmull FTD
 	fstpl FDD
+	D_OFF
 end
 op DIV.D cop1D 0x03
+	D_ON
 	fldl FSD
 	fdivl FTD
 	fstpl FDD
+	D_OFF
 end
 op SQRT.D cop1D 0x04
+	D_ON
 	fldl FSD
 	fsqrt
 	fstpl FDD
+	D_OFF
 end
 
 # ABS/NEG/MOV are bit operations (no FPU, NaN payloads kept)

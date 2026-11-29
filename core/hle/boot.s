@@ -128,6 +128,8 @@ boot_hle:
 	fninit
 	movl fpu_cw_near, %eax
 	movl %eax, fpu_cw
+	andl $~0x300, %eax		# the same at single precision (opt.s FPU cache)
+	movl %eax, fpu_cw_s
 	fldcw fpu_cw
 
 	# the low-memory variables libultra reads (osTvType ... osMemSize)

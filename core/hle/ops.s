@@ -488,6 +488,8 @@ op_ctc1:
 	andl $3, %eax			# rounding mode -> x87 control word
 	movl fpu_rc_of_rm(,%eax,4), %eax
 	movl %eax, fpu_cw
+	andl $~0x300, %eax		# single-precision twin (opt.s FPU cache)
+	movl %eax, fpu_cw_s
 	fldcw fpu_cw
 1:	ret
 

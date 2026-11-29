@@ -481,6 +481,8 @@ opt_pick_homes:
 	.globl opt_block_start
 opt_block_start:
 	movl $0, gok			# no base checks unless this block emits them
+	movl $0, fpn			# x87 stack empty, double precision
+	movl $0, fppc
 	xorl %ecx, %ecx
 1:	btl %ecx, ohome
 	jnc 2f
@@ -697,6 +699,7 @@ g_src:
 # the homes; constants of homes go into their registers
 	.globl opt_flush_local
 opt_flush_local:
+	call fp_flush
 	pushl %ebx
 	xorl %ebx, %ebx
 1:	cmpl $ESP, %ebx
@@ -835,6 +838,8 @@ load_homes:
 
 # opt_sync -- write the dirty state back without forgetting it (slow paths)
 opt_sync:
+	call fp_sync
+	call fp_save
 	pushl %ebx
 	xorl %ebx, %ebx
 1:	cmpl $ESP, %ebx
@@ -1508,23 +1513,92 @@ fold_alu:
 	call cu1_check
 	movl fv+K_FT*4, %eax
 	movl %eax, o_fpd
-	movl $0x23, %eax		# as lw
+	.ifndef NO_FPC
+	.ifndef FPC_NOLD
+	call fp_direct			# $sp or checked base: onto the x87 stack
+	jnc .Lfpld
+	.endif
+	.endif
+	movl $0x23, %eax		# as lw (then the cached copy is dropped)
 	jmp .Lmem
 .Lswc1:					# swc1 ft, off(base)
 	CLASS 64
 	call cu1_check
 	movl fv+K_FT*4, %eax
 	movl %eax, o_fpv
+	.ifndef NO_FPC
+	call fp_find
+	testl %eax, %eax
+	js 1f
+	call fp_direct			# cached value to a direct address
+	jnc .Lfpst
+	movl o_fpv, %eax		# else: write it back, store from memory
+	call fp_store_entry
+1:
+	.endif
 	movl $0x2B, %eax		# as sw
 	jmp .Lmem
 
-.Lcop1:					# mfc1 / mtc1
+.Lfpld:					# flds off(base)
+	call fp_begin
+	call fp_room
+	movl $0xD9, xo
+	movl $0, xr
+	movl o_B, %eax
+	movl %eax, xm
+	movl o_imm, %eax
+	movl %eax, xa
+	call E_RM
+	movl o_fpd, %eax
+	call fp_push
+	jmp .Lyes
+.Lfpst:					# fsts off(base) from the top
+	movl o_fpv, %eax
+	call fp_find
+	call fp_totop
+	movl $0xD9, xo
+	movl $2, xr
+	movl o_B, %eax
+	movl %eax, xm
+	movl o_imm, %eax
+	movl %eax, xa
+	call E_RM
+	jmp .Lyes
+
+# fp_direct -> CF clear, o_B set, if the access (o_rs, o_imm) is a direct
+# host address: base $sp, or a base checked at block start
+fp_direct:
+	cmpl $29, o_rs
+	je 1f
+	call guarded
+	jnc 8f
+	movl o_rs, %eax
+	call g_read
+	movl %eax, o_B
+	call lock
+	clc
+	ret
+1:	movl $ESP, o_B
+	clc
+	ret
+8:	stc
+	ret
+
+.Lcop1:					# mfc1 / mtc1 / add.s sub.s mul.s div.s
 	CLASS 1
 	cmpl $0, o_rs
 	je 1f
+	.ifndef NO_FPC
+	.ifndef FPC_NOOP
+	cmpl $16, o_rs
+	je .Lfpop
+	.endif
+	.endif
 	cmpl $4, o_rs
 	jne .Lno
 	call cu1_check			# mtc1 rt, fs
+	movl fv+K_FS*4, %eax		# (a cached copy is stale now)
+	call fp_drop
 	movl o_rt, %eax
 	call g_src
 	cmpl $1, %ecx
@@ -1550,6 +1624,8 @@ fold_alu:
 	OD
 	jmp .Lyes
 1:	call cu1_check			# mfc1 rt, fs
+	movl fv+K_FS*4, %eax		# a cached value goes to memory first
+	call fp_store_entry
 	cmpl $0, o_rt
 	je .Lyes
 	movl o_rt, %eax
@@ -1811,6 +1887,7 @@ ld_base:
 	movl o_kind, %ecx
 	movl load_helper(,%ecx,4), %eax
 	call call32
+	call fp_restore
 	movl o_kind, %ecx		# extend like the templates
 	movl load_ext(,%ecx,4), %eax
 	testl %eax, %eax
@@ -1920,6 +1997,8 @@ ld_base:
 	movl %eax, xa
 	movl $0x89, xo
 	call E_RA
+	movl o_fpd, %eax		# a cached copy is stale now
+	call fp_drop
 	jmp .Lyes
 
 .Lmem_flush:				# leave it to the template
@@ -1993,6 +2072,7 @@ ld_base:
 	movl o_kind, %ecx
 	movl store_helper-24(,%ecx,4), %eax
 	call call32
+	call fp_restore
 	call reload_ecx
 	call cold_end
 	jmp .Lyes
@@ -2248,6 +2328,7 @@ st_sp_op:
 	movl o_kind, %ecx
 	movl store_helper-24(,%ecx,4), %eax
 	call call32
+	call fp_restore
 	call reload_ecx
 	call cold_end
 	jmp .Lyes
@@ -3184,7 +3265,10 @@ opt_dead:
 opt_tpl_before:
 	pushl %ebx
 	pushl %esi
-	movl $ECX, %eax			# template scratch
+	call cop1_class			# FPU templates read FPRs from memory
+	jne 1f
+	call fp_flush
+1:	movl $ECX, %eax			# template scratch
 	call h_evict
 	call cu1_pre			# a COP1 template's CU1 check, done here (cold)
 	movl c_insn, %eax
@@ -3516,4 +3600,322 @@ e_op_rm_disp32:
 	OB
 	movl $blk_tab, %eax
 	OD
+	ret
+
+# ------------------------------------------------------------------ x87 cache
+# Within a block, single-precision FPR values live on the x87 stack: lwc1
+# from a direct address is one flds, add/sub/mul/div.s work on stack slots
+# or memory operands, swc1 to a direct address stores from the stack.
+# Entries are keyed by the FPR's 32-bit view address (FR-aware, from
+# fill_fields); index 0 is the bottom, st(i) of entry k is fpn - 1 - k.
+# The block runs at 24-bit precision (fpu_cw_s, same rounding) from its
+# first cached operation, so every result is rounded like the hardware's
+# (and like the templates' compute-then-fstps).  Edges and FPU templates
+# write dirty entries back and empty the stack (fp_flush); slow paths write
+# them back without popping (fp_sync).
+	.set FPMAX, 6
+	.bss
+	.globl fpn
+fpn:	.space 4		# entries on the x87 stack
+fppc:	.space 4		# precision control switched to single
+fpa:	.space 8*4		# FPR address per entry
+fpd:	.space 8*4		# entry differs from memory
+	.text
+
+# fp_find(eax=address) -> eax = entry or -1 (keeps ecx? no; edx kept)
+fp_find:
+	movl fpn, %ecx
+1:	decl %ecx
+	js 2f
+	cmpl fpa(,%ecx,4), %eax
+	jne 1b
+	movl %ecx, %eax
+	ret
+2:	movl $-1, %eax
+	ret
+
+# fp_x(eax=two-byte x87 register op) -- emit it (counted)
+fp_x:
+	movl %eax, xo
+	jmp e_op
+
+# fp_begin -- first cached operation of the block: single precision
+fp_begin:
+	ret				# (compiled code always runs at single precision)
+	cmpl $0, fppc
+	jne 1f
+	movl $1, fppc
+	movl $0xD9, xo			# fldcw fpu_cw_s
+	movl $5, xr
+	movl $fpu_cw_s, xa
+	jmp E_RA
+1:	ret
+
+# fp_room -- a push is coming: keep the stack at most FPMAX deep
+fp_room:
+	cmpl $FPMAX, fpn
+	jb 1f
+	call fp_flush
+	jmp fp_begin
+1:	ret
+
+# fp_flush -- dirty entries to memory, stack empty, precision back
+	.globl fp_flush
+fp_flush:
+	pushl %ebx
+	movl fpn, %ebx
+1:	decl %ebx
+	js 3f
+	cmpl $0, fpd(,%ebx,4)
+	je 2f
+	movl $0xD9, xo			# fstps FPR
+	movl $3, xr
+	movl fpa(,%ebx,4), %eax
+	movl %eax, xa
+	call E_RA
+	jmp 1b
+2:	movl $0xDDD8, %eax		# fstp %st(0)
+	call fp_x
+	jmp 1b
+3:	movl $0, fpn
+	cmpl $0, fppc
+	je 4f
+	movl $0, fppc
+	movl $0xD9, xo			# fldcw fpu_cw
+	movl $5, xr
+	movl $fpu_cw, xa
+	call E_RA
+4:	popl %ebx
+	ret
+
+# fp_sync -- (slow paths) dirty entries to memory, stack unchanged
+fp_sync:
+	pushl %ebx
+	movl fpn, %ebx
+1:	decl %ebx
+	js 9f
+	cmpl $0, fpd(,%ebx,4)
+	je 1b
+	movl fpn, %eax			# st(i)
+	subl %ebx, %eax
+	decl %eax
+	jz 2f
+	addl $0xD9C0, %eax		# fld %st(i) ; fstps FPR
+	call fp_x
+	movl $3, xr
+	jmp 3f
+2:	movl $2, xr			# fsts FPR
+3:	movl $0xD9, xo
+	movl fpa(,%ebx,4), %eax
+	movl %eax, xa
+	call E_RA
+	jmp 1b
+9:	popl %ebx
+	ret
+
+# fp_totop(eax=entry) -- fxch it to st(0) (entries swap places)
+fp_totop:
+	movl fpn, %ecx
+	decl %ecx
+	cmpl %ecx, %eax
+	je 9f
+	pushl %eax
+	pushl %ecx
+	negl %eax
+	addl %ecx, %eax			# st(i) = top - k
+	addl $0xD9C8, %eax		# fxch %st(i)
+	call fp_x
+	popl %ecx
+	popl %eax
+	movl fpa(,%eax,4), %edx		# swap entries k and top
+	xchgl %edx, fpa(,%ecx,4)
+	movl %edx, fpa(,%eax,4)
+	movl fpd(,%eax,4), %edx
+	xchgl %edx, fpd(,%ecx,4)
+	movl %edx, fpd(,%eax,4)
+9:	ret
+
+# fp_drop(eax=address) -- memory now has the newer value: forget the entry
+	.globl fp_drop
+fp_drop:
+	call fp_find
+	testl %eax, %eax
+	js 9f
+	call fp_totop
+	movl $0xDDD8, %eax		# fstp %st(0)
+	call fp_x
+	decl fpn
+9:	ret
+
+# fp_store_entry(eax=address) -- memory gets the cached value (kept)
+	.globl fp_store_entry
+fp_store_entry:
+	pushl %eax
+	call fp_find
+	popl %edx
+	testl %eax, %eax
+	js 9f
+	cmpl $0, fpd(,%eax,4)
+	je 9f
+	movl $0, fpd(,%eax,4)
+	movl %edx, xa
+	movl fpn, %ecx			# st(i)
+	subl %eax, %ecx
+	decl %ecx
+	jz 1f
+	leal 0xD9C0(%ecx), %eax		# fld %st(i) ; fstps
+	call fp_x
+	movl $3, xr
+	jmp 2f
+1:	movl $2, xr			# fsts
+2:	movl $0xD9, xo
+	jmp E_RA
+9:	ret
+
+# fp_push(eax=address) -- a value was just pushed (fpn not counting it):
+# it is the FPR's new value
+fp_push:
+	pushl %eax
+	call fp_find
+	popl %edx
+	testl %eax, %eax
+	js 1f
+	movl $1, fpd(,%eax,4)		# fstp %st(fpn - k): into its slot, pop
+	movl fpn, %ecx
+	subl %eax, %ecx
+	leal 0xDDD8(%ecx), %eax
+	jmp fp_x
+1:	movl fpn, %ecx			# a new entry on top
+	movl %edx, fpa(,%ecx,4)
+	movl $1, fpd(,%ecx,4)
+	incl fpn
+	ret
+
+	.section .rodata
+fpo_reg:	.long 0xD8C0, 0xD8E0, 0xD8C8, 0xD8F0	# add sub mul div st(0), st(i)
+fpo_mem:	.long 0, 4, 1, 6			# D8 /n: the same with m32
+	.text
+
+# .Lfpop -- add.s sub.s mul.s div.s fd, fs, ft
+.Lfpop:
+	movl c_insn, %edi
+	andl $63, %edi
+	cmpl $3, %edi
+	ja .Lno
+	call cu1_check
+	call fp_begin
+	call fp_room
+	movl fv+K_FS*4, %eax
+	call fp_find
+	movl %eax, %esi			# fs entry
+	testl %esi, %esi
+	js 1f
+	movl fpn, %ecx
+	decl %ecx
+	cmpl %ecx, %esi			# fd = fs at the top: in place
+	jne 1f
+	movl fv+K_FD*4, %eax
+	cmpl fv+K_FS*4, %eax
+	jne 1f
+	xorl %ebx, %ebx			# (no push: st indices as they are)
+	call fpop_ft
+	call fp_round
+	movl $1, fpd(,%esi,4)
+	jmp .Lyes
+1:	testl %esi, %esi		# push fs: fld %st(i) or flds FS
+	js 2f
+	movl fpn, %eax
+	subl %esi, %eax
+	decl %eax
+	addl $0xD9C0, %eax
+	call fp_x
+	jmp 3f
+2:	movl $0xD9, xo
+	movl $0, xr
+	movl fv+K_FS*4, %eax
+	movl %eax, xa
+	call E_RA
+3:	movl $1, %ebx			# (ft's st index is one deeper now)
+	call fpop_ft
+	call fp_round
+	movl fv+K_FD*4, %eax
+	call fp_push
+	jmp .Lyes
+
+# fpop_ft(edi=funct, ebx=extra depth) -- st(0) op= ft (cached slot or m32)
+fpop_ft:
+	movl fv+K_FT*4, %eax
+	call fp_find
+	testl %eax, %eax
+	js 1f
+	movl fpn, %ecx
+	subl %eax, %ecx
+	decl %ecx
+	addl %ebx, %ecx			# st(i) of ft
+	movl fpo_reg(,%edi,4), %eax
+	addl %ecx, %eax
+	jmp fp_x
+1:	movl $0xD8, xo
+	movl fpo_mem(,%edi,4), %eax
+	movl %eax, xr
+	movl fv+K_FT*4, %eax
+	movl %eax, xa
+	jmp E_RA
+
+# cop1_class -> ZF set if c_insn is a COP1-class instruction
+cop1_class:
+	movl c_insn, %eax
+	shrl $26, %eax
+	cmpl $0x11, %eax
+	je 1f
+	andl $0x37, %eax
+	cmpl $0x31, %eax
+	je 1f
+	cmpl $0x35, %eax
+1:	ret
+
+# fp_save / fp_restore -- around a helper call on a slow path: the helper
+# (device emulation, RSP task HLE...) may use the x87 itself, at double
+# precision, with an empty stack.  fnsave also reinitialises the FPU.
+	.bss
+fpsave:	.space 108
+	.text
+fp_save:
+	call fp_live
+	jz 1f
+	movl $0xDD, xo			# fnsave fpsave ; fldcw fpu_cw
+	movl $6, xr
+	movl $fpsave, xa
+	call E_RA
+	movl $0xD9, xo
+	movl $5, xr
+	movl $fpu_cw, xa
+	jmp E_RA
+1:	ret
+fp_restore:
+	call fp_live
+	jz 1f
+	movl $0xDD, xo			# frstor fpsave
+	movl $4, xr
+	movl $fpsave, xa
+	jmp E_RA
+1:	ret
+fp_live:				# ZF clear if the x87 holds block state
+	movl fpn, %eax
+	orl fppc, %eax
+	ret
+
+# fp_round -- FPC_EXACT: round st(0) to single through memory
+	.bss
+fptmp:	.space 4
+	.text
+fp_round:
+	.ifdef FPC_EXACT
+	movl $0xD9, xo			# fstps fptmp ; flds fptmp
+	movl $3, xr
+	movl $fptmp, xa
+	call E_RA
+	movl $0, xr
+	jmp E_RA
+	.endif
 	ret

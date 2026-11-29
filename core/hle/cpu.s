@@ -70,6 +70,8 @@ bflag:		.space 4		# branch condition of the current block
 btarget:	.space 4		# JR/JALR target
 fcr31:		.space 4
 fpu_cw:		.space 4		# x87 control word mirroring FCR31.RM
+	.globl fpu_cw_s
+fpu_cw_s:	.space 4		# the same with 24-bit precision
 irq_check:	.space 4		# nonzero: re-evaluate interrupts at next block
 disp_esp:	.space 4		# dispatcher stack pointer for exceptions
 gpr_tag:	.space 32*4		# high word valid while tag == low word
@@ -301,6 +303,9 @@ cs_n:	.space 4
 9:
 	.endif
 	call enter_code
+	.ifdef HLE
+	fldcw fpu_cw
+	.endif
 	jmp .Lloop
 
 .Lcompile:
@@ -318,6 +323,9 @@ cs_n:	.space 4
 	call trace_pc
 	.endif
 	call enter_code
+	.ifdef HLE
+	fldcw fpu_cw
+	.endif
 	jmp .Lloop
 
 # enter_code(ecx=code) -- run compiled code with guest $sp in %esp and $fp
@@ -326,6 +334,9 @@ enter_code:
 	movl %esp, host_sp
 	movl gpr+29*8, %esp
 	movl gpr+30*8, %ebp
+	.ifdef HLE			# compiled code: single precision (opt.s)
+	fldcw fpu_cw_s
+	.endif
 	jmp *%ecx
 
 .Levents:
@@ -378,6 +389,8 @@ enter_code:
 	.globl cpu_exception
 cpu_exception:
 	movl disp_esp, %esp
+	fninit				# compiled code may have left x87 values
+	fldcw fpu_cw
 	.ifdef DEBUG
 	cmpl $40, exc_logged
 	jae 9f
