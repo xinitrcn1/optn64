@@ -91,8 +91,14 @@ wr16g:
 
 # ------------------------------------------------------------------ task
 
+	.data
+	.globl au_mute
+au_mute:	.long 0			# audio tasks not run (DOS: no card to
+	.text				# hear them; the game never reads them)
 	.globl audio_task
 audio_task:
+	cmpl $0, au_mute
+	jne .Lau_ret
 	movl spmem+0xFD8, %eax		# ucode_data + 0x10 identifies the ABI
 	andl $RDMASK & ~3, %eax
 	movl $au_tab, au_abi
@@ -157,6 +163,7 @@ audio_task:
 	popl %edi
 	popl %esi
 	popl %ebx
+.Lau_ret:
 	ret
 
 	.section .rodata

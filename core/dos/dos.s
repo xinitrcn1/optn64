@@ -99,9 +99,11 @@ dos_init:
 
 # quality_init -- shortcuts for small / slow machines (4 MiB of RDRAM, or
 # no TSC: a 486): the CPU raster kernel samples filtered tiles nearest
-# (ras_nearest).  O64NEAR=0 / 1 in the DOS environment overrides.
+# (ras_nearest).  O64NEAR=0 / 1 in the DOS environment overrides.  With
+# no sound card the audio tasks are not run (au_mute; O64AUDIO=1 runs them).
 	.section .rodata
 s_o64near:	.asciz "O64NEAR="
+s_o64audio:	.asciz "O64AUDIO="
 	.text
 quality_init:
 	xorl %eax, %eax
@@ -120,7 +122,18 @@ quality_init:
 	cmpl $1, %eax
 	ja 3f
 	movl %eax, ras_nearest
-3:	ret
+3:	xorl %eax, %eax			# no sound card: audio tasks not run
+	cmpl $0, snd_drv		# (O64AUDIO=1 runs them anyway)
+	sete %al
+	movl %eax, au_mute
+	movl $s_o64audio, %eax
+	call env_get
+	testl %eax, %eax
+	jz 4f
+	cmpb $'1', (%eax)
+	jne 4f
+	movl $0, au_mute
+4:	ret
 
 # clock_init -- dos_clock's source: the TSC if the CPU has one (cpu_tsc),
 # else the loader's IRQ0 tick count plus PIT channel 0 (1193182 Hz)
