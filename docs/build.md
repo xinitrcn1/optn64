@@ -1,0 +1,33 @@
+# Building and running
+
+Needs on FreeBSD (amd64 with i386 compat): `as` from binutils (GNU as,
+AT&T syntax), `ld.lld`, `cc` (clang with C23), `pkg-config`, `sdl3`,
+`python3` (build-time generators only).
+
+    make              # build/release/optn64 + optn64-core
+    make DEBUG=1      # build/debug/...
+    make clean
+
+Release takes exactly one argument:
+
+    build/release/optn64 ~/mb/papermario.n64
+
+The shim runs `optn64-core` from its own directory.
+
+## Debug builds
+
+Debug builds add stderr diagnostics in the core (`DMSG`/`DHEX` macros in
+`core/defs.inc`, empty in release) and these shim options:
+
+| Option | Meaning |
+|---|---|
+| `--headless` | SDL dummy video driver, no window, no pacing |
+| `--frames N` | stop after N frames |
+| `--dump DIR` | write each frame as `DIR/fNNNNNN.ppm` |
+| `--every N` | dump only every Nth frame |
+| `--nopace` | do not throttle to the VI rate |
+| `--trace HEX` | flag bits passed to the core in `H_DEBUG` |
+
+Keep dumps and logs under `work/` (gitignored), e.g.
+
+    build/debug/optn64 --headless --frames 300 --every 50 --dump work/f game.n64
