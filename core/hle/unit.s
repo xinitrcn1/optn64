@@ -105,7 +105,7 @@ br_lbl:		.space 4
 # in_ram(eax=vaddr) -> CF set if KSEG0 RDRAM
 	.macro IN_RAM reg
 	leal -KSEG0(\reg), %ecx
-	cmpl $RDRAM_SIZE, %ecx
+	cmpl rdram_eff, %ecx		# (4 MiB without the Expansion Pak)
 	.endm
 
 # lead_find(eax=vaddr) -> eax = leader index or -1, O(1): lmap holds, per
@@ -838,7 +838,7 @@ hle_match:
 	shll $2, %ecx
 	addl %ecx, %eax
 	shrl $2, %ecx
-	cmpl $RDRAM_SIZE, %eax
+	cmpl rdram_eff, %eax
 	ja 4f
 2:	movl (%edi), %eax
 	testl $0x80000000, (%esi)	# masked entry: relocations ignored
@@ -2063,7 +2063,7 @@ emit_tpl_insn:
 	movswl %di, %eax		# constant address in KSEG0 RDRAM?
 	addl %ebx, %eax
 	leal -KSEG0(%eax), %edi
-	cmpl $RDRAM_SIZE, %edi
+	cmpl rdram_eff, %edi
 	jae .Lfz_none
 	movl %eax, %edi			# edi = address
 	cmpl $0x23, %ecx
@@ -2295,10 +2295,14 @@ unit_compile:
 	movl $KSEG0, %edx
 1:	movl %edx, win_lo
 	leal WINDOW(%eax), %edx
-	cmpl $KSEG0+RDRAM_SIZE, %edx
+	pushl %eax			# (the top of RDRAM: rdram_eff)
+	movl rdram_eff, %eax
+	addl $KSEG0, %eax
+	cmpl %eax, %edx
 	jbe 2f
-	movl $KSEG0+RDRAM_SIZE, %edx
-2:	movl %edx, win_hi
+	movl %eax, %edx
+2:	popl %eax
+	movl %edx, win_hi
 	T_MARK 7
 	movl $0, nlead
 	movl $0, nwork

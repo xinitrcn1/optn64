@@ -11,6 +11,7 @@
 	.set O64_REGION,	0x6F360006	# (virt, len, pattern): untouched pages read as it
 	.set O64_DISCARD,	0x6F360007	# (virt, len): drop the pages (zeros / pattern again)
 	.set O64_MEMINFO,	0x6F360008	# () -> eax 4 KiB frames free or evictable
+	.set O64_TRAP,		0x6F360009	# (virt, len): touching it ends the run
 	.set O64_ATEXIT,	0x6F360010	# (fn) called once at the end of the run
 	.set O64_DUMP,		0x6F360011	# (virt, lenp) -> DUMP.BIN at the end
 	.set O64_ENV,		0x6F360012	# () -> eax DOS environment block

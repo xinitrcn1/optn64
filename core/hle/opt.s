@@ -1980,9 +1980,10 @@ ld_base:
 	subl $KSEG0, %eax
 	movl %eax, xa
 	call E_RM
-	movl $EAX, xm			# cmpl $RDRAM_SIZE, %eax
+	movl $EAX, xm			# cmpl $rdram_eff, %eax
 	movl $7, xr
-	movl $RDRAM_SIZE, xi
+	movl rdram_eff, %eax
+	movl %eax, xi
 	call E_RI
 	movl $3, %eax			# jae slow (cold)
 	call jcc32
@@ -2110,7 +2111,7 @@ ld_base:
 .Lload_abs:				# constant address in KSEG0 RDRAM
 	addl o_imm, %edx
 	leal -KSEG0(%edx), %eax
-	cmpl $RDRAM_SIZE, %eax
+	cmpl rdram_eff, %eax
 	jae .Lmem_flush
 	movl o_kind, %ecx
 	testl load_align(,%ecx,4), %edx
@@ -2391,7 +2392,7 @@ st_sp_op:
 .Lstore_abs:				# constant address: one page-table test
 	addl o_imm, %edx
 	leal -KSEG0(%edx), %eax
-	cmpl $RDRAM_SIZE, %eax
+	cmpl rdram_eff, %eax
 	jae .Lmem_flush
 	movl o_kind, %ecx
 	testl store_align-24(,%ecx,4), %edx
@@ -3190,9 +3191,10 @@ opt_guards:
 	subl $KSEG0, %eax
 	movl %eax, xa
 	call E_RM
-	movl $7, xr			# cmpl $RDRAM_SIZE - span - 3, %eax
+	movl $7, xr			# cmpl $rdram_eff - span - 3, %eax
 	movl $EAX, xm
-	movl $RDRAM_SIZE-3, %eax
+	movl rdram_eff, %eax
+	subl $3, %eax
 	subl gmax(,%ebx,4), %eax
 	addl gmin(,%ebx,4), %eax
 	movl %eax, xi
@@ -3724,9 +3726,10 @@ opt_jr:
 	movl $EAX, xm
 	movl $0x80000000, xa
 	call E_RM
-	movl $7, xr			# cmpl $RDRAM_SIZE, %edx
+	movl $7, xr			# cmpl $rdram_eff, %edx
 	movl $EDX, xm
-	movl $RDRAM_SIZE, xi
+	movl rdram_eff, %eax
+	movl %eax, xi
 	call E_RI
 	movl $3, %eax			# jae exit
 	call jcc32

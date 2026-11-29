@@ -140,8 +140,8 @@ boot_hle:
 	movl $0, rdram+0x30C		# osResetType: cold
 	movl $0, rdram+0x314		# osVersion
 	movl 12(%ebx), %eax
-	movl rdram_report, %ecx		# osMemSize: 8 MiB (the DOS core may
-	movl %ecx, rdram(%eax)		# say 4 MiB on a small machine)
+	movl rdram_eff, %ecx		# osMemSize: 8 MiB (4 MiB on a small
+	movl %ecx, rdram(%eax)		# machine: the DOS core's dos_early)
 
 	# PI domain 1 timings from the ROM header's first word
 	movl rom, %eax
@@ -206,7 +206,8 @@ boot_libdragon:
 	DHEX %esi
 	DNL
 	movl $rdram, %edi		# IPL3 clears RDRAM
-	movl $0x00800000/4, %ecx
+	movl rdram_eff, %ecx
+	shrl $2, %ecx
 	xorl %eax, %eax
 	rep stosl
 	movl $spmem, %edi		# and DMEM
@@ -275,7 +276,8 @@ boot_libdragon:
 	addl %eax, ld_ph
 	decl ld_n
 	jmp 5b
-8:	movl $0x00800000, spmem		# boot information
+8:	movl rdram_eff, %eax		# boot information
+	movl %eax, spmem
 	movl $0x5EED1234, spmem+4	# entropy
 	movl tv_type, %eax
 	shll $16, %eax
@@ -284,7 +286,9 @@ boot_libdragon:
 	addl $0x10000000, %eax
 	shll $8, %eax
 	movl %eax, spmem+12
-	movl $0x807FFFF0, gpr+29*8	# sp
+	movl rdram_eff, %eax		# sp: the top of RDRAM - 16
+	addl $0x80000000 - 16, %eax
+	movl %eax, gpr+29*8
 	movl $-1, gpr+29*8+4
 9:	popl %ebp
 	popl %edi
@@ -293,5 +297,6 @@ boot_libdragon:
 	ret
 
 	.data
-	.globl rdram_report
-rdram_report:	.long 0x00800000
+	.globl rdram_eff
+rdram_eff:	.long 0x00800000	# RDRAM the machine has: 8 MiB, or 4
+					# (no Expansion Pak: above it is open bus)

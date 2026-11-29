@@ -87,13 +87,13 @@ mem_init:
 	.endif
 	popl %edi
 	pushl $1
-	movl $0x80000000, %eax
-	movl $rdram, %edx
-	movl $RDRAM_SIZE, %ecx
+	movl $0x80000000, %eax		# (rdram_eff: 4 MiB without the
+	movl $rdram, %edx		# Expansion Pak, the rest open bus)
+	movl rdram_eff, %ecx
 	call map_range
 	movl $0xA0000000, %eax
 	movl $rdram, %edx
-	movl $RDRAM_SIZE, %ecx
+	movl rdram_eff, %ecx
 	call map_range
 	movl $0xA4000000, %eax
 	movl $spmem, %edx
@@ -272,7 +272,7 @@ xlate:
 	movl %esi, %ecx
 	andl %edx, %ecx
 	orl %eax, %ecx			# ecx = phys
-	cmpl $RDRAM_SIZE, %ecx
+	cmpl rdram_eff, %ecx
 	jae .Lxdone
 	movl %esi, %ebx			# install this 4 KiB page
 	shrl $12, %ebx
@@ -396,7 +396,7 @@ op_tlbp:
 
 # phys_ptr(eax=phys) -> eax = host address (same low bits), or 0 for I/O
 phys_ptr:
-	cmpl $RDRAM_SIZE, %eax
+	cmpl rdram_eff, %eax
 	jae 1f
 	addl $rdram, %eax
 	ret
@@ -470,7 +470,7 @@ phys_w32:
 # phys_ptr_w(eax=phys) -> host address for a store (0: I/O or ignored)
 # Invalidates code on RDRAM pages; the cartridge is read-only.
 phys_ptr_w:
-	cmpl $RDRAM_SIZE, %eax
+	cmpl rdram_eff, %eax
 	jae 1f
 	movl %eax, %edx
 	shrl $12, %edx

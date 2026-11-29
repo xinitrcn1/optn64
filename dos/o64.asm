@@ -35,6 +35,8 @@
 ;   O64_DISCARD(virt, len) -> 0: drop the pages (frames freed; the next
 ;     touch gets the region's contents again)
 ;   O64_MEMINFO() -> eax = 4 KiB frames free or evictable
+;   O64_TRAP(virt, len) -> 0: touching those pages ends the run (an
+;     exception report with the EIP: memory that must stay untouched)
 ;   O64_ATEXIT(fn) -- fn is called once at the end, still in protected mode
 ;   O64_DUMP(virt, lenp) -- at the end, DUMP.BIN gets [virt, virt + *lenp)
 ;   O64_ENV() -> eax = linear address of the DOS environment block
@@ -75,6 +77,7 @@ O64_MAPROM	equ 0x6F360005
 O64_REGION	equ 0x6F360006
 O64_DISCARD	equ 0x6F360007
 O64_MEMINFO	equ 0x6F360008
+O64_TRAP	equ 0x6F360009
 O64_ATEXIT	equ 0x6F360010
 O64_DUMP	equ 0x6F360011
 O64_ENV		equ 0x6F360012
@@ -93,6 +96,7 @@ NREG		equ 32
 K_ZERO		equ 1
 K_PAT		equ 2
 K_FILE		equ 3
+K_TRAP		equ 4
 FIFO_N		equ 16384		; evictable pages tracked (64 MiB)
 
 ; report reasons
@@ -1033,6 +1037,8 @@ page_in:
 	and eax, ~0xFFF
 	call rg_find
 	jc .fail
+	cmp dword [ebx + RG_KIND], K_TRAP
+	je .fail
 	call ensure_pt
 	jc .oom
 	PTE
@@ -1394,6 +1400,8 @@ sys80:
 	je sys_discard
 	cmp eax, O64_MEMINFO
 	je sys_meminfo
+	cmp eax, O64_TRAP
+	je sys_trap
 	cmp eax, O64_ATEXIT
 	je sys_atexit
 	cmp eax, O64_DUMP
@@ -1494,6 +1502,22 @@ sys_region:
 	mov dword [ebx + RG_KIND], K_PAT
 	mov ecx, [sc_a2]
 	mov [ebx + RG_PAT], ecx
+	pop ebx
+	xor eax, eax
+	jmp sys_ret
+
+; sys_trap(virt, len) -- whole pages: a fault there ends the run
+sys_trap:
+	mov eax, [sc_a0]
+	mov edx, eax
+	add edx, [sc_a1]
+	and edx, ~0xFFF
+	add eax, 0xFFF
+	and eax, ~0xFFF
+	call discard
+	push ebx
+	call rg_add32
+	mov dword [ebx + RG_KIND], K_TRAP
 	pop ebx
 	xor eax, eax
 	jmp sys_ret
