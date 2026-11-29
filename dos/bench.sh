@@ -3,7 +3,10 @@
 # FreeDOS in 86Box (O64.COM loader) and summarise the per-frame rdtsc times.
 #   p5:   Intel TC430HX, Pentium P54C 200 MHz (the HLE target class)
 #   ppro: Intel AP440FX, Pentium Pro 200 MHz
-# Memory: $MEM KiB (default 262144; the target is 65536).  Needs 86Box with
+# Memory: $MEM KiB (default 262144; the target is 65536).  Hardware:
+# $CFG_VIDEO (lines added to [Video], e.g. "voodoo = 1"), $CFG_SOUND (lines
+# of a [Sound] section, e.g. "sndcard = sb16"), $CFG_EXTRA (raw sections
+# appended, e.g. a device's own settings).  Needs 86Box with
 # dos/86box.patch (screenshot / key commands) at $BOX, ROMs at $ROMS.
 set -e
 cd "$(dirname "$0")/.."
@@ -38,6 +41,10 @@ time_sync = disabled
 
 [Video]
 gfxcard = internal
+${CFG_VIDEO}
+
+[Sound]
+${CFG_SOUND}
 
 [Storage controllers]
 hdc = internal
@@ -49,6 +56,8 @@ hdd_01_ide_channel = 0:0
 hdd_02_parameters = 63, 16, 1040, 0, ide
 hdd_02_fn = $abs/data.img
 hdd_02_ide_channel = 0:1
+
+${CFG_EXTRA}
 CFG
 rm -rf $out/vm/screenshots
 # ESC skips the BIOS's "NVRAM checksum" prompt on a fresh VM
