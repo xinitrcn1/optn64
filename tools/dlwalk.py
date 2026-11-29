@@ -16,6 +16,7 @@ ram = open(prefix + 'rdram.bin', 'rb').read()
 sp = open(prefix + 'spmem.bin', 'rb').read()
 rd = lambda b, a: struct.unpack_from('<I', b, a & ~3)[0]
 seg = [0] * 16
+half = 0
 
 
 def phys(a):
@@ -39,8 +40,8 @@ while n < 200000:
         pc = phys(w1)
     elif op == 0xE1:                                 # G_RDPHALF_1 (branch target)
         half = w1
-    elif op == 0x04:                                 # G_BRANCH_Z: assume taken? no
-        pass
+    elif op == 0x04:                                 # G_BRANCH_Z: taken, as in gfx.s
+        pc = phys(half)
     elif op == 0xDF:                                 # G_ENDDL
         if not stack:
             break

@@ -50,7 +50,8 @@
 	.set EV_TIMER, 1
 	.set EV_AI, 2
 	.set EV_SP, 3
-	.set EV_N, 4
+	.set EV_PI, 4
+	.set EV_N, 5
 
 # ------------------------------------------------------------------ state
 	.bss
@@ -212,7 +213,7 @@ run_events:
 	.section .rodata
 	.balign 4
 ev_handler:
-	.long vi_field, timer_fire, ai_done, sp_done
+	.long vi_field, timer_fire, ai_done, sp_done, pi_done
 	.text
 
 # count_now() -> eax = COP0 Count

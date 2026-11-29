@@ -18,10 +18,18 @@
 	.set CPU_HZ,		93750000
 	.set VI_CLOCK_PAL,	49656530
 	.set SP_TASK_CYC,	20000		# RSP task latency seen by the game
+	# Cartridge DMA time: with the usual domain 1 timings (LAT 0x40, PWD
+	# 0x12, RLS 3, PGS 7) the PI moves about 5 MB/s, ~18 CPU cycles a byte.
+	# Games rely on it: OoT's pause reloads gameplay_keep over memory the
+	# previous frame's display list still reads, which is safe only because
+	# the RSP runs that list long before the 350 KB transfer lands.
+	.set PI_CYC_BYTE,	18
+	.set PI_CYC_SETUP,	2000
 
 	.set EV_VI, 0
 	.set EV_AI, 2
 	.set EV_SP, 3
+	.set EV_PI, 4
 
 	.bss
 	.balign 4
@@ -38,6 +46,8 @@ ri_regs:	.space 8*4
 rdram_regs:	.space 16*4
 field_start:	.space 4
 field_cyc:	.space 4		# clock ticks per VI field
+pi_busy:	.space 4		# a cartridge DMA is in flight
+pi_len:		.space 4		# its length in bytes
 field_no:	.space 4
 ai_busy:	.space 4		# buffers in the AI FIFO (0..2)
 ai_next_len:	.space 4
@@ -512,8 +522,11 @@ pi_r:
 	jae io_r_none
 	movl pi_regs(,%eax,4), %eax
 	ret
-1:	xorl %eax, %eax			# DMAs finish instantly: never busy
-	testl $MI_PI, mi_regs+8
+1:	xorl %eax, %eax			# DMA busy | IO busy while in flight
+	cmpl $0, pi_busy
+	je 3f
+	movl $3, %eax
+3:	testl $MI_PI, mi_regs+8
 	jz 2f
 	orl $8, %eax			# interrupt pending
 2:	ret
@@ -535,14 +548,35 @@ pi_w:
 	movl $MI_PI, %eax
 	jmp mi_clear
 
-# pi_dma_to_ram(edx=len-1): cartridge -> RDRAM
+# pi_dma_to_ram(edx=len-1): cartridge -> RDRAM.  The transfer takes
+# PI_CYC_BYTE a byte; the copy happens when it completes (pi_done).
 pi_dma_to_ram:
+	andl $0x00FFFFFF, %edx
+	incl %edx
+	cmpl $0, pi_busy		# one still in flight: land it first
+	je 1f
+	pushl %edx
+	call pi_done
+	popl %edx
+1:	movl %edx, pi_len
+	movl $1, pi_busy
+	imull $PI_CYC_BYTE, %edx
+	addl $PI_CYC_SETUP, %edx
+	movl $EV_PI, %eax
+	jmp ev_schedule
+
+# pi_done -- event: the cartridge DMA completes
+	.globl pi_done
+pi_done:
+	cmpl $0, pi_busy
+	jne 1f
+	ret
+1:	movl $0, pi_busy
+	movl $0, ev_on+EV_PI*4
 	pushl %ebx
 	pushl %esi
 	pushl %edi
-	andl $0x00FFFFFF, %edx
-	incl %edx
-	movl %edx, %ebx			# ebx = length
+	movl pi_len, %ebx		# ebx = length
 	movl pi_regs, %edi		# dram
 	andl $0x00FFFFFE, %edi
 	movl pi_regs+4, %esi		# cart
