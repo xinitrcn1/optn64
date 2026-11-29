@@ -29,7 +29,7 @@ HLE_SRCS=	${HLE_EMU} unit.s opt.s rsp.s rdp.s raster.s gfx.s audio.s jpeg.s
 # The LLE core models the whole machine itself; from core/common it takes
 # only the host glue (its own main.s replaces the common one).
 LLE_COMMON=	plat.s link.s rom.s ai.s
-LLE_SRCS=	main.s cpu.s mmu.s alu.s lsu.s fpu.s cache.s bus.s rcp.s sp.s rsp.s vu.s dp.s \
+LLE_SRCS=	main.s cpu.s mmu.s alu.s lsu.s fpu.s cache.s bus.s rcp.s sp.s rsp.s vu.s dp.s rdp1.s \
 		boot.s flash.s eeprom.s
 
 .if ${DEBUG} != 0
@@ -58,6 +58,10 @@ GEN=		${B}/gen
 INCS=		core/common/defs.inc core/hle/rdp.inc ${GEN}/layout.inc
 
 all: ${B}/optn64 ${B}/optn64-lle ${B}/optn64-core ${B}/optn64-core-lle ${EXTRA}
+
+${GEN}/rdptab.inc: tools/genrdptab.py
+	@mkdir -p ${GEN}
+	${PYTHON} tools/genrdptab.py ${.TARGET}
 
 ${GEN}/rsptab.inc: tools/genrsptab.py
 	@mkdir -p ${GEN}
@@ -106,7 +110,7 @@ ${B}/hle/${s:.s=.o}: core/hle/${s} ${INCS} ${GEN}/hle/rec_kinds.inc
 .endfor
 .for s in ${LLE_SRCS}
 OBJS_lle+=	${B}/lle/${s:.s=.o}
-${B}/lle/${s:.s=.o}: core/lle/${s} core/lle/lle.inc ${INCS} ${GEN}/rsptab.inc
+${B}/lle/${s:.s=.o}: core/lle/${s} core/lle/lle.inc ${INCS} ${GEN}/rsptab.inc ${GEN}/rdptab.inc
 	@mkdir -p ${B}/lle
 	${AS} ${ASFLAGS} --defsym LLE=1 -I core/common -I core/lle -I ${GEN} -o ${.TARGET} core/lle/${s}
 .endfor

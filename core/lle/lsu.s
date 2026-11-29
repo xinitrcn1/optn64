@@ -167,6 +167,78 @@ mwr:	cmpl $0, xa_cached
 	movl %edx, rdram(%eax)
 	ret
 
+# rdram_repeat(eax = start): MI init ("repeat") mode makes the next RDRAM
+# write a burst: the bus doubleword rp_hi:rp_lo fills the bytes from the
+# start to (start & ~7) + length, by byte lane, wrapping within the 2 KiB
+# block; the mode then ends (n64-systemtest tests/mi/repeat.rs).
+	.bss
+rp_hi:	.space 4
+rp_lo:	.space 4
+	.text
+rdram_repeat:
+	pushl %esi
+	pushl %edi
+	movl mi_regs, %edi
+	andl $0x7F, %edi
+	incl %edi
+	movl %eax, %esi
+	andl $~7, %esi
+	addl %esi, %edi			# end
+	movl %eax, %esi			# x
+	movl %eax, %edx
+	andl $~0x7FF, %edx		# block
+1:	cmpl %edi, %esi
+	jae 2f
+	movl %esi, %ecx			# lane x & 7 of the big-endian doubleword
+	andl $7, %ecx
+	movl rp_hi, %eax
+	cmpl $4, %ecx
+	jb 3f
+	movl rp_lo, %eax
+3:	andl $3, %ecx
+	xorl $3, %ecx
+	shll $3, %ecx
+	shrl %cl, %eax
+	movl %esi, %ecx
+	andl $0x7FF, %ecx
+	orl %edx, %ecx
+	pushl %ecx			# ninth bit: bit 0 of the halfword's odd
+	pushl %eax			# byte in the burst pattern
+	movl %esi, %eax
+	orl $1, %eax
+	andl $7, %eax
+	pushl %ecx
+	movl rp_hi, %ecx
+	cmpl $4, %eax
+	jb 5f
+	movl rp_lo, %ecx
+5:	andl $3, %eax
+	xorl $3, %eax
+	shll $3, %eax
+	xchgl %eax, %ecx
+	shrl %cl, %eax
+	andl $1, %eax			# eax = the bit
+	popl %ecx
+	shrl $1, %ecx
+	testl $1, %esi			# even byte: bit 1, odd byte: bit 0
+	jnz 6f
+	andb $~2, rdram_hidden(%ecx)
+	shll $1, %eax
+	orb %al, rdram_hidden(%ecx)
+	jmp 7f
+6:	andb $~1, rdram_hidden(%ecx)
+	orb %al, rdram_hidden(%ecx)
+7:	popl %eax
+	popl %ecx
+	xorl $3, %ecx
+	movb %al, rdram(%ecx)
+	incl %esi
+	jmp 1b
+2:	andl $~0x80, mi_regs
+	popl %edi
+	popl %esi
+	ret
+
 # ------------------------------------------------------------------ loads
 
 	.globl op_lb, op_lbu, op_lh, op_lhu, op_lw, op_lwu, op_ld

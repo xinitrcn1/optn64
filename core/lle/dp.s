@@ -32,6 +32,11 @@
 	.bss
 	.balign 4
 	.globl dp_start, dp_end, dp_cur, dp_status
+	.globl cmd_buf, fb_addr, fb_fmt, fb_size, fb_width, om_hi, om_lo
+	.globl sc_field, e_flip, e_yhlimit, e_yllimit
+	.globl span_lx, span_rx, span_valid, span_majx, span_minx, span_inval
+	.globl span_unscrx, span_r, span_g, span_b, span_a, span_z
+	.globl spans_dr, spans_cdr, spans_drdy, spans_cdz, spans_dzdy, spans_dzpix
 dp_start:	.space 4
 dp_end:		.space 4
 dp_cur:		.space 4
@@ -90,6 +95,30 @@ span_valid:	.space NSPAN
 span_majx:	.space NSPAN*4*2	# per sub-scanline (13 bits), for coverage
 span_minx:	.space NSPAN*4*2
 span_inval:	.space NSPAN*4
+span_unscrx:	.space NSPAN*4
+span_r:		.space NSPAN*4		# attributes at the line start: r g b a
+span_g:		.space NSPAN*4		# z s t w, each NSPAN apart
+span_b:		.space NSPAN*4
+span_a:		.space NSPAN*4
+span_z:		.space NSPAN*4
+span_s:		.space NSPAN*4
+span_t:		.space NSPAN*4
+span_w:		.space NSPAN*4
+at_v:		.space 32		# attributes r g b a z s t w: value,
+at_dx:		.space 32		# x, edge and y derivatives, the
+at_de:		.space 32		# edge offset and x step at the
+at_dy:		.space 32		# line start (angrylion naming)
+at_diff:	.space 32
+at_dxh:		.space 32
+spans_dr:	.space 20		# r g b a z: per-pixel steps
+spans_ds:	.space 12		# s t w
+spans_cdr:	.space 16		# r g b a: coverage correction steps
+spans_drdy:	.space 16
+spans_cdz:	.space 4
+spans_dzdy:	.space 4
+spans_dsdy:	.space 12
+spans_dzpix:	.space 4
+e_ldflag:	.space 4
 	.text
 
 # ------------------------------------------------------------------ registers
@@ -279,10 +308,11 @@ cmd_tab:
 	.long c_nop, c_nop, c_nop, c_nop, c_nop, c_nop, c_nop, c_nop
 	.long c_nop, c_nop, c_nop, c_nop, c_nop, c_nop, c_nop, c_nop
 	.long c_nop, c_nop, c_nop, c_nop, c_nop, c_nop, c_nop, c_nop	# 20: texrect
-	.long c_nop, c_sync_full, c_nop, c_nop, c_nop, c_scissor	# 26..2D
-	.long c_nop, c_other_modes					# 2E, 2F
+	.long c_nop, c_sync_full, c_key_gb, c_key_r, c_convert, c_scissor	# 26..2D
+	.long c_prim_depth, c_other_modes				# 2E, 2F
 	.long c_nop, c_nop, c_nop, c_nop, c_nop, c_nop, c_fill_rect, c_fill_color	# 30..37
-	.long c_nop, c_nop, c_nop, c_nop, c_nop, c_nop, c_nop, c_color_image	# 38..3F
+	.long c_fog_color, c_blend_color, c_prim_color, c_env_color	# 38..3B
+	.long c_combine, c_nop, c_mask_image, c_color_image		# 3C..3F
 	.text
 
 # ------------------------------------------------------------------ commands
@@ -323,7 +353,7 @@ c_other_modes:
 	movl %eax, om_hi
 	movl cmd_buf+4, %eax
 	movl %eax, om_lo
-	ret
+	jmp om_decode
 c_fill_color:
 	movl cmd_buf+4, %eax
 	movl %eax, fill_color
@@ -394,15 +424,42 @@ c_fill_rect:				# as an edge-walker primitive (flip set)
 	movl $0, ew+12
 	movl $0, ew+20
 	movl $0, ew+28
+	pushl %edi
+	movl $ew+32, %edi
+	xorl %eax, %eax
+	movl $36, %ecx
+	rep stosl
+	popl %edi
 	jmp edgewalk
 
-c_tri:
-	movl $0, %ecx			# the edge coefficients
-1:	movl cmd_buf(,%ecx,4), %eax
-	movl %eax, ew(,%ecx,4)
-	incl %ecx
-	cmpl $8, %ecx
-	jb 1b
+c_tri:					# ew[]: edges 0..7, shade 8..23, texture
+	pushl %esi			# 24..39, z 40..43 (angrylion rdp_tri_*)
+	pushl %edi
+	movl $ew, %edi
+	xorl %eax, %eax
+	movl $44, %ecx
+	rep stosl
+	movl $cmd_buf, %esi
+	movl $ew, %edi
+	movl $8, %ecx
+	rep movsl
+	movzbl cmd_buf+3, %edx
+	testl $4, %edx			# shade
+	jz 1f
+	movl $16, %ecx
+	rep movsl
+1:	movl $ew+24*4, %edi
+	testl $2, %edx			# texture
+	jz 2f
+	movl $16, %ecx
+	rep movsl
+2:	movl $ew+40*4, %edi
+	testl $1, %edx			# z
+	jz 3f
+	movl $4, %ecx
+	rep movsl
+3:	popl %edi
+	popl %esi
 	jmp edgewalk
 
 # ------------------------------------------------------------------ edge walker
@@ -451,6 +508,8 @@ edgewalk:
 	sarl $2, %eax
 	andl $~1, %eax
 	movl %eax, e_xlinc
+	call rdp_deduce
+	call ew_attr_setup
 
 	movl e_yl, %eax			# yllimit
 	testl $0x2000, %eax
@@ -586,7 +645,10 @@ edgewalk:
 11:	cmpl e_rx, %esi
 	jle 8f
 	movl %esi, e_rx
-8:	cmpl $3, %ebx
+8:	cmpl e_ldflag, %ebx		# the line's attributes
+	jne 20f
+	call ew_attr_line
+20:	cmpl $3, %ebx
 	jne .Lew_next
 	movl e_lx, %eax			# end of the line
 	movl %eax, span_lx(,%edi,4)
@@ -608,7 +670,12 @@ edgewalk:
 13:	movl $1, %eax
 12:	movb %al, span_valid(%edi)
 .Lew_next:
-	movl e_xlinc, %eax
+	movl %ebp, %eax			# next line: step the attributes
+	andl $3, %eax
+	cmpl $3, %eax
+	jne 21f
+	call ew_attr_add
+21:	movl e_xlinc, %eax
 	addl %eax, e_xleft
 	movl e_xrinc, %eax
 	addl %eax, e_xright
@@ -618,7 +685,197 @@ edgewalk:
 	CYCLE %eax
 	cmpl $3, %eax
 	je render_fill
-	ret				# (1/2-cycle and copy: not yet)
+	testl %eax, %eax
+	je render_1cycle
+	ret				# (2-cycle and copy: not yet)
+
+# ew_attr_setup: attributes and their derivatives from ew[8..43]
+# (angrylion edgewalker_for_prims)
+	.macro PAIR h, l, arr, i0, i1	# arr[i0] = hi halves, arr[i1] = lo
+	movl ew+4*\h, %eax
+	andl $0xFFFF0000, %eax
+	movl ew+4*\l, %edx
+	shrl $16, %edx
+	orl %edx, %eax
+	movl %eax, \arr+4*\i0
+	.if \i1 >= 0
+	movl ew+4*\h, %eax
+	shll $16, %eax
+	movl ew+4*\l, %edx
+	andl $0xFFFF, %edx
+	orl %edx, %eax
+	movl %eax, \arr+4*\i1
+	.endif
+	.endm
+ew_attr_setup:
+	PAIR 8, 12, at_v, 0, 1
+	PAIR 9, 13, at_v, 2, 3
+	PAIR 10, 14, at_dx, 0, 1
+	PAIR 11, 15, at_dx, 2, 3
+	PAIR 16, 20, at_de, 0, 1
+	PAIR 17, 21, at_de, 2, 3
+	PAIR 18, 22, at_dy, 0, 1
+	PAIR 19, 23, at_dy, 2, 3
+	PAIR 24, 28, at_v, 5, 6
+	PAIR 25, 29, at_v, 7, -1
+	PAIR 26, 30, at_dx, 5, 6
+	PAIR 27, 31, at_dx, 7, -1
+	PAIR 32, 36, at_de, 5, 6
+	PAIR 33, 37, at_de, 7, -1
+	PAIR 34, 38, at_dy, 5, 6
+	PAIR 35, 39, at_dy, 7, -1
+	movl ew+40*4, %eax
+	movl %eax, at_v+16
+	movl ew+41*4, %eax
+	movl %eax, at_dx+16
+	movl ew+42*4, %eax
+	movl %eax, at_de+16
+	movl ew+43*4, %eax
+	movl %eax, at_dy+16
+	xorl %ecx, %ecx			# r g b a: steps & ~0x1F, y and correction
+1:	movl at_dx(,%ecx,4), %eax	# steps SIGN(>> 14, 13)
+	andl $~0x1F, %eax
+	movl %eax, spans_dr(,%ecx,4)
+	sarl $14, %eax
+	shll $19, %eax
+	sarl $19, %eax
+	movl %eax, spans_cdr(,%ecx,4)
+	movl at_dy(,%ecx,4), %eax
+	sarl $14, %eax
+	shll $19, %eax
+	sarl $19, %eax
+	movl %eax, spans_drdy(,%ecx,4)
+	incl %ecx
+	cmpl $4, %ecx
+	jb 1b
+	movl at_dx+16, %eax		# z
+	movl %eax, spans_dr+16
+	sarl $10, %eax
+	shll $10, %eax
+	sarl $10, %eax
+	movl %eax, spans_cdz
+	movl at_dy+16, %eax
+	sarl $10, %eax
+	shll $10, %eax
+	sarl $10, %eax
+	movl %eax, spans_dzdy
+	xorl %ecx, %ecx			# s t w
+2:	movl at_dx+20(,%ecx,4), %eax
+	andl $~0x1F, %eax
+	movl %eax, spans_ds(,%ecx,4)
+	movl at_dy+20(,%ecx,4), %eax
+	andl $~0x7FFF, %eax
+	movl %eax, spans_dsdy(,%ecx,4)
+	incl %ecx
+	cmpl $3, %ecx
+	jb 2b
+	movl at_dy+16, %eax		# dzpix from the z derivatives' integers
+	call dz_part
+	pushl %eax
+	movl at_dx+16, %eax
+	call dz_part
+	addl (%esp), %eax
+	addl $4, %esp
+	andl $0xFFFF, %eax
+	call normalize_dzpix
+	andl $0xFFFF, %eax
+	movl %eax, spans_dzpix
+	movl ew+20, %edx		# do_offset = !(sign(dxhdy) ^ flip)
+	shrl $31, %edx
+	xorl e_flip, %edx
+	movl $0, e_ldflag		# ldflag = do_offset ? 3 : 0
+	testl %edx, %edx
+	jnz 3f
+	movl $3, e_ldflag
+3:	xorl %ecx, %ecx
+4:	xorl %eax, %eax			# diff
+	testl %edx, %edx
+	jnz 5f
+	pushl %edx
+	movl at_de(,%ecx,4), %eax
+	andl $~0x1FF, %eax
+	movl %eax, %edx
+	sarl $2, %edx
+	subl %edx, %eax			# deh - (deh >> 2)
+	movl at_dy(,%ecx,4), %edx
+	andl $~0x1FF, %edx
+	subl %edx, %eax
+	sarl $2, %edx
+	addl %edx, %eax			# - dyh + (dyh >> 2)
+	popl %edx
+5:	movl %eax, at_diff(,%ecx,4)
+	xorl %eax, %eax			# x step: (dx >> 8) & ~1 (not copy)
+	CYCLE %ebx
+	cmpl $2, %ebx
+	je 6f
+	movl at_dx(,%ecx,4), %eax
+	sarl $8, %eax
+	andl $~1, %eax
+6:	movl %eax, at_dxh(,%ecx,4)
+	incl %ecx
+	cmpl $8, %ecx
+	jb 4b
+	ret
+dz_part:				# (v >> 16) & 0xFFFF, folded to magnitude
+	shrl $16, %eax
+	testl $0x8000, %eax
+	jz 1f
+	notl %eax
+	andl $0x7FFF, %eax
+1:	ret
+normalize_dzpix:
+	testl $0xC000, %eax
+	jz 1f
+	movl $0x8000, %eax
+	ret
+1:	testl %eax, %eax
+	jnz 2f
+	movl $1, %eax
+	ret
+2:	cmpl $1, %eax
+	jne 3f
+	movl $3, %eax
+	ret
+3:	bsrl %eax, %ecx			# highest bit below 0x4000, doubled
+	movl $2, %eax
+	shll %cl, %eax
+	ret
+
+# ew_attr_line (edi = line): the line's start attributes
+ew_attr_line:
+	pushl %ebx
+	movl e_xright, %eax		# unscrx = SIGN(xright >> 16, 12)
+	sarl $16, %eax
+	shll $20, %eax
+	sarl $20, %eax
+	movl %eax, span_unscrx(,%edi,4)
+	movl e_xright, %ebx		# xfrac
+	shrl $8, %ebx
+	andl $0xFF, %ebx
+	xorl %ecx, %ecx
+1:	movl at_v(,%ecx,4), %eax
+	andl $~0x1FF, %eax
+	addl at_diff(,%ecx,4), %eax
+	movl at_dxh(,%ecx,4), %edx
+	imull %ebx, %edx
+	subl %edx, %eax
+	andl $~0x3FF, %eax
+	movl %ecx, %edx
+	imull $NSPAN*4, %edx
+	movl %eax, span_r(%edx,%edi,4)
+	incl %ecx
+	cmpl $8, %ecx
+	jb 1b
+	popl %ebx
+	ret
+ew_attr_add:
+	xorl %ecx, %ecx
+1:	movl at_de(,%ecx,4), %eax
+	addl %eax, at_v(,%ecx,4)
+	incl %ecx
+	cmpl $8, %ecx
+	jb 1b
+	ret
 
 # xclip(eax = x, s15.16-ish edge position) -> eax = clipped 13-bit x
 # (x in half-pixel units with a sticky bit); accumulates over / under
