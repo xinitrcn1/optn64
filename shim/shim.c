@@ -72,7 +72,8 @@ static void usage(void)
 	    "  --dump DIR is where captures go; frames are written only with --every N\n"
 	    "              [--dl-at N] [--gfx-at N] [--ctl]\n"
 	    "  --ctl reads commands on stdin between frames (emulation waits):\n"
-	    "    run N | hold HEX | tap HEX N | shot FILE.ppm | state | dl | gfx | quit\n"
+	    "    run N | hold HEX | tap HEX N | mash HEX LEN GAP COUNT | src FILE |\n"
+	    "    shot FILE.ppm | state | dl | gfx | quit\n"
 	    "              game.n64\n"
 	    "  --press holds controller word bits (layout.def BTN_* << 16) for LEN\n"
 	    "  frames (default 5) starting at FRAME\n");
@@ -105,14 +106,37 @@ static void dump_frame(uint32_t n, const uint8_t *fb, uint32_t w, uint32_t h)
 /* --ctl: read commands until one lets frames run; returns false on quit */
 static uint8_t *ctl_fb;
 static uint32_t ctl_w, ctl_h;
+static struct { long n, len, gap; uint32_t word; int phase; } mash;
+static FILE *ctl_src;
 static bool ctl_wait(uint32_t frame)
 {
 	char line[1100];
 	while (dbg.ctl_run <= 0) {
-		printf("ready %u\n", frame);
-		fflush(stdout);
-		if (!fgets(line, sizeof line, stdin))
-			return false;
+		if (mash.n > 0) {		/* mash: tap for len, release for gap */
+			if (mash.phase == 0) {
+				dbg.ctl_tap = mash.word;
+				dbg.ctl_run = mash.len;
+				mash.phase = 1;
+			} else {
+				dbg.ctl_tap = 0;
+				dbg.ctl_run = mash.gap;
+				mash.phase = 0;
+				mash.n--;
+			}
+			continue;
+		}
+		if (ctl_src) {			/* src FILE: commands from a file first */
+			if (!fgets(line, sizeof line, ctl_src)) {
+				fclose(ctl_src);
+				ctl_src = nullptr;
+				continue;
+			}
+		} else {
+			printf("ready %u\n", frame);
+			fflush(stdout);
+			if (!fgets(line, sizeof line, stdin))
+				return false;
+		}
 		char cmd[16], arg[1024] = "";
 		unsigned long n = 0, word = 0;
 		if (sscanf(line, "%15s %1023s", cmd, arg) < 1)
@@ -139,6 +163,19 @@ static bool ctl_wait(uint32_t frame)
 			printf("graphics capture requested\n");
 		} else if (cmd[0] == '#') {
 			continue;
+		} else if (!strcmp(cmd, "mash")) {
+			unsigned long len = 3, gap = 47, cnt = 1;
+			if (sscanf(line, "%*s %lx %lu %lu %lu", &word, &len, &gap, &cnt) >= 1) {
+				mash.word = (uint32_t)word;
+				mash.len = (long)len;
+				mash.gap = (long)gap;
+				mash.n = (long)cnt;
+				mash.phase = 0;
+			}
+		} else if (!strcmp(cmd, "src") && arg[0]) {
+			ctl_src = fopen(arg, "r");
+			if (!ctl_src)
+				printf("cannot open %s\n", arg);
 		} else if (!strcmp(cmd, "quit")) {
 			return false;
 		} else {

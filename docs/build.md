@@ -29,7 +29,7 @@ Debug builds add stderr diagnostics in the core (`DMSG`/`DHEX` macros in
 | `--state-at N` | after frame N the core sends RDRAM, CPU (gpr, hi, lo, fpr, cop0, pc) and SP memory; written as `sNNNNNN_rdram.bin` etc. into the `--dump` directory; repeatable; read with `tools/n64state.py` |
 | `--dl-at N` | the next two graphics tasks after frame N log every display-list command (`dl ADDR W0 W1`) to stderr; decode with `tools/f3dlog.py` |
 | `--gfx-at N` | the next two graphics tasks after frame N dump RDRAM and SP memory as they see them (`sNNNNNN_gfxA_rdram.bin`, `..._gfxB_...`) for `tools/gfxreplay.py` |
-| `--ctl` | interactive: between frames read `run N`, `hold HEX`, `tap HEX N`, `shot FILE.ppm`, `state`, `dl`, `gfx`, `quit` on stdin (`#` comments); a command file replays a session exactly; prints `ready FRAME` when waiting |
+| `--ctl` | interactive: between frames read `run N`, `hold HEX`, `tap HEX N`, `mash HEX LEN GAP COUNT`, `src FILE`, `shot FILE.ppm`, `state`, `dl`, `gfx`, `quit` on stdin (`#` comments); a command file replays a session exactly; prints `ready FRAME` when waiting |
 | `--press F:HEX[:N]` | hold controller word `HEX` (`BTN_*<<16`, PIF format) for N frames from frame F; repeatable |
 
 Keep dumps and logs under `work/` (gitignored), e.g.
