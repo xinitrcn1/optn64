@@ -24,8 +24,8 @@ rom_receive:
 	jne .Lbad
 	cmpl $ROM_MAX, %edx
 	ja .Lbad
-	cmpl $0x101000, %edx		# header + IPL3 + 1 MiB boot segment
-	jb .Lbad
+	cmpl $0x1000, %edx		# at least the header and IPL3 (shorter
+	jb .Lbad			# homebrew is zero-padded: rom is static)
 	movl %edx, rom_size
 	movl %edx, %ecx
 	movl $rom, %edx

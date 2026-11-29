@@ -52,6 +52,8 @@ pd_dram:	.space 4
 pd_cart:	.space 4
 pd_first:	.space 4
 pd_stale:	.space 4
+pd_lm:		.space 4
+pd_lw:		.space 4
 pi_len:		.space 4		# its length in bytes
 field_no:	.space 4
 ai_busy:	.space 4		# buffers in the AI FIFO (0..2)
@@ -585,10 +587,51 @@ pi_dma_to_ram:
 	popl %edx
 1:	movl %edx, pi_len
 	movl $1, pi_busy
-	imull $PI_CYC_BYTE, %edx
-	addl $PI_CYC_SETUP, %edx
+	call pi_dma_time
+	movl %eax, %edx
 	movl $EV_PI, %eax
 	jmp ev_schedule
+
+# pi_dma_time(edx = length) -> eax = ticks.  Each 128-byte block costs the
+# domain's latency (LAT + 1) and each halfword (PWD + 1) + (RLS + 1) RCP
+# cycles; a tick is 4/3 of an RCP cycle (fitted to the golden timings of
+# n64_pi_dma_test, n64brew "Peripheral Interface").
+pi_dma_time:
+	pushl %ebx
+	pushl %esi
+	movl $5*4, %ebx			# domain 1 timing registers, or domain 2
+	movl pi_regs+4, %eax		# for 0x05000000..0x0FFFFFFF
+	andl $0x1FFFFFFF, %eax
+	cmpl $0x05000000, %eax
+	jb 1f
+	cmpl $0x10000000, %eax
+	jae 1f
+	movl $9*4, %ebx
+1:	movl pi_regs(%ebx), %ecx	# LAT
+	andl $0xFF, %ecx
+	incl %ecx
+	movl %edx, %eax			# blocks = (len + mis + 127) / 128
+	movl pi_regs, %esi
+	andl $7, %esi
+	addl %esi, %eax
+	addl $127, %eax
+	shrl $7, %eax
+	imull %eax, %ecx		# ecx = latency total
+	movl pi_regs+4(%ebx), %eax	# PWD + 1 + RLS + 1 per halfword
+	andl $0xFF, %eax
+	movl pi_regs+12(%ebx), %esi
+	andl $3, %esi
+	leal 2(%eax,%esi), %eax
+	incl %edx
+	shrl $1, %edx
+	imull %edx, %eax
+	addl %ecx, %eax
+	leal (%eax,%eax,2), %eax	# * 3 / 4
+	shrl $2, %eax
+	addl $22, %eax			# and a fixed setup
+	popl %esi
+	popl %ebx
+	ret
 
 # pi_done -- event: the cartridge DMA completes
 	.globl pi_done
@@ -672,6 +715,10 @@ pi_done:
 	jns 10f
 	xorl %ebx, %ebx
 10:	movl $0, pd_first
+	movl pd_dram, %eax		# (the last block, for WR_LEN)
+	andl $7, %eax
+	movl %eax, pd_lm
+	movl %ebx, pd_lw
 	movl pd_cart, %esi
 	movl pd_dram, %edi
 	pushl %ebx
@@ -689,7 +736,15 @@ pi_done:
 	andl $~7, %eax
 	movl %eax, pd_dram
 	jmp 1b
-9:	movl pd_dram, %eax		# registers advance past the transfer
+9:	movl $0x7F, %eax		# WR_LEN reads 0x7F, less the last block's
+	movl pd_lm, %ecx		# misalignment when it stayed within its
+	movl %ecx, %edx			# first doubleword (golden files of
+	addl pd_lw, %edx		# n64_pi_dma_test; work/pidma)
+	cmpl $8, %edx
+	ja 11f
+	subl %ecx, %eax
+11:	movl %eax, pi_regs+3*4
+	movl pd_dram, %eax		# registers advance past the transfer
 	movl %eax, pi_regs
 	movl pd_cart, %eax
 	movl %eax, pi_regs+4
