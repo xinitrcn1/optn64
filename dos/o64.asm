@@ -945,6 +945,16 @@ exc_common:
 	mov dword [r_reason], R_EXC
 	jmp finish
 
+; atexit_tramp(eax=fn) -- runs in the flat code segment: core segments,
+; a near call, back to the loader
+atexit_tramp:
+	mov bx, SEL_FD
+	mov ds, bx
+	mov es, bx
+	cld
+	call eax
+	retf
+
 ; finish -- back to real mode (from any 32-bit state; DS = loader data)
 finish:
 	cli
@@ -1020,16 +1030,6 @@ rm_back:
 	out 0x21, al
 	sti
 	jmp report
-
-; atexit_tramp(eax=fn) -- runs in the flat code segment: core segments,
-; a near call, back to the loader
-atexit_tramp:
-	mov bx, SEL_FD
-	mov ds, bx
-	mov es, bx
-	cld
-	call eax
-	retf
 
 ; ------------------------------------------------------------ report
 
