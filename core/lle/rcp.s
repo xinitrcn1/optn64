@@ -33,14 +33,12 @@
 
 	.bss
 	.balign 4
-	.globl mi_regs, vi_regs, ai_regs, pi_regs, si_regs, sp_regs, dp_regs
+	.globl mi_regs, vi_regs, ai_regs, pi_regs, si_regs, dp_regs
 mi_regs:	.space 4*4
 vi_regs:	.space 16*4
 ai_regs:	.space 8*4
 pi_regs:	.space 16*4
 si_regs:	.space 8*4
-sp_regs:	.space 8*4
-sp_pc:		.space 4
 dp_regs:	.space 8*4
 ri_regs:	.space 8*4
 rdram_regs:	.space 16*4
@@ -888,215 +886,20 @@ pif_put:
 
 # ------------------------------------------------------------------ SP
 
-sp_r:
-	movl %eax, %edx
-	andl $0x000FFFFF, %edx
-	cmpl $0x80000, %edx
-	je 1f
-	cmpl $0x40020, %edx
-	jae io_r_none
-	cmpl $0x40000, %edx
-	jb io_r_none
-	REGIX
-	cmpl $7, %eax
-	je 2f
-	cmpl $5, %eax			# DMA_FULL / DMA_BUSY: never
-	je io_r_none
-	cmpl $6, %eax
-	je io_r_none
-	movl sp_regs(,%eax,4), %eax
-	ret
-1:	movl sp_pc, %eax
-	ret
-2:	movl sp_regs+7*4, %eax		# SEMAPHORE: read returns old, sets 1
-	movl $1, sp_regs+7*4
-	ret
+sp_r:	jmp sp_io_r			# (sp.s)
+sp_w:	jmp sp_io_w
 
-sp_w:
-	movl %eax, %ecx
-	andl $0x000FFFFF, %ecx
-	cmpl $0x80000, %ecx
-	je 1f
-	cmpl $0x40020, %ecx
-	jae 2f
-	cmpl $0x40000, %ecx
-	jb 2f
-	REGIX
-	cmpl $2, %eax
-	je sp_dma_read
-	cmpl $3, %eax
-	je sp_dma_write
-	cmpl $4, %eax
-	je sp_status_w
-	cmpl $7, %eax
-	je 3f
-	movl %edx, sp_regs(,%eax,4)
-2:	ret
-1:	andl $0xFFC, %edx
-	movl %edx, sp_pc
-	ret
-3:	movl $0, sp_regs+7*4		# SEMAPHORE write: release
-	ret
-
-# sp_dma_read(edx=RD_LEN): RDRAM -> DMEM/IMEM
-sp_dma_read:
-	pushl %ebx
-	pushl %esi
-	pushl %edi
-	pushl %ebp
-	movl %edx, sp_regs+2*4
-	call sp_dma_params		# ebx=len ecx=count ebp=skip esi=mem edi=dram
-1:	pushl %ecx
-	xorl %ecx, %ecx
-2:	movl %edi, %eax
-	addl %ecx, %eax
-	andl $0x007FFFFC, %eax
-	movl rdram(%eax), %eax
-	movl %esi, %edx
-	addl %ecx, %edx
-	andl $0x0FFC, %edx		# wrap within the selected 4 KiB
-	pushl %esi
-	andl $0x1000, %esi
-	orl %esi, %edx
-	popl %esi
-	movl %eax, spmem(%edx)
-	addl $4, %ecx
-	cmpl %ebx, %ecx
-	jb 2b
-	addl %ebx, %esi
-	addl %ebx, %edi
-	addl %ebp, %edi
-	popl %ecx
-	decl %ecx
-	jnz 1b
-	popl %ebp
-	popl %edi
-	popl %esi
-	popl %ebx
-	ret
-
-# sp_dma_write(edx=WR_LEN): DMEM/IMEM -> RDRAM
-sp_dma_write:
-	pushl %ebx
-	pushl %esi
-	pushl %edi
-	pushl %ebp
-	movl %edx, sp_regs+3*4
-	call sp_dma_params
-	pushl %edi
-	pushl %ecx
-	pushl %ebx
-1:	pushl %ecx
-	xorl %ecx, %ecx
-2:	movl %esi, %edx
-	addl %ecx, %edx
-	andl $0x0FFC, %edx
-	pushl %esi
-	andl $0x1000, %esi
-	orl %esi, %edx
-	popl %esi
-	movl spmem(%edx), %eax
-	movl %edi, %edx
-	addl %ecx, %edx
-	andl $0x007FFFFC, %edx
-	movl %eax, rdram(%edx)
-	addl $4, %ecx
-	cmpl %ebx, %ecx
-	jb 2b
-	addl %ebx, %esi
-	addl %ebx, %edi
-	addl %ebp, %edi
-	popl %ecx
-	decl %ecx
-	jnz 1b
-	popl %ebx			# invalidate the whole span
-	popl %ecx
-	leal (%ebx,%ebp), %eax
-	imull %eax, %ecx
-	popl %eax
-	call code_range_written
-	popl %ebp
-	popl %edi
-	popl %esi
-	popl %ebx
-	ret
-
-# sp_dma_params(edx=len reg) -> ebx=row bytes ecx=rows ebp=skip esi=mem edi=dram
-sp_dma_params:
-	movl %edx, %ebx
-	andl $0xFFF, %ebx
-	addl $8, %ebx
-	andl $~7, %ebx			# (len | 7) + 1
-	movl %edx, %ecx
-	shrl $12, %ecx
-	andl $0xFF, %ecx
-	incl %ecx
-	movl %edx, %ebp
-	shrl $20, %ebp
-	andl $0xFFF, %ebp
-	movl sp_regs, %esi
-	andl $0x1FF8, %esi
-	movl sp_regs+4, %edi
-	andl $0x00FFFFF8, %edi
-	ret
-
-# sp_status_w(edx=value): bit pairs clear/set (docs: n64brew SP_STATUS)
-sp_status_w:
-	movl sp_regs+4*4, %eax
-	testl $0x01, %edx
-	jz 1f
-	andl $~0x01, %eax		# clear halt
-1:	testl $0x02, %edx
-	jz 2f
-	orl $0x01, %eax			# set halt
-2:	testl $0x04, %edx
-	jz 3f
-	andl $~0x02, %eax		# clear broke
-3:	pushl %eax
-	testl $0x08, %edx
-	jz 4f
-	pushl %edx
-	movl $MI_SP, %eax
-	call mi_clear
-	popl %edx
-4:	testl $0x10, %edx
-	jz 5f
-	pushl %edx
-	movl $MI_SP, %eax
-	call mi_raise
-	popl %edx
-5:	popl %eax
-	testl $0x80, %edx		# intr on break
-	jz 6f
-	andl $~0x40, %eax
-6:	testl $0x100, %edx
-	jz 7f
-	orl $0x40, %eax
-7:	movl $9, %ecx			# signals 0-7: clear bit 9+2i, set bit 10+2i
-	pushl %ebx
-	movl $7, %ebx			# status bit for signal i
-8:	btl %ecx, %edx
-	jnc 9f
-	btrl %ebx, %eax
-9:	incl %ecx
-	btl %ecx, %edx
-	jnc 10f
-	btsl %ebx, %eax
-10:	incl %ecx
-	incl %ebx
-	cmpl $15, %ebx
-	jb 8b
-	popl %ebx
-	movl sp_regs+4*4, %ecx		# was halted, now running: a task starts
-	movl %eax, sp_regs+4*4
-	testl $1, %ecx
-	jz 11f
-	testl $1, %eax
-	jnz 11f
-	jmp rsp_start
-11:	ret
-
-# ------------------------------------------------------------------ DP
+# dp_reg_r(eax = register 0..7) / dp_reg_w(eax, edx): the DP registers as
+# the RSP's COP0 8..15 see them
+	.globl dp_reg_r, dp_reg_w
+dp_reg_r:
+	shll $2, %eax
+	orl $0x04100000, %eax
+	jmp dp_r
+dp_reg_w:
+	shll $2, %eax
+	orl $0x04100000, %eax
+	jmp dp_w
 
 dp_r:
 	REGIX
@@ -1154,7 +957,7 @@ dp_w:
 	.globl rcp_init
 rcp_init:
 	movl $0x02020102, mi_regs+4	# MI_VERSION
-	movl $0x01, sp_regs+4*4		# SP halted
+	call sp_init
 	movl $0x14, ri_regs+3*4		# RI_SELECT
 	movl $0x0E, ri_regs		# RI_MODE
 	movl $0x40, ri_regs+4		# RI_CONFIG

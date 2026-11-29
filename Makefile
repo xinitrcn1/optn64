@@ -21,12 +21,16 @@ CFLAGS=		-std=c23 -Wall -Wextra -Wpedantic ${SDL_CFLAGS}
 ASFLAGS=
 CORE_LDFLAGS=	-m elf_i386_fbsd -static --no-pie -z noexecstack -T core/common/core.ld
 
-COMMON_SRCS=	main.s plat.s link.s rom.s boot.s mem.s rcp.s cpu.s unit.s opt.s ops.s flash.s eeprom.s ai.s
-HLE_SRCS=	rsp.s rdp.s raster.s gfx.s audio.s jpeg.s
-# The LLE core models the machine itself and takes from core/common only
-# the platform, link, ROM, save-chip, AI-output and (for now) boot code.
-LLE_COMMON=	plat.s link.s rom.s boot.s flash.s eeprom.s ai.s
-LLE_SRCS=	main.s cpu.s mmu.s alu.s lsu.s fpu.s cache.s bus.s rcp.s rsp.s dp.s
+# core/common: host glue only (platform, shim link, ROM intake, audio out);
+# every emulation piece is a core's own.
+COMMON_SRCS=	main.s plat.s link.s rom.s ai.s
+HLE_EMU=	cpu.s codetrack.s ops.s mem.s rcp.s boot.s flash.s eeprom.s
+HLE_SRCS=	${HLE_EMU} unit.s opt.s rsp.s rdp.s raster.s gfx.s audio.s jpeg.s
+# The LLE core models the whole machine itself; from core/common it takes
+# only the host glue (its own main.s replaces the common one).
+LLE_COMMON=	plat.s link.s rom.s ai.s
+LLE_SRCS=	main.s cpu.s mmu.s alu.s lsu.s fpu.s cache.s bus.s rcp.s sp.s rsp.s vu.s dp.s \
+		boot.s flash.s eeprom.s
 
 .if ${DEBUG} != 0
 B=		build/debug

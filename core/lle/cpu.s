@@ -184,6 +184,10 @@ cpu_run:
 .Lstep:
 	movl $0, gpr			# r0 reads zero
 	movl $0, gpr+4
+	cmpl $0, rsp_run		# the RSP keeps pace with the CPU
+	je 1f
+	call rsp_catch_up
+1:
 	movl cyc_lo, %eax		# events due?
 	subl ev_dead, %eax
 	jns .Levents
