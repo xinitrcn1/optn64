@@ -51,6 +51,15 @@ blk_depth:	.space MAXL*4		# loop nesting (from back edges)
 	.set BWMAX, 1024
 bw_use:		.space BWMAX*4		# one block walk: per instruction
 bw_def:		.space BWMAX*4
+bw_word:	.space BWMAX*4
+	.set UTMAX, 16384		# the unit decoded once: all its blocks' words
+ut_word:	.space UTMAX*4
+ut_use:		.space UTMAX*4
+ut_def:		.space UTMAX*4
+ut_n:		.space 4
+blk_first:	.space MAXL*4		# first entry of each block in ut_*
+blk_n:		.space MAXL*4
+uw_end:		.space 4
 bw_n:		.space 4
 bw_s1:		.space 4
 bw_s2:		.space 4
@@ -487,40 +496,16 @@ block_prescan:
 	pushl %ebx
 	pushl %esi
 	call opt_pre_reset
-	movl %esi, %ebx
-	movl $256, %edx
+	movl cur, %eax
+	movl blk_first(,%eax,4), %esi
+	movl blk_n(,%eax,4), %ebx
+	addl %esi, %ebx
 1:	cmpl %ebx, %esi
-	je 2f
-	movl %esi, %eax
-	pushl %edx
-	call lead_find
-	popl %edx
-	testl %eax, %eax
-	jns 9f
-2:	IN_RAM %esi
 	jae 9f
-	decl %edx
-	jz 9f
-	movl (%esi), %eax
+	movl ut_word(,%esi,4), %eax
 	call opt_pre_insn
-	pushl %edx
-	call rec_decode
-	popl %edx
-	shll $4, %eax
-	movzbl op_tab+8(%eax), %ecx
-	cmpl $OK_NORMAL, %ecx
-	jne 3f
-	addl $4, %esi
+	incl %esi
 	jmp 1b
-3:	cmpl $OK_BR, %ecx		# branches: and the delay slot
-	jb 9f
-	cmpl $OK_JR, %ecx
-	ja 9f
-	leal 4(%esi), %ecx
-	IN_RAM %ecx
-	jae 9f
-	movl 4(%esi), %eax
-	call opt_pre_insn
 9:	popl %esi
 	popl %ebx
 	ret
@@ -734,6 +719,7 @@ bwalk:
 	jmp 5f
 4:	movl $0, bw_use(,%ebx,4)	# branch in a delay slot: a nop
 	movl $0, bw_def(,%ebx,4)
+	movl $0, bw_word(,%ebx,4)
 	incl %ebx
 5:	movl (%esi), %edx		# successors
 	cmpl $OK_JR, bw_kind
@@ -769,6 +755,7 @@ bwalk:
 
 # bw_add(eax=insn) -- append its use/def to the walk (ebx = count)
 bw_add:
+	movl %eax, bw_word(,%ebx,4)
 	call insn_ud
 	movl %eax, bw_use(,%ebx,4)
 	movl %edx, bw_def(,%ebx,4)
@@ -793,17 +780,35 @@ unit_liveness:
 	pushl %ebx
 	pushl %esi
 	pushl %edi
+	movl $0, ut_n
 	xorl %edi, %edi
 1:	cmpl nlead, %edi
 	jae 4f
-	movl %edi, %eax
+	movl %edi, %eax			# decode the block once into ut_*
 	call bwalk
+	movl ut_n, %esi
+	movl %esi, blk_first(,%edi,4)
+	movl bw_n, %eax
+	leal (%esi,%eax), %edx
+	cmpl $UTMAX, %edx
+	jbe 13f
+	xorl %eax, %eax			# (table full: treated as empty, exits all-live)
+	movl $-1, bw_s1
+	movl $-2, bw_s2
+13:	movl %eax, blk_n(,%edi,4)
+	addl %eax, ut_n
 	xorl %ecx, %ecx			# gen
 	xorl %edx, %edx			# kill
 	xorl %ebx, %ebx
-2:	cmpl bw_n, %ebx
+2:	cmpl blk_n(,%edi,4), %ebx
 	jae 3f
+	pushl bw_word(,%ebx,4)
+	popl ut_word(,%esi,4)
+	movl bw_def(,%ebx,4), %eax
+	movl %eax, ut_def(,%esi,4)
 	movl bw_use(,%ebx,4), %eax
+	movl %eax, ut_use(,%esi,4)
+	incl %esi
 	notl %edx
 	andl %edx, %eax
 	notl %edx
@@ -877,8 +882,6 @@ unit_weights:
 	xorl %edi, %edi			# weighted counts
 8:	cmpl nlead, %edi
 	jae 12f
-	movl %edi, %eax
-	call bwalk
 	movl blk_depth(,%edi,4), %ecx
 	cmpl $4, %ecx
 	jbe 9f
@@ -886,11 +889,14 @@ unit_weights:
 9:	addl %ecx, %ecx
 	movl $1, %esi
 	shll %cl, %esi			# weight
-	xorl %ebx, %ebx
-10:	cmpl bw_n, %ebx
+	movl blk_first(,%edi,4), %ebx
+	movl blk_n(,%edi,4), %eax
+	addl %ebx, %eax
+	movl %eax, uw_end
+10:	cmpl uw_end, %ebx
 	jae 11f
-	movl bw_use(,%ebx,4), %edx
-	orl bw_def(,%ebx,4), %edx
+	movl ut_use(,%ebx,4), %edx
+	orl ut_def(,%ebx,4), %edx
 	andl $-2, %edx
 13:	bsfl %edx, %ecx
 	jz 14f
@@ -921,23 +927,26 @@ nest:
 block_la:
 	pushl %ebx
 	pushl %esi
+	pushl %edi
 	movl %eax, %esi
-	call bwalk
 	movl lead(,%esi,4), %eax
 	movl %eax, la_base
+	movl blk_first(,%esi,4), %edi
+	shll $2, %edi			# (byte offset into ut_*)
 	movl blk_out(,%esi,4), %eax
 	movl %eax, o_liveout
-	movl bw_n, %ebx
+	movl blk_n(,%esi,4), %ebx
 	movl %ebx, la_n
 1:	decl %ebx
 	js 2f
 	movl %eax, la_tab(,%ebx,4)
-	movl bw_def(,%ebx,4), %edx
+	movl ut_def(%edi,%ebx,4), %edx
 	notl %edx
 	andl %edx, %eax
-	orl bw_use(,%ebx,4), %eax
+	orl ut_use(%edi,%ebx,4), %eax
 	jmp 1b
-2:	popl %esi
+2:	popl %edi
+	popl %esi
 	popl %ebx
 	ret
 
