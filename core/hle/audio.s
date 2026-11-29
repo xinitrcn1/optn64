@@ -60,16 +60,22 @@ au_tmp:		.space 4
 	addl $au_buf, \r
 	.endm
 
-# clamp eax to s16
-clamp16:
+# CLAMP16 -- clamp eax to s16 (the rare cases out of line)
+	.macro CLAMP16
 	cmpl $32767, %eax
-	jle 1f
+	jg .Lc16hi\@
+	cmpl $-32768, %eax
+	jl .Lc16lo\@
+.Lc16b\@:
+	.pushsection .text, 1
+.Lc16hi\@:
 	movl $32767, %eax
-	ret
-1:	cmpl $-32768, %eax
-	jge 2f
+	jmp .Lc16b\@
+.Lc16lo\@:
 	movl $-32768, %eax
-2:	ret
+	jmp .Lc16b\@
+	.popsection
+	.endm
 
 # rd16g(eax=guest addr) -> eax s16 ; wr16g(eax=addr, edx=value)
 rd16g:
@@ -325,7 +331,7 @@ a_mixer:
 	SPTR %edx
 	movswl (%edx), %ebx
 	addl %ebx, %eax
-	call clamp16
+	CLAMP16
 	movw %ax, (%edx)
 	incl %esi
 	incl %edi
@@ -460,22 +466,18 @@ resample_run:
 	andl $0xFC00, %ebx
 	shrl $8, %ebx
 	leal resample_lut(%ebx,%ebx), %ebx
-	xorl %ecx, %ecx			# accumulate 4 taps in edx
-	xorl %edx, %edx
-7:	leal (%esi,%ecx), %eax
+	xorl %edx, %edx			# accumulate 4 taps in edx
+	.irp i, 0, 1, 2, 3
+	leal \i(%esi), %eax
 	SPTR %eax
 	movswl (%eax), %eax
-	pushl %edx
-	movswl (%ebx,%ecx,2), %edx
-	imull %edx, %eax
-	popl %edx
+	movswl \i*2(%ebx), %ecx
+	imull %ecx, %eax
 	addl %eax, %edx
-	incl %ecx
-	cmpl $4, %ecx
-	jb 7b
+	.endr
 	movl %edx, %eax
 	sarl $15, %eax
-	call clamp16
+	CLAMP16
 	movl %edi, %edx
 	SPTR %edx
 	movw %ax, (%edx)
@@ -680,6 +682,8 @@ ad_emit:
 	.bss
 ah_l1:	.space 4
 ah_l2:	.space 4
+ah_n:	.space 4
+ah_src:	.space 4
 	.text
 ad_half:
 	pushl %ebp
@@ -694,24 +698,25 @@ ad_half:
 	movswl 16(%ebx,%ecx,2), %eax	# book2[i] * l2
 	imull ah_l2, %eax
 	addl %eax, %ebp
-	xorl %edx, %edx			# j
-2:	cmpl %ecx, %edx
-	jae 3f
+	testl %ecx, %ecx		# j = 0 .. i-1: book2[i-1-j] * src[j]
+	jz 3f
+	movl %ecx, ah_n
+	leal 14(%ebx,%ecx,2), %edx	# &book2[i-1]
+	movl %esi, ah_src
+2:	movl ah_src, %eax
+	movswl (%eax), %eax
+	addl $2, ah_src
 	pushl %ecx
-	subl %edx, %ecx
-	decl %ecx			# i-1-j
-	movswl 16(%ebx,%ecx,2), %eax
+	movswl (%edx), %ecx
+	imull %ecx, %eax
 	popl %ecx
-	pushl %edx
-	movswl (%esi,%edx,2), %edx
-	imull %edx, %eax
-	popl %edx
 	addl %eax, %ebp
-	incl %edx
-	jmp 2b
+	subl $2, %edx
+	decl ah_n
+	jnz 2b
 3:	movl %ebp, %eax
 	sarl $11, %eax
-	call clamp16
+	CLAMP16
 	movw %ax, (%edi,%ecx,2)
 	incl %ecx
 	cmpl $8, %ecx
@@ -735,6 +740,20 @@ em_dry:	.space 4
 em_wet:	.space 4
 em_gain: .space 16
 	.text
+# EMIX base, gain -- buf[base + k] = clamp(buf + (src * gain) >> 15)
+# (esi = src, ebp = k)
+	.macro EMIX base, gain
+	leal \base(%ebp), %edx
+	SPTR %edx
+	movl %esi, %eax
+	imull \gain, %eax
+	sarl $15, %eax
+	movswl (%edx), %ecx
+	addl %ecx, %eax
+	CLAMP16
+	movw %ax, (%edx)
+	.endm
+
 a_envmix:
 	movswl au_w0, %eax
 	movl %eax, au_vol+4
@@ -805,35 +824,35 @@ a_envmix:
 	movswl em_val+6, %edi		# r_vol
 	movl %ebx, %eax			# gains: l*dry r*dry l*wet r*wet
 	imull em_dry, %eax
-	call em_g
+	addl $0x4000, %eax		# gain = clamp((x + 0x4000) >> 15)
+	sarl $15, %eax
+	CLAMP16
 	movl %eax, em_gain
 	movl %edi, %eax
 	imull em_dry, %eax
-	call em_g
+	addl $0x4000, %eax		# gain = clamp((x + 0x4000) >> 15)
+	sarl $15, %eax
+	CLAMP16
 	movl %eax, em_gain+4
 	movl %ebx, %eax
 	imull em_wet, %eax
-	call em_g
+	addl $0x4000, %eax		# gain = clamp((x + 0x4000) >> 15)
+	sarl $15, %eax
+	CLAMP16
 	movl %eax, em_gain+8
 	movl %edi, %eax
 	imull em_wet, %eax
-	call em_g
+	addl $0x4000, %eax		# gain = clamp((x + 0x4000) >> 15)
+	sarl $15, %eax
+	CLAMP16
 	movl %eax, em_gain+12
 	leal MAIN/2(%ebp), %eax		# input sample
 	SPTR %eax
 	movswl (%eax), %esi
-	movl $DRY_L/2, %eax
-	movl em_gain, %edx
-	call em_mix
-	movl $DRY_R/2, %eax
-	movl em_gain+4, %edx
-	call em_mix
-	movl $WET_L/2, %eax
-	movl em_gain+8, %edx
-	call em_mix
-	movl $WET_R/2, %eax
-	movl em_gain+12, %edx
-	call em_mix
+	EMIX DRY_L/2, em_gain
+	EMIX DRY_R/2, em_gain+4
+	EMIX WET_L/2, em_gain+8
+	EMIX WET_R/2, em_gain+12
 	incl %ebp
 	cmpl $COUNT/2, %ebp
 	jb .Lem
@@ -856,24 +875,7 @@ a_envmix:
 	movl %eax, rdram+28(%esi)
 	ret
 
-em_g:	addl $0x4000, %eax		# gain = clamp((x + 0x4000) >> 15)
-	sarl $15, %eax
-	jmp clamp16
 
-# em_mix(eax=buffer base sample index, edx=gain, esi=src, ebp=k)
-em_mix:
-	addl %ebp, %eax
-	SPTR %eax
-	pushl %eax
-	movl %esi, %eax
-	imull %edx, %eax
-	sarl $15, %eax
-	popl %edx
-	movswl (%edx), %ecx
-	addl %ecx, %eax
-	call clamp16
-	movw %ax, (%edx)
-	ret
 
 
 # ------------------------------------------------------------------ nead (ABI 2)
@@ -1005,7 +1007,7 @@ n_addmixer:
 	SPTR %edx
 	movswl (%edx), %ebx
 	addl %ebx, %eax
-	call clamp16
+	CLAMP16
 	movw %ax, (%edx)
 	incl %esi
 	incl %edi
@@ -1028,7 +1030,7 @@ n_hilogain:				# gain (s8)(w0>>16) Q4.4, count w0&0xfff, dmem w1>>16
 	movswl (%edx), %eax
 	imull %ebp, %eax
 	sarl $4, %eax
-	call clamp16
+	CLAMP16
 	movw %ax, (%edx)
 	incl %edi
 	decl %ecx
@@ -1185,6 +1187,17 @@ ne_buf:	.space 16			# sample indices dl dr wl wr
 ne_in:	.space 4
 ne_n:	.space 4
 	.text
+# NEACC -- buf[k] = clamp(buf[k] + eax) (edx = buffer base sample index,
+# ebp = k)
+	.macro NEACC
+	addl %ebp, %edx
+	SPTR %edx
+	movswl (%edx), %ecx
+	addl %ecx, %eax
+	CLAMP16
+	movw %ax, (%edx)
+	.endm
+
 n_envmixer:
 	movl au_w0, %eax
 	shrl $12, %eax
@@ -1262,24 +1275,24 @@ n_envmixer:
 	movswl %ax, %edi		# edi = r
 	movl %ebx, %eax			# dl += l
 	movl ne_buf, %edx
-	call ne_acc
+	NEACC
 	movl %edi, %eax			# dr += r
 	movl ne_buf+4, %edx
-	call ne_acc
+	NEACC
 	movl %ebx, %eax			# l2 = (l * env2) >> 16 ^ x2
 	imull nd_env+8, %eax
 	sarl $16, %eax
 	xorl ne_x+8, %eax
 	movswl %ax, %eax
 	movl ne_buf+8, %edx
-	call ne_acc
+	NEACC
 	movl %edi, %eax			# r2
 	imull nd_env+8, %eax
 	sarl $16, %eax
 	xorl ne_x+12, %eax
 	movswl %ax, %eax
 	movl ne_buf+12, %edx
-	call ne_acc
+	NEACC
 	incl %ebp
 	testl $7, %ebp			# every 8 samples the envelopes step (u16)
 	jnz 2b
@@ -1294,15 +1307,6 @@ n_envmixer:
 	jmp 2b
 9:	ret
 
-# ne_acc(eax = value, edx = buffer base sample index, ebp = k): buf[k] += value
-ne_acc:
-	addl %ebp, %edx
-	SPTR %edx
-	movswl (%edx), %ecx
-	addl %ecx, %eax
-	call clamp16
-	movw %ax, (%edx)
-	ret
 
 n_resample:				# flags (w0>>16), pitch (u16)w0, state w1
 	movl au_w1, %eax
