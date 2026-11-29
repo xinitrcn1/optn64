@@ -319,6 +319,8 @@ rc_loadblock:
 	movl 8(%esp), %ecx
 	movl T_TMEM(%ecx), %edi
 	xorl %ebx, %ebx			# word index
+	testl $3, %esi
+	jz .Llb_fast
 1:	cmpl %ebp, %ebx
 	jae 9f
 	movl %ebx, %eax			# line = (w * dxt) >> 11; odd: swap words
@@ -340,6 +342,28 @@ rc_loadblock:
 	jnz 2b
 	incl %ebx
 	jmp 1b
+.Llb_fast:				# word-aligned source: 32 bits at a time,
+	testl %ebp, %ebp		# the line from a running w * dxt
+	jz 9f
+	movl %ebx, %eax			# odd line: swap words
+	shrl $11, %eax
+	andl $1, %eax
+	shll $2, %eax
+	addl 4(%esp), %ebx
+	.rept 2
+	movl %esi, %edx
+	andl $RDRAM_MASK, %edx
+	movl rdram(%edx), %edx
+	bswapl %edx			# guest byte order, as TMEM keeps it
+	movl %edi, %ecx
+	xorl %eax, %ecx
+	andl $0xFFF, %ecx
+	movl %edx, tmem(%ecx)
+	addl $4, %esi
+	addl $4, %edi
+	.endr
+	decl %ebp
+	jmp .Llb_fast
 9:	addl $12, %esp
 	popl %ebp
 	popl %edi
@@ -449,7 +473,32 @@ rc_loadtile:
 	shll $2, %eax			# odd row: swap 32-bit words
 	cmpl $3, timg_size
 	je .Lrow32
-	xorl %ecx, %ecx
+	movl 4(%esp), %ecx		# word-aligned source and length: 32 bits
+	testl $3, %ecx			# at a time
+	jnz 6f
+	testl $3, %esi
+	jnz 6f
+	shrl $2, %ecx
+	jz 3f
+	pushl %ebx
+	pushl %edi
+	movl %esi, %edi
+7:	movl %edi, %ebx
+	andl $RDRAM_MASK, %ebx
+	movl rdram(%ebx), %ebx
+	bswapl %ebx			# guest byte order, as TMEM keeps it
+	movl %edx, %esi
+	xorl %eax, %esi
+	andl $0xFFF, %esi
+	movl %ebx, tmem(%esi)
+	addl $4, %edi
+	addl $4, %edx
+	decl %ecx
+	jnz 7b
+	popl %edi
+	popl %ebx
+	jmp 3f
+6:	xorl %ecx, %ecx
 2:	cmpl 4(%esp), %ecx
 	jae 3f
 	pushl %ecx
