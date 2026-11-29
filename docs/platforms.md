@@ -239,9 +239,13 @@ in both.  The next commit's new path disabled, or 4 KiB of padding in its
 place, still gives 1287, so the loading phase moves with the core's
 layout, not with the rasterizer's work (not understood yet).
 
-A Sound Blaster 16 on the 486 board reboots the machine shortly after the
-core starts (also before this series, release core); measured without a
-card, `O64AUDIO=1` synthesizing anyway.
+These were measured without a card (`O64AUDIO=1` synthesizing anyway):
+until 23c1a14 every sound run rebooted the machine at its end (the
+loader ran the drivers' `O64_ATEXIT` on an unmapped page of the core's
+stack: a ring-0 page fault on its own stack). With a Sound Blaster 16
+on the 486 board, Mario Party 3 frames 1–600 run at 156.8 ms/frame
+(second half 154.7); without a card (audio muted, nearest texturing)
+at 93.3 / 79.1.
 
 ## The DOS core: `optn64-core-dos`
 
