@@ -232,6 +232,9 @@ gfx_task:
 	andl $RDRAM_MASK, %eax
 	movl %eax, dl_pc
 .Lcmd:
+	.ifdef DOS
+	call snd_tick			# the sound card's ring (core/dos/snd.s)
+	.endif
 	movl dl_pc, %esi
 	RD32 %esi, %eax			# w0
 	leal 4(%esi), %edx

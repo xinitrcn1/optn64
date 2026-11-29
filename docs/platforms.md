@@ -117,9 +117,16 @@ polled (8237 current address, GF1 voice position).
   emulation; a machine slower than real time never waits.
 - **Running dry** plays silence, never stale audio: the SB16 / codec
   ring is zeroed behind the card (what `P` passed); the GUS voices stop
-  at the end of the uploaded data (no loop unless the data wraps the
-  ring; then the stale DRAM past it is zeroed) and restart there.
-- The TSC resolves whole rings missed between two polls (SB16/codec).
+  at the end of the uploaded data and restart there. When the data wraps
+  the GUS ring, the voices loop only if the data ahead outlasts two
+  recent poll gaps (then the stale DRAM past it is zeroed too), else they
+  stop at the ring's end and the next poll restarts them at 0.
+- **Polls**: besides every buffer, `snd_tick` (DOS core only: each
+  display-list command in `gfx.s`, each slice end in `cpu.s`) polls every
+  20 ms by the TSC. On the P5 a frame can take longer than the ring lasts
+  (Smash: 0.85 s vs 0.51 s); without it the card would lap the ring and
+  replay the last buffer before the next poll zeroed it. The TSC still
+  resolves rings missed between two polls (`laps` in the header).
 
 | Card | How | Rate |
 |---|---|---|
@@ -150,6 +157,7 @@ Measured (86Box P54C 200, Mario Party 3, frames 1-120):
 | SB16 220h DMA 5 | 143.4 | 28149 nonzero frames, all equal | 31994.9 Hz (31995) |
 | GUS 220h DMA 1 / 240h DMA 5 | 143.4 | 28542, all equal | 1017.4 Hz (1017, forced) |
 | GUS MAX codec | 143.4 | 28531, all equal | 32000.0 Hz (32000) |
+| Smash Bros., 300 frames (530 ms/frame), SB16 / GUS | | 10656 (capture full) / 66407, all equal | 32006.0 Hz (32006) |
 
 The P5 runs this game slower than real time, so every buffer finds the
 card dry (lead 0-32 frames before a write) and plays it at once. With the

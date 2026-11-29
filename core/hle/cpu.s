@@ -202,6 +202,9 @@ ev_schedule:
 # run_events -- fire everything due, then start a new slice
 run_events:
 	pushl %ebx
+	.ifdef DOS
+	call snd_tick			# the sound card's ring (core/dos/snd.s)
+	.endif
 	xorl %ebx, %ebx
 1:	cmpl $0, ev_on(,%ebx,4)
 	je 2f

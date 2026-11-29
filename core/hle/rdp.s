@@ -590,6 +590,9 @@ rdp_run_dp:
 	movl dp_regs+2*4, %esi		# CURRENT
 1:	cmpl dp_regs+4, %esi		# END
 	jae 9f
+	.ifdef DOS
+	call snd_tick			# the sound card's ring (core/dos/snd.s)
+	.endif
 	movl %esi, %eax
 	andl $RDRAM_MASK & ~7, %eax
 	movl rdram(%eax), %ecx		# w0

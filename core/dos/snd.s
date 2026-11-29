@@ -64,7 +64,7 @@
 	.set SH_POLLS, 76
 	.set SH_CAPLOST, 80		# frames not captured (buffer full)
 	.set SH_CAPMAX, 84		# capture buffer size, bytes
-	.set SH_CAPMS, 88		# reserved
+	.set SH_LAPS, 88		# polls that found the card a whole ring further
 	.set SH_EXTRA, 92		# driver-specific (GUS: voices, FC)
 	.set SH_T0, 108			# rdtsc at the (last) start of the ring, u64
 	.set SH_T1, 116			# rdtsc at the end (O64_ATEXIT), u64
@@ -104,6 +104,9 @@ snd_tschz:	.space 4
 snd_run:	.space 4		# the card is playing
 snd_force:	.space 4		# O64RATE: card rate forced (tests pacing)
 snd_lead:	.space 4		# O64LEAD + 1: queued frames allowed (0: n)
+snd_dry:	.space 4		# the card ran dry since the last write
+snd_tnext:	.space 4		# rdtsc (low) of the next snd_tick poll
+snd_tivl:	.space 4		# TSC ticks between them
 
 	.section .rodata
 s_o64snd:	.asciz "O64SND="
@@ -133,6 +136,10 @@ snd_init:
 	call o64_call
 	movl %eax, snd_tschz
 	movl %eax, snd_hdr+SH_TSCHZ
+	xorl %edx, %edx
+	movl $TICK_DIV, %ecx
+	divl %ecx
+	movl %eax, snd_tivl
 	movl $O64_ENV, %eax
 	call o64_call
 	movl %eax, snd_env
@@ -317,6 +324,7 @@ snd_play:
 	xorl %eax, %eax
 	call *D_WRITE(%ebp)
 11:	addl %ebx, snd_W
+	movl $0, snd_dry
 	call *D_COMMIT(%ebp)
 9:	popl %ebp
 	popl %edi
@@ -367,6 +375,8 @@ snd_restart:
 	movl %edx, snd_tsc+4
 	movl %eax, snd_hdr+SH_T0
 	movl %edx, snd_hdr+SH_T0+4
+	addl snd_tivl, %eax
+	movl %eax, snd_tnext
 	DMSG "snd: rate "
 	DHEX snd_rate
 	DMSG " card "
@@ -375,6 +385,21 @@ snd_restart:
 	popl %edi
 	popl %ebx
 	ret
+
+# snd_tick -- from the core's busy loops (display lists, slice ends): poll
+# every TICK_DIV-th of a second by the TSC, so a ring never laps between two
+# polls however long a frame takes (the zeroing behind the card and the GUS
+# voices' end need a poll before the card gets around again)
+	.set TICK_DIV, 50
+	.globl snd_tick
+snd_tick:
+	cmpl $0, snd_run
+	je 9f
+	rdtsc
+	subl snd_tnext, %eax
+	js 9f
+	call snd_poll			# (which sets the next one)
+9:	ret
 
 # snd_poll -- read the play position: advance P over what was played (the
 # driver zeroes / records it), resync W after an underrun
@@ -398,6 +423,8 @@ snd_poll:
 	sbbl snd_tsc+4, %edx
 	movl %ecx, snd_tsc
 	movl %esi, snd_tsc+4
+	addl snd_tivl, %ecx		# the next snd_tick poll
+	movl %ecx, snd_tnext
 	testl %edx, %edx		# frames by the TSC since the last poll
 	jnz 1f
 	mull snd_k
@@ -422,6 +449,10 @@ snd_poll:
 	jb 5f
 	leal -RING(%ebx), %edi
 	movl $RING, %ebx
+	incl snd_hdr+SH_LAPS
+	DMSG "snd: lapped, frames "
+	DHEX %edi
+	DNL
 5:	movl %esi, %eax
 	andl $RMASK, %eax
 	movl $RING, %ecx
@@ -448,7 +479,10 @@ snd_poll:
 	cmpl $GUARD, %eax
 	jge 8f
 	jmp 11f
-9:	incl snd_hdr+SH_UNDER
+9:	cmpl $0, snd_dry		# (counted once per dry spell)
+	jne 11f
+	movl $1, snd_dry
+	incl snd_hdr+SH_UNDER
 11:	movl snd_P, %eax
 	addl $GUARD, %eax
 	movl %eax, snd_W
