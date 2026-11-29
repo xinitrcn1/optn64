@@ -2805,6 +2805,8 @@ raster_texrect:
 	xorl $2, %eax
 	andl $RDRAM_MASK, %eax
 	movzwl rdram(%eax), %eax
+	testl $TFM_RGBC, tf_mode	# a constant colour: by tables
+	jnz .Ltfbt\@
 	movl rgba16_lut(,%eax,4), %eax
 	testl %ecx, %ecx
 	jz .Ltfb8\@
@@ -2840,6 +2842,37 @@ raster_texrect:
 	addl tr_sx, %ebx
 	decl %edi
 	jnz .Ltfbl\@
+	jmp .Ltfbe\@
+.Ltfbt\@:				# memory word eax, alpha ecx
+	btl %ecx, tfb_ok
+	jc .Ltfbu\@
+	call tfb_build
+.Ltfbu\@:
+	pushl %ebx
+	leal (%ecx,%ecx,2), %ebx	# tfb_t + a * 192
+	shll $6, %ebx
+	addl $tfb_t, %ebx
+	movl %eax, %edx
+	shrl $11, %edx
+	movzwl (%ebx,%edx,2), %ecx
+	movl %eax, %edx
+	shrl $6, %edx
+	andl $31, %edx
+	orw 64(%ebx,%edx,2), %cx
+	shrl $1, %eax
+	andl $31, %eax
+	orw 128(%ebx,%eax,2), %cx
+	popl %ebx
+	.ifdef DEBUG
+	incl st_px
+	.endif
+	orl $1, %ecx
+	movl %ebp, %eax
+	xorl $2, %eax
+	andl $RDRAM_MASK, %eax
+	movw %cx, rdram(%eax)
+	jmp .Ltfb6\@
+.Ltfbe\@:
 .endm
 
 # The second fast row (tf_on = 2): R,G,B TEXEL0's or a constant, alpha
@@ -2898,6 +2931,10 @@ tf_ci:		.space 4		# tf_on 1, CI texels: 8 / 4 bits, else 0
 tf_pal:		.space 4		# palette << 4 (CI4)
 tf_thr24:	.space 4		# tf_thr << 24
 tf_lidx:	.space 4		# last palette index
+tfb_p:		.space 4		# colour of the blend tables (+ 1 << 24:
+					# none yet)
+tfb_ok:		.space 32		# bit per alpha: tfb_t[a] built
+tfb_t:		.space 256*96*2		# [a][R, G, B][m5] -> packed bits
 tf_rgb:		.space 4		# constant R,G,B (TFM_RGBC)
 tf_ac:		.space 4		# the constant factor (TFM_AMUL)
 tf_comb:	.space 4
@@ -2988,6 +3025,17 @@ tf_check:
 	andl $0x00FFFFFF, %eax
 	movl %eax, tf_rgb
 	orl $TFM_RGBC, tf_mode
+	cmpl tfb_p, %eax		# another colour: the blend tables again
+	je 6f
+	movl %eax, tfb_p
+	movl $0, tfb_ok
+	movl $0, tfb_ok+4
+	movl $0, tfb_ok+8
+	movl $0, tfb_ok+12
+	movl $0, tfb_ok+16
+	movl $0, tfb_ok+20
+	movl $0, tfb_ok+24
+	movl $0, tfb_ok+28
 6:	movl pp_cx+CX_KA, %eax		# alpha: TEXEL0's, or times a constant
 	cmpl $cx_a_copy, %eax
 	jne 7f
@@ -3095,6 +3143,53 @@ tf_ci_check:
 	jb 4b
 	popl %ebx
 9:	ret
+
+# tfb_build(ecx=alpha) -- tfb_t[a]: for the constant colour tf_rgb, each
+# 5-bit memory channel blended IN*A + MEM*(1-A) as bx_inv does and packed
+# as fb_write16 (R << 11, G << 6, B << 1); keeps every register
+tfb_build:
+	pushal
+	btsl %ecx, tfb_ok
+	leal (%ecx,%ecx,2), %edi	# &tfb_t[a]
+	shll $6, %edi
+	addl $tfb_t, %edi
+	xorl %esi, %esi			# channel
+1:	xorl %ebx, %ebx			# m5
+2:	movl %ebx, %eax
+	call exp5			# M (as rgba16_lut)
+	movl %eax, %edx
+	movzbl tf_rgb(%esi), %eax	# P
+	subl %edx, %eax			# BXCH
+	leal (%eax,%ecx), %ebp
+	subl %ecx, %eax
+	movl qsq(,%ebp,4), %ebp
+	subl qsq(,%eax,4), %ebp
+	movl %edx, %eax
+	shll $8, %eax
+	subl %edx, %eax
+	addl %eax, %ebp
+	movl %ebp, %eax
+	shrl $8, %eax
+	leal 1(%ebp,%eax), %eax
+	shrl $8, %eax
+	shrl $3, %eax			# top five bits, packed
+	pushl %ecx
+	movb tfb_sh(%esi), %cl
+	shll %cl, %eax
+	popl %ecx
+	movw %ax, (%edi)
+	addl $2, %edi
+	incl %ebx
+	cmpl $32, %ebx
+	jb 2b
+	incl %esi
+	cmpl $3, %esi
+	jb 1b
+	popal
+	ret
+	.section .rodata
+tfb_sh:	.byte 11, 6, 1
+	.text
 
 # tf_span(ebx=first s 16.16 from the origin, edi=pixels; esi=tp) -> CF
 # clear when every s of the row is a texel the wrap leaves as it is
