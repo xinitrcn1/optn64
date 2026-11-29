@@ -292,17 +292,26 @@ vesa_present:
 	movl vs_shp, %edi
 	cmpl $0, vs_valid
 	je 1f
-	pushl %esi
-	pushl %edi
 	movl %ecx, %edx
-	repe cmpsl
-	popl %edi
-	popl %esi
-	je .Ldnext			# the same row
-	incl %ecx			# first changed word: n - (ecx + 1)
-	negl %ecx
-	addl %edx, %ecx
-	movl %ecx, vs_i0
+	xorl %ecx, %ecx			# first changed word (four per step)
+	leal -4(%edx), %ebx
+2:	cmpl %ebx, %ecx
+	jg 3f
+	.rept 4
+	movl (%esi,%ecx,4), %eax
+	cmpl (%edi,%ecx,4), %eax
+	jne 5f
+	incl %ecx
+	.endr
+	jmp 2b
+3:	cmpl %edx, %ecx
+	jae .Ldnext			# the same row
+	movl (%esi,%ecx,4), %eax
+	cmpl (%edi,%ecx,4), %eax
+	jne 5f
+	incl %ecx
+	jmp 3b
+5:	movl %ecx, vs_i0
 	leal -1(%edx), %eax		# last changed word, from the end
 2:	movl (%esi,%eax,4), %ebx
 	cmpl (%edi,%eax,4), %ebx
