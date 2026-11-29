@@ -286,7 +286,9 @@ wb_push:				# a store of one word
 	addl wb_n, %ecx
 	decl %ecx
 	andl $3, %ecx
-	addl $UC_WORD, wb_t(,%ecx,4)
+	addl $8, wb_t(,%ecx,4)		# (a doubleword is one bus transfer:
+					# 40 cycles; four drain within
+					# n64-systemtest's 70-loop gap)
 	popl %edx
 	popl %ecx
 	ret
