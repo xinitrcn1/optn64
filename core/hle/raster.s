@@ -2782,6 +2782,93 @@ raster_texrect:
 .Ltfpe\@:
 	.endm
 
+# TFQPAIR off -- the indices in al, ah to the image word at ebp + off (the
+# alpha compare per pixel; esi, edx, ecx clobbered)
+	.macro TFQPAIR off
+	movzbl %al, %ecx
+	movl pal16(,%ecx,4), %edx
+	movzbl %ah, %ecx
+	movl %ecx, tf_lidx
+	movl pal16(,%ecx,4), %esi
+	movl tf_thr24, %ecx
+	cmpl %ecx, %edx
+	jb .Ltqs\@
+	cmpl %ecx, %esi
+	jb .Ltqs\@
+	.ifdef DEBUG
+	addl $2, st_px
+	.endif
+	shll $16, %edx
+	movw %si, %dx
+	leal \off(%ebp), %ecx
+	andl $RDRAM_MASK, %ecx
+	movl %edx, rdram(%ecx)
+	jmp .Ltqe\@
+.Ltqs\@:
+	cmpl %ecx, %edx			# one by one
+	jb 1f
+	.ifdef DEBUG
+	incl st_px
+	.endif
+	leal \off(%ebp), %ecx
+	xorl $2, %ecx
+	andl $RDRAM_MASK, %ecx
+	movw %dx, rdram(%ecx)
+	movl tf_thr24, %ecx
+1:	cmpl %ecx, %esi
+	jb .Ltqe\@
+	.ifdef DEBUG
+	incl st_px
+	.endif
+	leal \off+2(%ebp), %ecx
+	xorl $2, %ecx
+	andl $RDRAM_MASK, %ecx
+	movw %si, rdram(%ecx)
+.Ltqe\@:
+	.endm
+
+# TFC8Q -- TFC8P four texels at a time (tfq_ok: texel quads aligned with
+# pixel pairs, no TMEM wrap in the row): a TMEM word is four indices
+	.macro TFC8Q
+.Ltfqh\@:
+	testl $0x30000, %ebx		# to a texel quad
+	jz .Ltfqa\@
+	pushl %edi
+	movl $1, %edi
+	TFC8
+	popl %edi
+	decl %edi
+	jmp .Ltfqh\@
+.Ltfqa\@:
+	cmpl $4, %edi
+	jb .Ltfqt\@
+	movl %ebx, %eax
+	andl $0xFFFF, %eax
+	movl %eax, tf_frac
+	sarl $16, %ebx			# whole texels
+.Ltfql\@:
+	movl %ebx, %ecx
+	xorl tf_xs, %ecx
+	addl tf_row, %ecx
+	movl tmem(%ecx), %eax		# indices of texels s .. s+3 (bytes)
+	TFQPAIR 0
+	shrl $16, %eax
+	TFQPAIR 4
+	addl $4, %ebx
+	addl $8, %ebp
+	subl $4, %edi
+	cmpl $4, %edi
+	jae .Ltfql\@
+	shll $16, %ebx
+	orl tf_frac, %ebx
+	movl $tp0, %esi
+.Ltfqt\@:
+	testl %edi, %edi
+	jz .Ltfqe\@
+	TFC8
+.Ltfqe\@:
+	.endm
+
 	.macro TFC4
 .Ltfc4\@:
 	movl %ebx, %eax
@@ -2875,7 +2962,11 @@ raster_texrect:
 	je 6f
 	TFC8
 	jmp 5f
-6:	TFC8P
+6:	call tfq_ok			# four texels per step?
+	jc 7f
+	TFC8Q
+	jmp 5f
+7:	TFC8P
 	jmp 5f
 4:	TFC4
 5:	movl tf_lidx, %eax		# the last texel, decoded
@@ -3093,6 +3184,7 @@ tf_ci:		.space 4		# tf_on 1, CI texels: 8 / 4 bits, else 0
 tf_pal:		.space 4		# palette << 4 (CI4)
 tf_thr24:	.space 4		# tf_thr << 24
 tf_lidx:	.space 4		# last palette index
+tf_frac:	.space 4		# (TFC8Q: s's fraction)
 tfb_p:		.space 4		# colour of the blend tables (+ 1 << 24:
 					# none yet)
 tfb_ok:		.space 32		# bit per alpha: tfb_t[a] built
@@ -3356,6 +3448,40 @@ tfb_build:
 	.section .rodata
 tfb_sh:	.byte 11, 6, 1
 	.text
+
+# tfq_ok(ebx=s 16.16, edi=pixels, ebp=image address) -> CF clear when the
+# row can go four texels at a time (TFC8Q): one texel per pixel, the pixel
+# at the first texel quad starts an image word, the row's TMEM bytes do
+# not wrap
+tfq_ok:
+	cmpl $0x10000, tr_sx
+	jne 8f
+	movl %ebx, %eax			# pixels to the quad: (-s) & 3
+	sarl $16, %eax
+	negl %eax
+	andl $3, %eax
+	leal (%ebp,%eax,2), %edx
+	testl $2, %edx
+	jnz 8f
+	movl %edi, %edx
+	subl %eax, %edx
+	cmpl $4, %edx
+	jl 8f
+	movl tf_row, %edx		# row + (last s | 7) within TMEM
+	testl %edx, %edx
+	js 8f
+	movl %ebx, %eax
+	sarl $16, %eax
+	addl %edi, %eax
+	decl %eax
+	orl $7, %eax
+	addl %edx, %eax
+	cmpl $0xFFF, %eax
+	ja 8f
+	clc
+	ret
+8:	stc
+	ret
 
 # tf_span(ebx=first s 16.16 from the origin, edi=pixels; esi=tp) -> CF
 # clear when every s of the row is a texel the wrap leaves as it is
