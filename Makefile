@@ -26,16 +26,17 @@ CORE_LDFLAGS=	-m elf_i386_fbsd -static --no-pie -z noexecstack -T core/common/co
 COMMON_SRCS=	main.s plat.s link.s rom.s ai.s
 HLE_EMU=	cpu.s codetrack.s ops.s mem.s rcp.s boot.s flash.s eeprom.s
 HLE_SRCS=	${HLE_EMU} unit.s opt.s rsp.s rdp.s raster.s gfx.s audio.s jpeg.s
-LLE_SRCS=	rsp.s
-# until the LLE core has its own, it borrows the HLE core's CPU, memory map,
-# RCP registers, boot and save chips, and draws DP lists with the HLE RDP
-LLE_BORROW=	${HLE_EMU} rdp.s raster.s
+# The LLE core models the machine itself and takes from core/common only
+# the platform, link, ROM, save-chip, AI-output and (for now) boot code.
+LLE_COMMON=	plat.s link.s rom.s boot.s flash.s eeprom.s ai.s
+LLE_SRCS=	main.s cpu.s mmu.s alu.s lsu.s fpu.s cache.s bus.s rcp.s rsp.s dp.s
 
 .if ${DEBUG} != 0
 B=		build/debug
 ASFLAGS+=	--defsym DEBUG=1 -g
 CFLAGS+=	-DOPTN64_DEBUG -g -O1
 COMMON_SRCS+=	debug.s
+LLE_COMMON+=	debug.s
 HLE_SRCS+=	replay.s
 EXTRA=		${B}/optn64-gfxreplay
 .if ${PROFILE} != 0
@@ -63,7 +64,8 @@ ${GEN}/layout.h ${GEN}/layout.inc: tools/layout.def tools/genlayout.py
 
 # Each core assembles the common sources itself (--defsym HLE / LLE), with
 # its own generated recompiler.
-.for f in hle lle
+
+.for f in hle
 F_${f}=		${f:S/hle/HLE/:S/lle/LLE/}
 ${GEN}/${f}/rec_gen.s ${GEN}/${f}/rec_kinds.inc: tools/mips.spec tools/genrec.py
 	@mkdir -p ${GEN}/${f}
@@ -73,10 +75,19 @@ ${B}/${f}/rec_gen.o: ${GEN}/${f}/rec_gen.s ${INCS}
 	@mkdir -p ${B}/${f}
 	${AS} ${ASFLAGS} --defsym ${F_${f}}=1 -I core/common -I ${GEN} -I ${GEN}/${f} -o ${.TARGET} ${GEN}/${f}/rec_gen.s
 
-OBJS_${f}=	${B}/${f}/rec_gen.o
-.for s in ${COMMON_SRCS}
+OBJS_${f}=
+.endfor
+OBJS_hle=	${B}/hle/rec_gen.o
+F_lle=		LLE
+.for f in hle lle
+.if ${f} == hle
+F_COMMON=	${COMMON_SRCS}
+.else
+F_COMMON=	${LLE_COMMON}
+.endif
+.for s in ${F_COMMON}
 OBJS_${f}+=	${B}/${f}/common_${s:.s=.o}
-${B}/${f}/common_${s:.s=.o}: core/common/${s} ${INCS} ${GEN}/${f}/rec_kinds.inc
+${B}/${f}/common_${s:.s=.o}: core/common/${s} ${INCS} ${GEN}/hle/rec_kinds.inc
 	@mkdir -p ${B}/${f}
 	${AS} ${ASFLAGS} --defsym ${F_${f}}=1 -I core/common -I ${GEN} -I ${GEN}/${f} -o ${.TARGET} core/common/${s}
 .endfor
@@ -90,15 +101,9 @@ ${B}/hle/${s:.s=.o}: core/hle/${s} ${INCS} ${GEN}/hle/rec_kinds.inc
 .endfor
 .for s in ${LLE_SRCS}
 OBJS_lle+=	${B}/lle/${s:.s=.o}
-${B}/lle/${s:.s=.o}: core/lle/${s} ${INCS} ${GEN}/lle/rec_kinds.inc
+${B}/lle/${s:.s=.o}: core/lle/${s} core/lle/lle.inc ${INCS}
 	@mkdir -p ${B}/lle
-	${AS} ${ASFLAGS} --defsym LLE=1 -I core/common -I core/lle -I ${GEN} -I ${GEN}/lle -o ${.TARGET} core/lle/${s}
-.endfor
-.for s in ${LLE_BORROW}
-OBJS_lle+=	${B}/lle/hle_${s:.s=.o}
-${B}/lle/hle_${s:.s=.o}: core/hle/${s} ${INCS} ${GEN}/lle/rec_kinds.inc
-	@mkdir -p ${B}/lle
-	${AS} ${ASFLAGS} --defsym LLE=1 -I core/common -I core/hle -I ${GEN} -I ${GEN}/lle -o ${.TARGET} core/hle/${s}
+	${AS} ${ASFLAGS} --defsym LLE=1 -I core/common -I core/lle -I ${GEN} -o ${.TARGET} core/lle/${s}
 .endfor
 
 ${B}/optn64-core: ${OBJS_hle} core/common/core.ld

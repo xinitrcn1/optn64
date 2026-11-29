@@ -1,0 +1,418 @@
+# optn64 LLE core: VR4300 primary caches.
+#
+# I-cache 16 KiB, 32-byte lines; D-cache 8 KiB, 16-byte lines, write-back
+# with write allocation; both direct-mapped, indexed by virtual address and
+# tagged with the physical page (VR4300 User's Manual, ch. 11).  Lines hold
+# real data, so a cached read after an uncached write sees stale contents
+# until the line is invalidated, as on hardware.  TagLo: PTagLo (paddr
+# 31:12) in bits 27:8, PState in 7:6 (D valid = 3, I valid = 2), as
+# n64-systemtest tests/cop0 expects.
+#
+# Miss and uncached costs are charged in cycles (first approximations to be
+# tuned against timing tests).
+
+	.include "defs.inc"
+	.include "lle.inc"
+
+	.set IC_LINES, 512
+	.set DC_LINES, 512
+	.set IC_MISS, 48		# cycles: I-cache line fill
+	.set DC_MISS, 40		# D-cache line fill
+	.set DC_WB, 40			# dirty line write-back
+	.set UC_WORD, 32		# uncached word access
+
+	.bss
+	.balign 16
+# line: tag (paddr >> 12), flags (bit0 valid, bit1 dirty), pad, data
+ic_tag:		.space IC_LINES*4
+ic_flags:	.space IC_LINES*4
+ic_data:	.space IC_LINES*32	# words in guest order, native endianness
+dc_tag:		.space DC_LINES*4
+dc_flags:	.space DC_LINES*4
+dc_data:	.space DC_LINES*16
+	.text
+
+	.macro CHARGE n
+	addl $\n, cyc_lo
+	adcl $0, cyc_hi
+	.endm
+
+# ------------------------------------------------------------------ I-cache
+
+# ic_fetch(eax = vaddr, edx = paddr) -> eax = instruction word
+	.globl ic_fetch
+ic_fetch:
+	pushl %esi
+	movl %eax, %esi
+	shrl $5, %esi
+	andl $IC_LINES-1, %esi		# line index
+	movl %edx, %ecx
+	shrl $12, %ecx
+	testl $1, ic_flags(,%esi,4)
+	jz 1f
+	cmpl %ecx, ic_tag(,%esi,4)
+	je 2f
+1:	pushl %eax			# miss: fill the line
+	pushl %edx
+	movl %esi, %eax
+	call ic_fill
+	popl %edx
+	popl %eax
+2:	shrl $2, %eax			# word within the line
+	andl $7, %eax
+	shll $5, %esi
+	movl ic_data(%esi,%eax,4), %eax
+	popl %esi
+	ret
+
+# ic_fill(eax = line, edx = paddr in the line): read 8 words from memory
+ic_fill:
+	pushl %ebx
+	pushl %edi
+	movl %eax, %ebx
+	movl %edx, %eax
+	shrl $12, %eax
+	movl %eax, ic_tag(,%ebx,4)
+	movl $1, ic_flags(,%ebx,4)
+	andl $~31, %edx
+	movl %ebx, %edi
+	shll $5, %edi
+	addl $ic_data, %edi
+	movl $8, %ebx
+3:	pushl %edx
+	movl %edx, %eax
+	call rd32
+	movl %eax, (%edi)
+	popl %edx
+	addl $4, %edx
+	addl $4, %edi
+	decl %ebx
+	jnz 3b
+	CHARGE IC_MISS
+	popl %edi
+	popl %ebx
+	ret
+
+# ------------------------------------------------------------------ D-cache
+
+# dc_line(eax = vaddr, edx = paddr) -> esi = line index, the line holding
+# paddr (filled, writing back a dirty victim first)
+dc_line:
+	movl %eax, %esi
+	shrl $4, %esi
+	andl $DC_LINES-1, %esi
+	movl %edx, %ecx
+	shrl $12, %ecx
+	testl $1, dc_flags(,%esi,4)
+	jz 1f
+	cmpl %ecx, dc_tag(,%esi,4)
+	je 9f
+	call dc_writeback		# victim
+1:	pushl %edx			# fill
+	pushl %edi
+	pushl %ebx
+	movl %ecx, dc_tag(,%esi,4)
+	movl $1, dc_flags(,%esi,4)
+	andl $~15, %edx
+	movl %esi, %edi
+	shll $4, %edi
+	addl $dc_data, %edi
+	movl $4, %ebx
+2:	pushl %edx
+	movl %edx, %eax
+	call rd32
+	movl %eax, (%edi)
+	popl %edx
+	addl $4, %edx
+	addl $4, %edi
+	decl %ebx
+	jnz 2b
+	CHARGE DC_MISS
+	popl %ebx
+	popl %edi
+	popl %edx
+9:	ret
+
+# dc_writeback(esi = line): if valid and dirty, write its 16 bytes to memory
+# and mark it clean
+dc_writeback:
+	movl dc_flags(,%esi,4), %eax
+	andl $3, %eax
+	cmpl $3, %eax
+	jne 9f
+	pushl %edx
+	pushl %ecx
+	pushl %edi
+	pushl %ebx
+	andl $~2, dc_flags(,%esi,4)
+	movl dc_tag(,%esi,4), %edx
+	shll $12, %edx
+	movl %esi, %eax			# + index bits 11:4 of the line
+	shll $4, %eax
+	andl $0xFFF, %eax
+	orl %eax, %edx
+	movl %esi, %edi
+	shll $4, %edi
+	addl $dc_data, %edi
+	movl $4, %ebx
+1:	pushl %edx
+	movl %edx, %eax
+	movl (%edi), %edx
+	call wr32
+	popl %edx
+	addl $4, %edx
+	addl $4, %edi
+	decl %ebx
+	jnz 1b
+	CHARGE DC_WB
+	popl %ebx
+	popl %edi
+	popl %ecx
+	popl %edx
+9:	ret
+
+# dc_rd32(eax = vaddr, edx = paddr) -> eax = word
+	.globl dc_rd32, dc_wr32
+dc_rd32:
+	pushl %esi
+	pushl %edx
+	call dc_line
+	popl %edx
+	shrl $2, %edx
+	andl $3, %edx
+	shll $4, %esi
+	movl dc_data(%esi,%edx,4), %eax
+	popl %esi
+	ret
+# dc_wr32(eax = vaddr, edx = paddr, ecx = value, edi = byte-lane mask)
+dc_wr32:
+	pushl %esi
+	pushl %ecx
+	pushl %edx
+	call dc_line
+	popl %edx
+	popl %ecx
+	orl $2, dc_flags(,%esi,4)	# dirty
+	shrl $2, %edx
+	andl $3, %edx
+	shll $4, %esi
+	leal dc_data(%esi,%edx,4), %esi
+	andl %edi, %ecx
+	notl %edi
+	andl (%esi), %edi
+	orl %edi, %ecx
+	movl %ecx, (%esi)
+	popl %esi
+	ret
+
+	.globl uc_charge
+uc_charge:				# an uncached word access
+	CHARGE UC_WORD
+	ret
+
+# ------------------------------------------------------------------ CACHE
+
+# cache_op(eax = op (rt field), edx = vaddr low, ecx = paddr or -1 for
+# index operations that were not translated)
+	.globl cache_op
+cache_op:
+	pushl %esi
+	pushl %edi
+	movl %edx, %esi			# vaddr
+	movl %ecx, %edi			# paddr
+	testl $1, %eax
+	jnz .Ldcache
+	shrl $2, %eax			# I-cache
+	movl %esi, %edx
+	shrl $5, %edx
+	andl $IC_LINES-1, %edx		# line
+	cmpl $0, %eax
+	je .Li_inv			# Index Invalidate
+	cmpl $1, %eax
+	je .Li_ltag			# Index Load Tag
+	cmpl $2, %eax
+	je .Li_stag			# Index Store Tag
+	cmpl $4, %eax
+	je .Li_hinv			# Hit Invalidate
+	cmpl $5, %eax
+	je .Li_fill			# Fill
+	cmpl $6, %eax
+	je .Li_hwb			# Hit Write Back
+	jmp .Lc_done
+.Li_inv:
+	andl $~1, ic_flags(,%edx,4)
+	jmp .Lc_done
+.Li_ltag:
+	movl ic_tag(,%edx,4), %eax
+	andl $0x000FFFFF, %eax
+	shll $8, %eax
+	testl $1, ic_flags(,%edx,4)
+	jz 1f
+	orl $0x80, %eax			# PState 2: valid
+1:	movl %eax, cop0+C0_TAGLO*4
+	movl $0, cop0+C0_TAGHI*4
+	jmp .Lc_done
+.Li_stag:
+	movl cop0+C0_TAGLO*4, %eax
+	movl %eax, %ecx
+	shrl $8, %ecx
+	andl $0x000FFFFF, %ecx
+	movl %ecx, ic_tag(,%edx,4)
+	shrl $7, %eax			# PState bit 7: valid
+	andl $1, %eax
+	movl %eax, ic_flags(,%edx,4)
+	jmp .Lc_done
+.Li_hinv:
+	call i_hit
+	jne .Lc_done
+	andl $~1, ic_flags(,%edx,4)
+	jmp .Lc_done
+.Li_fill:
+	movl %edx, %eax
+	movl %edi, %edx
+	call ic_fill
+	jmp .Lc_done
+.Li_hwb:
+	call i_hit
+	jne .Lc_done
+	pushl %ebx			# write the line's 8 words to memory
+	movl %edx, %ebx
+	shll $5, %ebx
+	addl $ic_data, %ebx
+	movl ic_tag(,%edx,4), %edi
+	shll $12, %edi
+	movl %esi, %eax
+	andl $0xFE0, %eax
+	orl %eax, %edi
+	movl $8, %ecx
+2:	pushl %ecx
+	movl %edi, %eax
+	movl (%ebx), %edx
+	call wr32
+	popl %ecx
+	addl $4, %edi
+	addl $4, %ebx
+	decl %ecx
+	jnz 2b
+	popl %ebx
+	jmp .Lc_done
+# i_hit(edx = line, edi = paddr) -> ZF set when the line is valid and holds it
+i_hit:	testl $1, ic_flags(,%edx,4)
+	jz 1f
+	movl %edi, %eax
+	shrl $12, %eax
+	cmpl %eax, ic_tag(,%edx,4)
+	ret
+1:	orl $1, %eax			# ZF clear
+	ret
+
+.Ldcache:
+	shrl $2, %eax
+	movl %esi, %edx
+	shrl $4, %edx
+	andl $DC_LINES-1, %edx
+	xchgl %edx, %esi		# esi = line, edx = vaddr
+	cmpl $0, %eax
+	je .Ld_wbinv			# Index Write Back Invalidate
+	cmpl $1, %eax
+	je .Ld_ltag
+	cmpl $2, %eax
+	je .Ld_stag
+	cmpl $3, %eax
+	je .Ld_cde			# Create Dirty Exclusive
+	cmpl $4, %eax
+	je .Ld_hinv
+	cmpl $5, %eax
+	je .Ld_hwbinv
+	cmpl $6, %eax
+	je .Ld_hwb
+	jmp .Lc_done
+.Ld_wbinv:
+	call dc_writeback
+	andl $~3, dc_flags(,%esi,4)
+	jmp .Lc_done
+.Ld_ltag:
+	movl dc_tag(,%esi,4), %eax
+	andl $0x000FFFFF, %eax
+	shll $8, %eax
+	testl $1, dc_flags(,%esi,4)
+	jz 1f
+	orl $0xC0, %eax			# PState 3: valid
+1:	movl %eax, cop0+C0_TAGLO*4
+	movl $0, cop0+C0_TAGHI*4
+	jmp .Lc_done
+.Ld_stag:
+	movl cop0+C0_TAGLO*4, %eax
+	movl %eax, %ecx
+	shrl $8, %ecx
+	andl $0x000FFFFF, %ecx
+	movl %ecx, dc_tag(,%esi,4)
+	shrl $6, %eax
+	andl $3, %eax
+	cmpl $3, %eax
+	sete %al
+	movzbl %al, %eax
+	movl %eax, dc_flags(,%esi,4)
+	jmp .Lc_done
+.Ld_cde:				# the line becomes paddr's, valid and dirty
+	movl dc_tag(,%esi,4), %eax	# (a different dirty line is written
+	movl %edi, %ecx			#  back first)
+	shrl $12, %ecx
+	cmpl %ecx, %eax
+	je 1f
+	call dc_writeback
+1:	movl %ecx, dc_tag(,%esi,4)
+	movl $3, dc_flags(,%esi,4)
+	jmp .Lc_done
+.Ld_hinv:
+	call d_hit
+	jne .Lc_done
+	andl $~3, dc_flags(,%esi,4)
+	jmp .Lc_done
+.Ld_hwbinv:
+	call d_hit
+	jne .Lc_done
+	call dc_writeback
+	andl $~3, dc_flags(,%esi,4)
+	jmp .Lc_done
+.Ld_hwb:
+	call d_hit
+	jne .Lc_done
+	call dc_writeback
+	jmp .Lc_done
+d_hit:	testl $1, dc_flags(,%esi,4)
+	jz 1f
+	movl %edi, %eax
+	shrl $12, %eax
+	cmpl %eax, dc_tag(,%esi,4)
+	ret
+1:	orl $1, %eax
+	ret
+.Lc_done:
+	popl %edi
+	popl %esi
+	ret
+
+# dc_peek32(eax = vaddr, edx = paddr) -> eax: the word as the CPU would
+# read it, without changing the cache (debug output)
+	.globl dc_peek32
+dc_peek32:
+	pushl %esi
+	movl %eax, %esi
+	shrl $4, %esi
+	andl $DC_LINES-1, %esi
+	testl $1, dc_flags(,%esi,4)
+	jz 1f
+	movl %edx, %ecx
+	shrl $12, %ecx
+	cmpl %ecx, dc_tag(,%esi,4)
+	jne 1f
+	shrl $2, %edx
+	andl $3, %edx
+	shll $4, %esi
+	movl dc_data(%esi,%edx,4), %eax
+	popl %esi
+	ret
+1:	popl %esi
+	movl %edx, %eax
+	jmp rd32

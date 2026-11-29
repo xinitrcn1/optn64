@@ -1,0 +1,744 @@
+# optn64 LLE core: VR4300 interpreter -- state, step loop, exceptions,
+# interrupts, event scheduler, COP0.
+#
+# One instruction per step, in program order, with the architectural
+# delay-slot model: cur_pc executes while pc/npc hold the next two
+# addresses; a taken branch or jump replaces npc, and the instruction after
+# a branch is marked as in a delay slot (ds_cur) so exceptions there report
+# EPC = branch, Cause.BD = 1.  Exceptions unwind straight back to the step
+# loop.  Time is counted in CPU cycles (93.75 MHz); scheduler ticks are two
+# cycles, the rate of COP0 Count (VR4300 User's Manual, NEC, ch. 6).
+#
+# Behaviour follows the NEC VR4300 User's Manual and n64-systemtest
+# (https://github.com/lemmy-64/n64-systemtest), whose expectations were
+# measured on hardware.
+
+	.include "defs.inc"
+	.include "lle.inc"
+
+# ------------------------------------------------------------------ state
+	.bss
+	.balign 64
+	.globl gpr, r_hi, r_lo, fpr, cop0, pc, fcr31, fcr0
+	.globl npc, cur_pc, ds_cur, ds_next, cop0_hi, llbit
+	.globl cyc_lo, cyc_hi, icount
+# Dump layout (link.s dbg_dump_state, tools/n64state.py): gpr hi lo fpr
+# cop0 (low words) pc -- keep these contiguous and in this order.
+gpr:		.space 32*8
+r_hi:		.space 8
+r_lo:		.space 8
+fpr:		.space 32*8
+cop0:		.space 32*4		# low words (all COP0 registers)
+pc:		.space 4		# next instruction to execute
+cop0_hi:	.space 32*4		# high words of the 64-bit registers
+npc:		.space 4		# the one after it
+cur_pc:		.space 4		# instruction executing now
+ds_cur:		.space 4		# it is in a branch delay slot
+ds_next:	.space 4		# the next one will be
+fcr31:		.space 4
+fcr0:		.space 4
+llbit:		.space 4
+c0_latch:	.space 8		# last value written to COP0 (unused regs read it)
+cyc_lo:		.space 4		# CPU cycles since power-on
+cyc_hi:		.space 4
+icount:		.space 4		# retired instructions (Random)
+rnd_base:	.space 4		# icount when Wired was written
+count_off:	.space 4		# Count = cycles/2 + count_off
+loop_esp:	.space 4		# host stack of the step loop
+ev_time:	.space EV_N*4		# event times, ticks
+ev_on:		.space EV_N*4
+ev_dead:	.space 4		# nearest event, in cycles (low word)
+hilo_ready:	.space 4		# cycle at which HI/LO are written (mult/div)
+	.globl ev_on, tlb_refill, irq_check, fpu_cw
+tlb_refill:	.space 4		# pending refill: 1 TLB, 2 XTLB
+irq_check:	.space 4		# (common code sets it; checked every step anyway)
+fpu_cw:		.space 4		# x87 control word for the guest rounding mode
+	.globl trace_ring
+trace_ring:	.space 65536*4+4	# taken-branch targets (debug dumps)
+	.text
+
+	.section .rodata
+	.balign 4
+	.globl fpu_cw_near, fpu_cw_floor, fpu_cw_ceil, fpu_cw_trunc
+fpu_cw_near:	.long 0x027F		# 53-bit significand, all exceptions masked
+fpu_cw_trunc:	.long 0x0E7F
+fpu_cw_ceil:	.long 0x0A7F
+fpu_cw_floor:	.long 0x067F
+ev_handler:
+	.long vi_field, timer_fire, ai_done, sp_done, pi_done
+	.text
+
+# ------------------------------------------------------------------ time
+
+# time_now() -> eax = ticks (cycles / 2), modulo 2^32
+	.globl time_now
+time_now:
+	movl cyc_lo, %eax
+	movl cyc_hi, %edx
+	shrdl $1, %edx, %eax
+	ret
+
+# count_now() -> eax = COP0 Count
+count_now:
+	call time_now
+	addl count_off, %eax
+	ret
+
+# ev_schedule(eax=event, edx=ticks from now)
+	.globl ev_schedule
+ev_schedule:
+	pushl %eax
+	pushl %edx
+	call time_now
+	popl %edx
+	popl %ecx
+	addl %edx, %eax
+	movl %eax, ev_time(,%ecx,4)
+	movl $1, ev_on(,%ecx,4)
+	jmp ev_recompute
+
+# ev_cancel(eax=event)
+	.globl ev_cancel
+ev_cancel:
+	movl $0, ev_on(,%eax,4)
+	jmp ev_recompute
+
+# ev_recompute -- ev_dead = cycle of the nearest enabled event
+ev_recompute:
+	pushl %ebx
+	call time_now
+	movl $0x40000000, %edx		# nothing within 2^30 ticks: re-check then
+	xorl %ecx, %ecx
+1:	cmpl $0, ev_on(,%ecx,4)
+	je 2f
+	movl ev_time(,%ecx,4), %ebx
+	subl %eax, %ebx
+	jns 3f
+	xorl %ebx, %ebx			# overdue
+3:	cmpl %edx, %ebx
+	jae 2f
+	movl %ebx, %edx
+2:	incl %ecx
+	cmpl $EV_N, %ecx
+	jb 1b
+	addl %edx, %edx			# ticks -> cycles, from the last even cycle
+	movl cyc_lo, %eax
+	andl $~1, %eax
+	addl %edx, %eax
+	movl %eax, ev_dead
+	popl %ebx
+	ret
+
+# run_events -- fire everything due
+run_events:
+	pushl %ebx
+	xorl %ebx, %ebx
+1:	cmpl $0, ev_on(,%ebx,4)
+	je 2f
+	call time_now
+	subl ev_time(,%ebx,4), %eax
+	js 2f
+	movl $0, ev_on(,%ebx,4)
+	call *ev_handler(,%ebx,4)
+2:	incl %ebx
+	cmpl $EV_N, %ebx
+	jb 1b
+	popl %ebx
+	jmp ev_recompute
+
+# ------------------------------------------------------------------ Count/Compare
+
+timer_resched:
+	call count_now
+	movl cop0+C0_COMPARE*4, %edx
+	subl %eax, %edx			# Count ticks until it equals Compare
+	jnz 1f
+	movl $0x40000000, %edx		# equal now: next match is 2^32 away
+1:	cmpl $0x40000000, %edx
+	jbe 2f
+	movl $0x40000000, %edx		# far: re-check on the way
+2:	movl $EV_TIMER, %eax
+	jmp ev_schedule
+
+timer_fire:
+	call count_now
+	cmpl cop0+C0_COMPARE*4, %eax
+	jne timer_resched
+	orl $CAUSE_IP7, cop0+C0_CAUSE*4
+	jmp timer_resched
+
+# ------------------------------------------------------------------ step loop
+
+	.globl cpu_run
+cpu_run:
+	movl %esp, loop_esp
+	movl pc, %eax
+	addl $4, %eax
+	movl %eax, npc
+	movl $0, ds_next
+	movl $0x20000000, cop0+C0_ENTRYHI*4	# (anything; IPL3 leaves junk)
+	movl $0, cop0+C0_ENTRYHI*4
+	movl $31, cop0+C0_RANDOM*4
+	movl $0x00000B22, fcr0		# FPU implementation/revision
+	call timer_resched
+.Lstep:
+	movl $0, gpr			# r0 reads zero
+	movl $0, gpr+4
+	movl cyc_lo, %eax		# events due?
+	subl ev_dead, %eax
+	jns .Levents
+.Lirq:	movl cop0+C0_STATUS*4, %eax	# interrupts: IE && !EXL && !ERL
+	movl %eax, %edx
+	andl $7, %edx
+	cmpl $1, %edx
+	jne .Lfetch
+	andl cop0+C0_CAUSE*4, %eax
+	testl $0xFF00, %eax
+	jnz .Linterrupt
+.Lfetch:
+	movl pc, %eax
+	movl %eax, cur_pc
+	movl ds_next, %edx
+	movl %edx, ds_cur
+	movl $0, ds_next
+	movl npc, %edx
+	movl %edx, pc
+	addl $4, %edx
+	movl %edx, npc
+	call fetch			# eax = cur_pc -> ebx = instruction
+	movl %eax, %ebx
+	addl $1, cyc_lo			# one pipeline cycle per instruction
+	adcl $0, cyc_hi
+	incl icount
+	movl %ebx, %eax
+	shrl $26, %eax
+	call *op_primary(,%eax,4)
+	jmp .Lstep
+
+.Levents:
+	call run_events
+	jmp .Lirq
+
+.Linterrupt:				# taken before the instruction at pc
+	movl pc, %eax
+	movl %eax, cur_pc
+	movl ds_next, %eax
+	movl %eax, ds_cur
+	movl $EXC_INT, %eax
+	jmp exc_raise
+
+# ------------------------------------------------------------------ exceptions
+
+# exc_raise(eax=ExcCode) -- for the instruction at cur_pc (ds_cur says
+# whether it sits in a delay slot).  Never returns.
+	.globl exc_raise
+exc_raise:
+	movl loop_esp, %esp
+	.ifdef DEBUG
+	call exc_log
+	.endif
+	movl cop0+C0_CAUSE*4, %ecx
+	cmpl $EXC_CPU, %eax		# CE is only meaningful (kept) for CpU
+	je 5f
+	andl $~0x30000000, %ecx
+5:	shll $2, %eax
+	andl $~(0x7C | CAUSE_BD), %ecx
+	orl %eax, %ecx
+	movl $0x180, %edx		# general vector offset
+	testl $ST_EXL, cop0+C0_STATUS*4
+	jnz 2f				# nested: EPC and BD unchanged, 0x180
+	movl tlb_refill, %eax		# refill: 0x000, 64-bit refill: 0x080
+	testl %eax, %eax
+	jz 1f
+	decl %eax
+	shll $7, %eax
+	movl %eax, %edx
+1:	movl cur_pc, %eax
+	cmpl $0, ds_cur
+	je 3f
+	subl $4, %eax
+	orl $CAUSE_BD, %ecx
+3:	movl %eax, cop0+C0_EPC*4
+	sarl $31, %eax
+	movl %eax, cop0_hi+C0_EPC*4
+	orl $ST_EXL, cop0+C0_STATUS*4
+2:	movl %ecx, cop0+C0_CAUSE*4
+	movl $0, tlb_refill
+	movl $0x80000000, %eax		# vector base: BEV selects the boot ROM
+	testl $ST_BEV, cop0+C0_STATUS*4
+	jz 4f
+	movl $0xBFC00200, %eax
+4:	addl %edx, %eax
+	movl %eax, pc
+	addl $4, %eax
+	movl %eax, npc
+	movl $0, ds_next
+	call fetch_flush
+	jmp .Lstep
+
+# cpu_exception(eax=code, edx=epc | 1 if in a delay slot) -- the common
+# code's interface (unused by the LLE devices, kept for the linker)
+	.globl cpu_exception
+cpu_exception:
+	movl %edx, %ecx
+	andl $1, %ecx
+	movl %ecx, ds_cur
+	andl $~3, %edx
+	testl %ecx, %ecx
+	jz 1f
+	addl $4, %edx
+1:	movl %edx, cur_pc
+	jmp exc_raise
+
+# exc_cpu(eax=coprocessor) -- Coprocessor Unusable
+	.globl exc_cpu
+exc_cpu:
+	shll $28, %eax
+	movl cop0+C0_CAUSE*4, %edx
+	andl $~0x30000000, %edx
+	orl %eax, %edx
+	movl %edx, cop0+C0_CAUSE*4
+	movl $EXC_CPU, %eax
+	jmp exc_raise
+
+	.globl exc_ri
+exc_ri:
+	movl $EXC_RI, %eax
+	jmp exc_raise
+
+# ------------------------------------------------------------------ fetch
+
+# fetch(eax=vaddr) -> eax = instruction word, through the I-cache for
+# cached segments.  The translation of the last page fetched from is kept
+# until the mapping may change (TLB writes, Status, EntryHi, exceptions).
+	.bss
+fe_vpage:	.space 4		# vaddr >> 12 of the kept page, or -1
+fe_delta:	.space 4		# physical - virtual for that page
+fe_cached:	.space 4
+	.text
+	.globl fetch_flush
+fetch_flush:
+	movl $-1, fe_vpage
+	ret
+fetch:
+	testb $3, %al
+	jnz 9f
+	movl %eax, %edx
+	shrl $12, %edx
+	cmpl fe_vpage, %edx
+	je 1f
+	pushl %eax			# translate the page
+	movl %eax, %edx
+	sarl $31, %edx			# sign-extended 32-bit PC
+	movl $ACC_FETCH, %ecx
+	call xlat
+	popl %edx			# vaddr
+	movl %eax, %ecx
+	subl %edx, %ecx
+	movl %ecx, fe_delta
+	movl xa_cached, %ecx
+	movl %ecx, fe_cached
+	movl %edx, %eax
+	shrl $12, %edx
+	movl %edx, fe_vpage
+1:	movl %eax, %edx
+	addl fe_delta, %edx		# physical
+	cmpl $0, fe_cached
+	je 2f
+	jmp ic_fetch			# (eax = vaddr, edx = paddr)
+2:	pushl %edx
+	call uc_charge
+	popl %eax
+	jmp rd32
+9:	movl %eax, %edx			# misaligned PC: AdEL, EPC = the PC
+	sarl $31, %edx
+	movl $ACC_FETCH, %ecx
+	jmp addr_error
+
+# ------------------------------------------------------------------ dispatch
+
+	.section .rodata
+	.balign 4
+	.globl op_primary
+op_primary:
+	.long op_special, op_regimm, op_j, op_jal, op_beq, op_bne, op_blez, op_bgtz
+	.long op_addi, op_addiu, op_slti, op_sltiu, op_andi, op_ori, op_xori, op_lui
+	.long op_cop0, op_cop1, op_cop2, op_cop3, op_beql, op_bnel, op_blezl, op_bgtzl
+	.long op_daddi, op_daddiu, op_ldl, op_ldr, exc_ri, exc_ri, exc_ri, exc_ri
+	.long op_lb, op_lh, op_lwl, op_lw, op_lbu, op_lhu, op_lwr, op_lwu
+	.long op_sb, op_sh, op_swl, op_sw, op_sdl, op_sdr, op_swr, op_cache
+	.long op_ll, op_lwc1, op_lwc2, exc_ri, op_lld, op_ldc1, op_ldc2, op_ld
+	.long op_sc, op_swc1, op_swc2, exc_ri, op_scd, op_sdc1, op_sdc2, op_sd
+	.text
+
+# ------------------------------------------------------------------ modes
+
+# mode_64() -> ZF clear if 64-bit addressing/operations are enabled in the
+# current mode (kernel: KX, supervisor: SX, user: UX)
+	.globl mode_64, mode_kernel
+mode_64:
+	movl cop0+C0_STATUS*4, %eax
+	testl $ST_EXL|ST_ERL, %eax
+	jnz 1f
+	movl %eax, %edx
+	andl $ST_KSU, %edx
+	jz 1f
+	cmpl $0x08, %edx
+	je 2f
+	testl $ST_UX, %eax		# user (and the undefined KSU = 3)
+	ret
+1:	testl $ST_KX, %eax
+	ret
+2:	testl $ST_SX, %eax
+	ret
+
+# mode_kernel() -> ZF clear in kernel mode
+mode_kernel:
+	movl cop0+C0_STATUS*4, %eax
+	testl $ST_EXL|ST_ERL, %eax
+	jnz 1f
+	testl $ST_KSU, %eax
+	jnz 2f
+1:	orl $1, %eax			# ZF clear
+	ret
+2:	xorl %eax, %eax			# ZF set
+	ret
+
+# need64 -- 64-bit integer instructions: Reserved Instruction in user or
+# supervisor mode without UX/SX (kernel mode always allows them)
+	.globl need64
+need64:
+	call mode_kernel
+	jnz 1f
+	call mode_64
+	jz exc_ri
+1:	ret
+
+# ------------------------------------------------------------------ COP0
+
+	.section .rodata
+	.balign 4
+# write masks (low word, high word) and kind: 0 plain, 1 64-bit register
+c0_wmask:
+	.long 0x0000003F	# 0 Index (P is read-only)
+	.long 0			# 1 Random
+	.long 0x3FFFFFFF	# 2 EntryLo0
+	.long 0x3FFFFFFF	# 3 EntryLo1
+	.long 0xFF800000	# 4 Context: PTEBase (BadVPN2 read-only)
+	.long 0x01FFE000	# 5 PageMask
+	.long 0x0000003F	# 6 Wired
+	.long 0			# 7
+	.long 0			# 8 BadVAddr
+	.long 0xFFFFFFFF	# 9 Count
+	.long 0xFFFFE0FF	# 10 EntryHi
+	.long 0xFFFFFFFF	# 11 Compare
+	.long 0xFF57FFFF	# 12 Status
+	.long 0x00000300	# 13 Cause: IP1..IP0
+	.long 0xFFFFFFFF	# 14 EPC
+	.long 0			# 15 PRId
+	.long 0x0F00800F	# 16 Config: EP, BE, CU, K0
+	.long 0xFFFFFFFF	# 17 LLAddr
+	.long 0xFFFFFFFB	# 18 WatchLo
+	.long 0x0000000F	# 19 WatchHi
+	.long 0x00000000	# 20 XContext: PTEBase is in the high word
+	.long 0, 0, 0, 0, 0
+	.long 0x000000FF	# 26 ParityError
+	.long 0			# 27 CacheErr
+	.long 0x0FFFFFC0	# 28 TagLo
+	.long 0			# 29 TagHi
+	.long 0xFFFFFFFF	# 30 ErrorEPC
+	.long 0
+c0_wmask_hi:
+	.long 0, 0, 0, 0
+	.long 0xFFFFFFFF	# 4 Context PTEBase
+	.long 0, 0, 0, 0, 0
+	.long 0xC00000FF	# 10 EntryHi: R, VPN2 39:32
+	.long 0, 0, 0
+	.long 0xFFFFFFFF	# 14 EPC
+	.long 0, 0, 0, 0, 0
+	.long 0xFFFFFFFE	# 20 XContext PTEBase (bits 63:33)
+	.long 0, 0, 0, 0, 0, 0, 0, 0, 0
+	.long 0xFFFFFFFF	# 30 ErrorEPC
+	.long 0
+# registers that do not exist: reads return the last COP0 write
+c0_unused:
+	.byte 0,0,0,0,0,0,0,1, 0,0,0,0,0,0,0,0, 0,0,0,0,0,1,1,1, 1,1,0,0,0,0,0,1
+	.text
+
+# c0_read(eax=register) -> edx:eax (64-bit value as DMFC0 sees it)
+	.globl c0_read
+c0_read:
+	cmpb $0, c0_unused(%eax)
+	jne 7f
+	cmpl $C0_RANDOM, %eax
+	je 1f
+	cmpl $C0_COUNT, %eax
+	je 2f
+	movl cop0_hi(,%eax,4), %edx
+	movl cop0(,%eax,4), %eax
+	ret
+1:	call random_now
+	xorl %edx, %edx
+	ret
+2:	call count_now
+	xorl %edx, %edx
+	ret
+7:	movl c0_latch, %eax
+	movl c0_latch+4, %edx
+	ret
+
+# random_now() -> eax: Random counts down once per instruction from 31 to
+# Wired, then wraps to 31 (Wired > 31: it counts down over 0..63 instead)
+	.globl random_now
+random_now:
+	pushl %ebx
+	movl icount, %eax
+	subl rnd_base, %eax
+	movl cop0+C0_WIRED*4, %ebx
+	movl $32, %ecx
+	subl %ebx, %ecx			# period
+	jg 1f
+	movl $64, %ecx			# Wired beyond 31
+	xorl %edx, %edx
+	divl %ecx
+	movl $31, %eax
+	subl %edx, %eax
+	andl $63, %eax
+	popl %ebx
+	ret
+1:	xorl %edx, %edx
+	divl %ecx
+	movl $31, %eax
+	subl %edx, %eax
+	popl %ebx
+	ret
+
+# c0_write(eax=register, edx:ecx = value (high:low))
+	.globl c0_write
+c0_write:
+	movl %ecx, c0_latch
+	movl %edx, c0_latch+4
+	cmpl $C0_COUNT, %eax
+	je .Lw_count
+	cmpl $C0_COMPARE, %eax
+	je .Lw_compare
+	cmpl $C0_WIRED, %eax
+	je .Lw_wired
+	pushl %ebx
+	movl c0_wmask(,%eax,4), %ebx	# low word
+	andl %ebx, %ecx
+	notl %ebx
+	andl cop0(,%eax,4), %ebx
+	orl %ebx, %ecx
+	movl %ecx, cop0(,%eax,4)
+	movl c0_wmask_hi(,%eax,4), %ebx	# high word
+	andl %ebx, %edx
+	notl %ebx
+	andl cop0_hi(,%eax,4), %ebx
+	orl %ebx, %edx
+	movl %edx, cop0_hi(,%eax,4)
+	popl %ebx
+	cmpl $C0_STATUS, %eax
+	je .Lw_status
+	cmpl $C0_ENTRYHI, %eax
+	je fetch_flush			# ASID may change the mapping
+	cmpl $C0_CONFIG, %eax
+	je fetch_flush			# K0: kseg0 cacheability
+	ret
+.Lw_status:
+	call fetch_flush
+	jmp fpu_mode			# FR may have changed (fpu.s)
+.Lw_count:
+	pushl %ecx
+	call time_now
+	popl %ecx
+	subl %eax, %ecx
+	movl %ecx, count_off
+	jmp timer_resched
+.Lw_compare:
+	movl %ecx, cop0+C0_COMPARE*4
+	andl $~CAUSE_IP7, cop0+C0_CAUSE*4
+	jmp timer_resched
+.Lw_wired:
+	andl $63, %ecx
+	movl %ecx, cop0+C0_WIRED*4
+	movl icount, %eax		# Random restarts at 31
+	incl %eax			# (it moves on with this instruction)
+	movl %eax, rnd_base
+	ret
+
+# COP0 instructions.  In user/supervisor mode they need Status.CU0.
+op_cop0:
+	call mode_kernel
+	jnz 1f
+	testl $ST_CU0, cop0+C0_STATUS*4
+	jnz 1f
+	xorl %eax, %eax
+	jmp exc_cpu
+1:	F_RS %eax
+	cmpl $16, %eax
+	jae .Lc0_co
+	cmpl $0, %eax
+	je .Lmfc0
+	cmpl $1, %eax
+	je .Ldmfc0
+	cmpl $4, %eax
+	je .Lmtc0
+	cmpl $5, %eax
+	je .Ldmtc0
+	jmp exc_ri
+.Lmfc0:
+	F_RD %eax
+	call c0_read
+	F_RT %ecx
+	SETG32 %ecx
+	ret
+.Ldmfc0:
+	call need64
+	F_RD %eax
+	call c0_read
+	F_RT %ecx
+	SETG %ecx
+	ret
+.Lmtc0:					# 32-bit write: sign-extended
+	F_RT %eax
+	movl gpr(,%eax,8), %ecx
+	movl %ecx, %edx
+	sarl $31, %edx
+	F_RD %eax
+	jmp c0_write
+.Ldmtc0:
+	call need64
+	F_RT %eax
+	movl gpr(,%eax,8), %ecx
+	movl gpr+4(,%eax,8), %edx
+	F_RD %eax
+	jmp c0_write
+.Lc0_co:
+	movl %ebx, %eax
+	andl $63, %eax
+	cmpl $0x01, %eax
+	je tlb_r
+	cmpl $0x02, %eax
+	je tlb_wi
+	cmpl $0x06, %eax
+	je tlb_wr
+	cmpl $0x08, %eax
+	je tlb_p
+	cmpl $0x18, %eax
+	je .Leret
+	cmpl $0x20, %eax		# emux (emulator extensions): hardware
+	je emux_detect			# treats undefined functions as NOPs
+	cmpl $0x25, %eax
+	je emux_log
+	cmpl $0x2C, %eax
+	je emux_ioctl
+	ret
+
+.Leret:					# ERET: no delay slot
+	movl cop0+C0_STATUS*4, %eax
+	testl $ST_ERL, %eax
+	jz 1f
+	andl $~ST_ERL, %eax
+	movl cop0+C0_ERROREPC*4, %edx
+	jmp 2f
+1:	andl $~ST_EXL, %eax
+	movl cop0+C0_EPC*4, %edx
+2:	movl %eax, cop0+C0_STATUS*4
+	movl %edx, pc
+	addl $4, %edx
+	movl %edx, npc
+	movl $0, ds_next
+	movl $0, llbit
+	jmp fetch_flush
+
+# ------------------------------------------------------------------ emux
+
+# XDETECT: rd (bits 24:20) = the supported functions among 0x20..0x3F
+emux_detect:
+	movl %ebx, %ecx
+	shrl $20, %ecx
+	andl $31, %ecx
+	movl $0x1001, %eax		# 0x20 XDETECT, 0x2C XIOCTL
+	.ifdef DEBUG
+	orl $0x20, %eax			# 0x25 XLOG (debug builds print)
+	.endif
+	xorl %edx, %edx
+	SETG %ecx
+	ret
+
+# XLOG: print the rt (bits 19:15) bytes at the address in rd (bits 24:20)
+emux_log:
+	.ifdef DEBUG
+	pushl %esi
+	pushl %edi
+	movl %ebx, %eax
+	shrl $20, %eax
+	andl $31, %eax
+	movl gpr(,%eax,8), %esi		# virtual address
+	movl %ebx, %eax
+	shrl $15, %eax
+	andl $31, %eax
+	movl gpr(,%eax,8), %edi		# length
+	cmpl $4096, %edi
+	jbe 1f
+	movl $4096, %edi
+1:	xorl %ecx, %ecx
+2:	cmpl %edi, %ecx
+	jae 3f
+	pushl %ecx
+	leal (%esi,%ecx), %eax
+	call lsu_peek8			# eax = byte (no exceptions: 0 if unmapped)
+	popl %ecx
+	movb %al, xlog_buf(%ecx)
+	incl %ecx
+	jmp 2b
+3:	movl $2, %eax
+	movl $xlog_buf, %edx
+	call plat_write
+	popl %edi
+	popl %esi
+	.endif
+	ret
+
+# XIOCTL: 1 = exit (test run finished), 2 = "fast" (nothing to do)
+emux_ioctl:
+	movl %ebx, %eax
+	shrl $6, %eax
+	andl $0x1FF, %eax
+	cmpl $1, %eax
+	jne 1f
+	movl $EXIT_OK, %eax
+	jmp core_exit
+1:	ret
+
+	.ifdef DEBUG
+	.bss
+xlog_buf:	.space 4096
+	.text
+
+# exc_log -- the first exceptions, for debugging (preserves eax)
+exc_log:
+	cmpl $64, exc_logged
+	jae 9f
+	cmpl $EXC_INT, %eax
+	je 9f
+	incl exc_logged
+	DMSG "cpu: exception "
+	DHEX %eax
+	DMSG " at "
+	DHEX cur_pc
+	DNL
+9:	ret
+	.bss
+exc_logged:	.space 4
+	.text
+	.endif
+
+# ------------------------------------------------------------------ for common code
+
+	.globl slice_cut, code_write, code_range_written
+slice_cut:
+code_write:
+code_range_written:
+	ret

@@ -1,0 +1,517 @@
+# optn64 LLE core: VR4300 loads and stores.
+#
+# Effective addresses are 64-bit (base + sign-extended offset); alignment
+# is checked before translation (AdEL/AdES).  RDRAM is word-native: byte a
+# lives at host (a ^ 3), halfword a at (a ^ 2).  Everything else goes over
+# the RCP bus 32 bits at a time: narrow stores put the whole word on the
+# bus with the value shifted into its lane, and SD writes only the upper
+# word (n64-systemtest tests/sp_memory, measured on hardware).
+
+	.include "defs.inc"
+	.include "lle.inc"
+
+	.bss
+ea_lo:	.space 4
+ea_hi:	.space 4
+ph:	.space 4			# physical address
+	.text
+
+# ea(ecx = alignment mask, edx = ACC_*) -> eax = physical address
+# (ea_lo/ea_hi hold the virtual address)
+ea:	pushl %edx
+	F_RS %eax
+	movl gpr(,%eax,8), %esi
+	movl gpr+4(,%eax,8), %edi
+	F_IMM %eax
+	cltd
+	addl %esi, %eax
+	adcl %edi, %edx
+	movl %eax, ea_lo
+	movl %edx, ea_hi
+	testl %ecx, %eax
+	jnz 1f
+	popl %ecx
+	call xlat
+	movl %eax, ph
+	ret
+1:	popl %ecx			# misaligned: address error
+	jmp addr_error
+
+	.macro EA mask, acc
+	movl $\mask, %ecx
+	movl $\acc, %edx
+	call ea
+	.endm
+
+# rd32(eax = physical, any alignment) -> eax = the aligned word
+	.globl rd32
+rd32:	andl $~3, %eax
+	cmpl $RDRAM_SIZE, %eax
+	jae bus_r32
+	movl rdram(%eax), %eax
+	ret
+# wr32(eax = physical, edx = word)
+	.globl wr32
+wr32:	andl $~3, %eax
+	cmpl $RDRAM_SIZE, %eax
+	jae bus_w32
+	movl %edx, rdram(%eax)
+	ret
+
+# mrd(eax = physical) -> eax = the aligned word, through the D-cache when
+# the access is cached (xlat's xa_cached, vaddr xa_lo)
+	.globl mrd, mwr
+mrd:	cmpl $0, xa_cached
+	je 1f
+	movl %eax, %edx
+	movl xa_lo, %eax
+	jmp dc_rd32
+1:	pushl %eax
+	call uc_charge
+	popl %eax
+	jmp rd32
+# mwr(eax = physical, edx = value in its lanes, ecx = lane mask)
+mwr:	cmpl $0, xa_cached
+	je 1f
+	pushl %edi
+	movl %ecx, %edi
+	movl %edx, %ecx
+	movl %eax, %edx
+	movl xa_lo, %eax
+	call dc_wr32
+	popl %edi
+	ret
+1:	pushl %eax
+	pushl %ecx
+	pushl %edx
+	call uc_charge
+	popl %edx
+	popl %ecx
+	popl %eax
+	andl $~3, %eax
+	cmpl $RDRAM_SIZE, %eax
+	jae bus_w32			# RCP bus: the whole word
+	andl %ecx, %edx			# RDRAM: only the lanes written
+	notl %ecx
+	andl rdram(%eax), %ecx
+	orl %ecx, %edx
+	movl %edx, rdram(%eax)
+	ret
+
+# ------------------------------------------------------------------ loads
+
+	.globl op_lb, op_lbu, op_lh, op_lhu, op_lw, op_lwu, op_ld
+op_lb:	EA 0, ACC_LOAD
+	call ld8
+	movsbl %al, %eax
+	jmp set_rt32
+op_lbu:	EA 0, ACC_LOAD
+	call ld8
+	movzbl %al, %eax
+	xorl %edx, %edx
+	jmp set_rt
+op_lh:	EA 1, ACC_LOAD
+	call ld16
+	movswl %ax, %eax
+	jmp set_rt32
+op_lhu:	EA 1, ACC_LOAD
+	call ld16
+	movzwl %ax, %eax
+	xorl %edx, %edx
+	jmp set_rt
+op_lw:	EA 3, ACC_LOAD
+	call mrd
+	jmp set_rt32
+op_lwu:	call need64
+	EA 3, ACC_LOAD
+	call mrd
+	xorl %edx, %edx
+	jmp set_rt
+op_ld:	call need64
+	EA 7, ACC_LOAD
+	call ld64
+	jmp set_rt
+
+# ld8 / ld16 (eax = physical) -> eax
+ld8:	movl %eax, %ecx
+	pushl %ecx
+	call mrd
+	popl %ecx
+	andl $3, %ecx			# big-endian lane
+	xorl $3, %ecx
+	shll $3, %ecx
+	shrl %cl, %eax
+	ret
+ld16:	movl %eax, %ecx
+	pushl %ecx
+	call mrd
+	popl %ecx
+	andl $2, %ecx
+	xorl $2, %ecx
+	shll $3, %ecx
+	shrl %cl, %eax
+	ret
+# ld64(eax = physical, 8-aligned) -> edx:eax
+ld64:	pushl %eax
+	call mrd			# high word first
+	movl %eax, %edx
+	popl %eax
+	pushl %edx
+	addl $4, %eax
+	call mrd
+	popl %edx
+	ret
+
+# rt writes (shared with alu.s's convention)
+set_rt32:
+	cltd
+set_rt:	F_RT %ecx
+	SETG %ecx
+	ret
+
+# ------------------------------------------------------------------ stores
+
+	.globl op_sb, op_sh, op_sw, op_sd
+op_sb:	EA 0, ACC_STORE
+	movl ph, %ecx			# lane shift 8 * (3 - (a & 3))
+	andl $3, %ecx
+	xorl $3, %ecx
+	shll $3, %ecx
+	F_RT %edx
+	movl gpr(,%edx,8), %edx
+	shll %cl, %edx
+	movl $0xFF, %eax
+	shll %cl, %eax
+	movl %eax, %ecx
+	movl ph, %eax
+	jmp mwr
+op_sh:	EA 1, ACC_STORE
+	movl ph, %ecx
+	andl $2, %ecx
+	xorl $2, %ecx
+	shll $3, %ecx
+	F_RT %edx
+	movl gpr(,%edx,8), %edx
+	shll %cl, %edx
+	movl $0xFFFF, %eax
+	shll %cl, %eax
+	movl %eax, %ecx
+	movl ph, %eax
+	jmp mwr
+op_sw:	EA 3, ACC_STORE
+	F_RT %ecx
+	movl gpr(,%ecx,8), %edx
+	movl $-1, %ecx
+	movl ph, %eax
+	jmp mwr
+op_sd:	call need64
+	EA 7, ACC_STORE
+	F_RT %ecx
+	movl gpr+4(,%ecx,8), %edx
+	movl $-1, %ecx
+	movl ph, %eax
+	call mwr
+	cmpl $0, xa_cached		# the RCP bus takes only the upper word
+	jne 1f
+	cmpl $RDRAM_SIZE, ph
+	jae 2f
+1:	F_RT %ecx
+	movl gpr(,%ecx,8), %edx
+	movl $-1, %ecx
+	movl ph, %eax
+	addl $4, %eax
+	jmp mwr
+2:	ret
+
+# ------------------------------------------------------------------ unaligned
+
+	.globl op_lwl, op_lwr, op_swl, op_swr, op_ldl, op_ldr, op_sdl, op_sdr
+# LWL: the bytes from the address to the end of its word go to the top of
+# rt; the result is sign-extended (bit 31 is always loaded)
+op_lwl:	EA 0, ACC_LOAD
+	call mrd
+	movl ph, %ecx
+	andl $3, %ecx
+	shll $3, %ecx			# 8k
+	shll %cl, %eax
+	F_RT %edx
+	movl $1, %esi
+	shll %cl, %esi
+	decl %esi			# (1 << 8k) - 1: rt bytes kept
+	andl gpr(,%edx,8), %esi
+	orl %esi, %eax
+	jmp set_rt32
+# LWR: the bytes from the start of the word to the address go to the bottom
+# of rt; sign-extended only when all four are loaded (k = 3)
+op_lwr:	EA 0, ACC_LOAD
+	call mrd
+	movl ph, %ecx
+	andl $3, %ecx
+	cmpl $3, %ecx
+	je set_rt32
+	xorl $3, %ecx
+	shll $3, %ecx			# 8(3-k)
+	shrl %cl, %eax
+	movl $0xFFFFFFFF, %esi
+	shrl %cl, %esi
+	notl %esi			# rt bytes kept (the top ones)
+	F_RT %edx
+	andl gpr(,%edx,8), %esi
+	orl %esi, %eax
+	movl %eax, gpr(,%edx,8)		# high word unchanged
+	ret
+op_swl:	EA 0, ACC_STORE
+	call mrd
+	movl ph, %ecx
+	andl $3, %ecx
+	shll $3, %ecx			# 8k
+	movl $0xFFFFFFFF, %esi
+	shrl %cl, %esi			# memory bytes replaced
+	F_RT %edx
+	movl gpr(,%edx,8), %edx
+	shrl %cl, %edx
+	andl %esi, %edx
+	notl %esi
+	andl %esi, %eax
+	orl %eax, %edx
+	movl ph, %eax
+	movl $-1, %ecx
+	jmp mwr
+op_swr:	EA 0, ACC_STORE
+	call mrd
+	movl ph, %ecx
+	andl $3, %ecx
+	xorl $3, %ecx
+	shll $3, %ecx			# 8(3-k)
+	movl $0xFFFFFFFF, %esi
+	shll %cl, %esi			# memory bytes replaced
+	F_RT %edx
+	movl gpr(,%edx,8), %edx
+	shll %cl, %edx
+	andl %esi, %edx
+	notl %esi
+	andl %esi, %eax
+	orl %eax, %edx
+	movl ph, %eax
+	movl $-1, %ecx
+	jmp mwr
+
+# 64-bit versions on the aligned doubleword (k = address & 7)
+	.bss
+dw:	.space 8			# memory doubleword (lo, hi)
+dm:	.space 8			# mask
+dr:	.space 8			# register
+	.text
+# shl64 / shr64 of (%esi) by ecx (0..63), in place
+shl64:	movl (%esi), %eax
+	movl 4(%esi), %edx
+	testl $32, %ecx
+	jz 1f
+	movl %eax, %edx
+	xorl %eax, %eax
+1:	shldl %cl, %eax, %edx
+	shll %cl, %eax
+	movl %eax, (%esi)
+	movl %edx, 4(%esi)
+	ret
+shr64:	movl (%esi), %eax
+	movl 4(%esi), %edx
+	testl $32, %ecx
+	jz 1f
+	movl %edx, %eax
+	xorl %edx, %edx
+1:	shrdl %cl, %edx, %eax
+	shrl %cl, %edx
+	movl %eax, (%esi)
+	movl %edx, 4(%esi)
+	ret
+# load the doubleword at ph & ~7 into dw, rt into dr
+ld_dw:	movl ph, %eax
+	andl $~7, %eax
+	call ld64
+	movl %eax, dw
+	movl %edx, dw+4
+	F_RT %ecx
+	movl gpr(,%ecx,8), %eax
+	movl %eax, dr
+	movl gpr+4(,%ecx,8), %eax
+	movl %eax, dr+4
+	ret
+st_dw:	movl ph, %eax
+	andl $~7, %eax
+	pushl %eax
+	movl dw+4, %edx
+	movl $-1, %ecx
+	call mwr
+	popl %eax
+	addl $4, %eax
+	movl dw, %edx
+	movl $-1, %ecx
+	jmp mwr
+	.macro ONES dst
+	movl $-1, \dst
+	movl $-1, \dst+4
+	.endm
+	.macro MERGE			# dw = (dw & ~dm) | (dr & dm)  (or into dr)
+	.endm
+
+op_ldl:	call need64
+	EA 0, ACC_LOAD
+	call ld_dw
+	movl ph, %ecx			# dw << 8k into the top; keep low 8k bits
+	andl $7, %ecx
+	shll $3, %ecx
+	movl $dw, %esi
+	call shl64
+	ONES dm				# dm = (1 << 8k) - 1
+	movl $dm, %esi
+	call shl64
+	notl dm
+	notl dm+4
+	jmp merge_rt
+op_ldr:	call need64
+	EA 0, ACC_LOAD
+	call ld_dw
+	movl ph, %ecx			# dw >> 8(7-k); keep the top bits of rt
+	andl $7, %ecx
+	xorl $7, %ecx
+	shll $3, %ecx
+	movl $dw, %esi
+	call shr64
+	ONES dm
+	movl $dm, %esi
+	call shr64			# dm = loaded bits
+	notl dm
+	notl dm+4
+merge_rt:				# rt = dw | (dr & dm)
+	movl dr, %eax
+	andl dm, %eax
+	orl dw, %eax
+	movl dr+4, %edx
+	andl dm+4, %edx
+	orl dw+4, %edx
+	jmp set_rt
+op_sdl:	call need64
+	EA 0, ACC_STORE
+	call ld_dw
+	movl ph, %ecx			# memory from k on = rt >> 8k
+	andl $7, %ecx
+	shll $3, %ecx
+	movl $dr, %esi
+	call shr64
+	ONES dm
+	movl $dm, %esi
+	call shr64			# dm = replaced bytes
+	jmp merge_mem
+op_sdr:	call need64
+	EA 0, ACC_STORE
+	call ld_dw
+	movl ph, %ecx			# memory up to k = rt << 8(7-k)
+	andl $7, %ecx
+	xorl $7, %ecx
+	shll $3, %ecx
+	movl $dr, %esi
+	call shl64
+	ONES dm
+	movl $dm, %esi
+	call shl64
+merge_mem:				# dw = (dw & ~dm) | (dr & dm)
+	movl dr, %eax
+	andl dm, %eax
+	movl dm, %edx
+	notl %edx
+	andl dw, %edx
+	orl %edx, %eax
+	movl %eax, dw
+	movl dr+4, %eax
+	andl dm+4, %eax
+	movl dm+4, %edx
+	notl %edx
+	andl dw+4, %edx
+	orl %edx, %eax
+	movl %eax, dw+4
+	jmp st_dw
+
+# ------------------------------------------------------------------ LL/SC
+
+	.globl op_ll, op_lld, op_sc, op_scd
+op_ll:	EA 3, ACC_LOAD
+	call set_lladdr
+	call mrd
+	jmp set_rt32
+op_lld:	call need64
+	EA 7, ACC_LOAD
+	call set_lladdr
+	call ld64
+	jmp set_rt
+set_lladdr:
+	movl %eax, %edx
+	shrl $4, %edx
+	movl %edx, cop0+C0_LLADDR*4
+	movl $1, llbit
+	ret
+op_sc:	EA 3, ACC_STORE
+	cmpl $0, llbit
+	je sc_fail
+	F_RT %ecx
+	movl gpr(,%ecx,8), %edx
+	movl $-1, %ecx
+	movl ph, %eax
+	call mwr
+	jmp sc_ok
+op_scd:	call need64
+	EA 7, ACC_STORE
+	cmpl $0, llbit
+	je sc_fail
+	F_RT %ecx
+	movl ph, %eax
+	movl gpr+4(,%ecx,8), %edx
+	movl $-1, %ecx
+	call mwr
+	F_RT %ecx
+	movl ph, %eax
+	addl $4, %eax
+	movl gpr(,%ecx,8), %edx
+	movl $-1, %ecx
+	call mwr
+sc_ok:	movl $1, %eax
+	xorl %edx, %edx
+	jmp set_rt
+sc_fail:
+	xorl %eax, %eax
+	xorl %edx, %edx
+	jmp set_rt
+
+# ------------------------------------------------------------------ CACHE
+
+# CACHE: COP0-class (needs CU0 outside kernel mode).  Caches are not
+# modelled yet; the address is translated so TLB faults happen.
+	.globl op_cache
+op_cache:
+	call mode_kernel
+	jnz 1f
+	testl $ST_CU0, cop0+C0_STATUS*4
+	jnz 1f
+	xorl %eax, %eax
+	jmp exc_cpu
+1:	EA 3, ACC_LOAD			# (index operations use the virtual index)
+	movl %eax, %ecx
+	movl ea_lo, %edx
+	F_RT %eax
+	jmp cache_op
+
+# ------------------------------------------------------------------ helpers
+
+# lsu_peek8(eax = KSEG0/KSEG1 virtual address) -> eax = byte (debug output)
+	.globl lsu_peek8
+lsu_peek8:
+	pushl %eax
+	movl %eax, %edx
+	andl $0x1FFFFFFF, %edx
+	call dc_peek32
+	popl %ecx
+	andl $3, %ecx
+	xorl $3, %ecx
+	shll $3, %ecx
+	shrl %cl, %eax
+	ret
