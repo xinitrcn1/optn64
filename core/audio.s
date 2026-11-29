@@ -41,7 +41,15 @@ au_w1:		.space 4
 au_out:		.space 0x40000		# AI buffer converted for the shim
 au_lastrate:	.space 4
 au_warned:	.space 4
+au_abi:		.space 4		# command table of the running task
+nd_in:		.space 4		# nead SETBUFF: in, out, count
+nd_out:		.space 4
+nd_count:	.space 4
+nd_env:		.space 3*4		# envelope values / steps (u16)
+nd_step:	.space 3*4
+nd_warn:	.space 4
 au_rate_msg:	.space 8
+au_tmp:		.space 4
 
 	.text
 
@@ -84,8 +92,17 @@ wr16g:
 audio_task:
 	movl spmem+0xFD8, %eax		# ucode_data + 0x10 identifies the ABI
 	andl $RDMASK & ~3, %eax
+	movl $au_tab, au_abi
 	cmpl $0x0000127C, rdram+0x10(%eax)	# naudio
 	je 0f
+	movl $nead_tab, au_abi		# nead (ABI 2): Zelda OoT / MM
+	cmpl $1, rdram(%eax)
+	jne 2f
+	cmpl $0x1F681230, rdram+0x10(%eax)
+	je 0f
+	cmpl $0x1F801250, rdram+0x10(%eax)
+	je 0f
+2:
 	.ifdef DEBUG
 	cmpl $0, au_warned
 	jne 1f
@@ -117,13 +134,20 @@ audio_task:
 	movl %edx, au_w1
 	movl %eax, %ecx
 	shrl $24, %ecx
-	andl $15, %ecx
-	pushl %esi
+	andl $0x7F, %ecx
+	cmpl $au_tab, au_abi
+	jne 3f
+	andl $15, %ecx			# naudio: 16 commands
+	jmp 4f
+3:	cmpl $0x18, %ecx		# nead: 24 commands
+	jae 5f
+4:	pushl %esi
 	pushl %ebp
-	call *au_tab(,%ecx,4)
+	movl au_abi, %eax
+	call *(%eax,%ecx,4)
 	popl %ebp
 	popl %esi
-	addl $8, %esi
+5:	addl $8, %esi
 	decl %ebp
 	jnz 1b
 9:	popl %ebp
@@ -378,6 +402,7 @@ resample_lut:
 rs_acc:	.space 4
 rs_pitch: .space 4
 rs_state: .space 4
+rs_init: .space 4
 	.text
 a_resample:
 	movl au_w0, %eax
@@ -398,8 +423,17 @@ a_resample:
 	testl $3, au_w1
 	jz 1f
 	movl $MAIN2/2, %edi
-1:	testl $0x40000000, au_w1	# A_INIT
-	jz 2f
+1:	movl $COUNT/2, %ebp
+	movl au_w1, %eax		# A_INIT
+	shrl $30, %eax
+	andl $1, %eax
+	movl %eax, rs_init
+
+# resample_run(esi = first input sample index - 4, edi = output sample index,
+# ebp = output samples, rs_init, rs_state, rs_pitch)
+resample_run:
+	cmpl $0, rs_init
+	je 2f
 	xorl %ecx, %ecx			# zero history
 	movl $0, rs_acc
 3:	leal (%esi,%ecx), %eax
@@ -424,7 +458,7 @@ a_resample:
 	call rd16g
 	movzwl %ax, %eax
 	movl %eax, rs_acc
-4:	movl $COUNT/2, %ebp
+4:
 6:	movl rs_acc, %ebx		# lut = resample_lut + ((acc & 0xfc00) >> 8) halfwords
 	andl $0xFC00, %ebx
 	shrl $8, %ebx
@@ -480,6 +514,7 @@ a_resample:
 	.bss
 ad_state: .space 4
 ad_count: .space 4
+ad_flags: .space 4
 ad_in:	.space 4
 ad_out:	.space 4
 	.text
@@ -504,7 +539,13 @@ a_adpcm:
 	shrl $1, %eax
 	movl %eax, ad_out		# sample index
 	movl au_w1, %ebx
-	shrl $28, %ebx			# flags
+	shrl $28, %ebx			# flags (no 2-bit samples in naudio)
+	andl $3, %ebx
+
+# adpcm_run(ebx = flags: 1 init, 2 loop, 4 two-bit samples; ad_state,
+# ad_count, ad_in (byte offset), ad_out (sample index))
+adpcm_run:
+	movl %ebx, ad_flags
 	testl $1, %ebx			# A_INIT: silence
 	jz 1f
 	movl $au_frame, %edi
@@ -535,13 +576,19 @@ a_adpcm:
 	movl %ebx, %ecx
 	shrl $4, %ecx			# scale
 	movl $12, %ebp
-	subl %ecx, %ebp			# rshift = 12 - scale (>= 0)
+	testl $4, ad_flags
+	jz 7f
+	movl $14, %ebp			# 2-bit samples
+7:	subl %ecx, %ebp			# rshift = 12|14 - scale (>= 0)
 	jns 5f
 	xorl %ebp, %ebp
 5:	andl $15, %ebx
 	shll $5, %ebx			# 16 s16 per book entry
 	addl $au_table, %ebx		# ebx = codebook entry
-	xorl %edi, %edi			# 8 bytes -> 16 nibble samples in au_dec
+	xorl %edi, %edi
+	testl $4, ad_flags
+	jnz .Ltwobit
+	# 8 bytes -> 16 nibble samples in au_dec
 6:	movl ad_in, %eax
 	xorl $3, %eax
 	andl $0xFFF, %eax
@@ -563,6 +610,34 @@ a_adpcm:
 	addl $2, %edi
 	cmpl $16, %edi
 	jb 6b
+	jmp .Lresid
+.Ltwobit:				# 4 bytes -> 16 two-bit samples
+8:	movl ad_in, %eax
+	xorl $3, %eax
+	andl $0xFFF, %eax
+	movzbl au_buf(%eax), %edx
+	incl ad_in
+	movl %ebp, %ecx
+	.irp sh, 8, 10, 12, 14
+	movl %edx, %eax			# (b & mask) << sh, s16 >> rshift
+	.if \sh == 8
+	andl $0xC0, %eax
+	.elseif \sh == 10
+	andl $0x30, %eax
+	.elseif \sh == 12
+	andl $0x0C, %eax
+	.else
+	andl $0x03, %eax
+	.endif
+	shll $\sh, %eax
+	movswl %ax, %eax
+	sarl %cl, %eax
+	movw %ax, au_dec(,%edi,2)
+	incl %edi
+	.endr
+	cmpl $16, %edi
+	jb 8b
+.Lresid:
 	# residuals: first half predicted from frame[14], frame[15]
 	movl $au_frame, %edi		# dst
 	movl $au_dec, %esi		# src
@@ -801,6 +876,516 @@ em_mix:
 	addl %ecx, %eax
 	call clamp16
 	movw %ax, (%edx)
+	ret
+
+
+# ------------------------------------------------------------------ nead (ABI 2)
+# Zelda OoT / MM audio ucode; DMEM addresses are explicit.  Semantics from
+# mupen64plus-rsp-hle alist_nead.c / alist.c (GPL-2.0), reimplemented here.
+
+	.section .rodata
+	.balign 4
+nead_tab:
+	.long a_nop, n_adpcm, n_clear, a_nop			# 00-03
+	.long n_addmixer, n_resample, n_resample_zoh, n_filter	# 04-07
+	.long n_setbuff, n_duplicate, n_move, a_loadadpcm	# 08-0B
+	.long n_mixer, n_interleave, n_hilogain, a_setloop	# 0C-0F
+	.long n_copyblocks, n_interl, n_envsetup1, n_envmixer	# 10-13
+	.long n_load, n_save, n_envsetup2, a_nop		# 14-17
+	.text
+
+n_setbuff:
+	movzwl au_w0, %eax
+	movl %eax, nd_in
+	movl au_w1, %eax
+	shrl $16, %eax
+	movl %eax, nd_out
+	movzwl au_w1, %eax
+	movl %eax, nd_count
+	ret
+
+n_clear:				# dmem = (u16)w0, count = w1 & 0xfff
+	movzwl au_w0, %edx
+	movl au_w1, %ecx
+	andl $0xFFF, %ecx
+	jz 2f
+1:	movl %edx, %eax
+	xorl $3, %eax
+	andl $0xFFF, %eax
+	movb $0, au_buf(%eax)
+	incl %edx
+	decl %ecx
+	jnz 1b
+2:	ret
+
+n_move:					# in = (u16)w0, out = w1>>16, count = (u16)w1
+	movzwl au_w0, %esi
+	movl au_w1, %edi
+	shrl $16, %edi
+	movzwl au_w1, %ecx
+	testl %ecx, %ecx
+	jz 2f
+	addl $3, %ecx
+	andl $~3, %ecx
+1:	movl %esi, %eax
+	xorl $3, %eax
+	andl $0xFFF, %eax
+	movb au_buf(%eax), %dl
+	movl %edi, %eax
+	xorl $3, %eax
+	andl $0xFFF, %eax
+	movb %dl, au_buf(%eax)
+	incl %esi
+	incl %edi
+	decl %ecx
+	jnz 1b
+2:	ret
+
+	.macro NBUFARGS			# count (w0>>12)&0xfff, dmem w0&0xfff, addr w1
+	movl au_w0, %ecx
+	shrl $12, %ecx
+	andl $0xFFF, %ecx
+	addl $7, %ecx
+	andl $~7, %ecx
+	shrl $2, %ecx
+	movl au_w0, %edx
+	andl $0xFFC, %edx
+	movl au_w1, %ebx
+	andl $RDMASK & ~7, %ebx
+	.endm
+n_load:
+	NBUFARGS
+	jecxz 2f
+1:	movl rdram(%ebx), %eax
+	andl $0xFFC, %edx
+	movl %eax, au_buf(%edx)
+	addl $4, %ebx
+	addl $4, %edx
+	decl %ecx
+	jnz 1b
+2:	ret
+n_save:
+	NBUFARGS
+	jecxz 2f
+	pushl %ebx
+	pushl %ecx
+1:	andl $0xFFC, %edx
+	movl au_buf(%edx), %eax
+	movl %eax, rdram(%ebx)
+	addl $4, %ebx
+	addl $4, %edx
+	decl %ecx
+	jnz 1b
+	popl %ecx
+	popl %eax
+	shll $2, %ecx
+	call code_range_written
+2:	ret
+
+# sample-wise ops on byte offsets: esi = in, edi = out (bytes), ecx = bytes
+n_mixer:				# count (w0>>12)&0xff0, gain (s16)w0, in w1>>16, out (u16)w1
+	movswl au_w0, %ebp
+	jmp 1f
+n_addmixer:
+	movl $0x8000, %ebp		# add: gain 1.0 (handled below)
+1:	movl au_w0, %ecx
+	shrl $12, %ecx
+	andl $0xFF0, %ecx
+	shrl $1, %ecx			# samples
+	jz 9f
+	movl au_w1, %esi
+	shrl $17, %esi			# sample indices
+	movzwl au_w1, %edi
+	shrl $1, %edi
+2:	movl %esi, %eax
+	SPTR %eax
+	movswl (%eax), %eax
+	cmpl $0x8000, %ebp
+	je 3f
+	imull %ebp, %eax
+	sarl $15, %eax
+3:	movl %edi, %edx
+	SPTR %edx
+	movswl (%edx), %ebx
+	addl %ebx, %eax
+	call clamp16
+	movw %ax, (%edx)
+	incl %esi
+	incl %edi
+	decl %ecx
+	jnz 2b
+9:	ret
+
+n_hilogain:				# gain (s8)(w0>>16) Q4.4, count w0&0xfff, dmem w1>>16
+	movl au_w0, %eax
+	shrl $16, %eax
+	movsbl %al, %ebp
+	movl au_w0, %ecx
+	andl $0xFFF, %ecx
+	shrl $1, %ecx
+	jz 9f
+	movl au_w1, %edi
+	shrl $17, %edi
+1:	movl %edi, %edx
+	SPTR %edx
+	movswl (%edx), %eax
+	imull %ebp, %eax
+	sarl $4, %eax
+	call clamp16
+	movw %ax, (%edx)
+	incl %edi
+	decl %ecx
+	jnz 1b
+9:	ret
+
+n_interleave:				# count (w0>>12)&0xff0, out (u16)w0, L w1>>16, R (u16)w1
+	movl au_w0, %ecx
+	shrl $12, %ecx
+	andl $0xFF0, %ecx
+	shrl $1, %ecx			# samples per channel... count/2 bytes -> count/4
+	shrl $1, %ecx
+	shll $1, %ecx
+	movzwl au_w0, %edi
+	shrl $1, %edi
+	movl au_w1, %esi
+	shrl $17, %esi			# left
+	movzwl au_w1, %ebp
+	shrl $1, %ebp			# right
+	xorl %ebx, %ebx
+	testl %ecx, %ecx
+	jz 9f
+1:	leal (%esi,%ebx), %eax
+	SPTR %eax
+	movw (%eax), %dx
+	pushl %edx
+	leal (%ebp,%ebx), %eax
+	SPTR %eax
+	movw (%eax), %dx
+	leal 1(%edi,%ebx,2), %eax
+	SPTR %eax
+	movw %dx, (%eax)
+	popl %edx
+	leal (%edi,%ebx,2), %eax
+	SPTR %eax
+	movw %dx, (%eax)
+	incl %ebx
+	cmpl %ecx, %ebx
+	jb 1b
+9:	ret
+
+n_interl:				# count (u16)w0 samples: out[k] = in[2k]
+	movzwl au_w0, %ecx
+	movl au_w1, %esi
+	shrl $17, %esi
+	movzwl au_w1, %edi
+	shrl $1, %edi
+	jecxz 9f
+1:	movl %esi, %eax
+	SPTR %eax
+	movw (%eax), %dx
+	movl %edi, %eax
+	SPTR %eax
+	movw %dx, (%eax)
+	addl $2, %esi
+	incl %edi
+	decl %ecx
+	jnz 1b
+9:	ret
+
+n_duplicate:				# count (w0>>16)&0xff, in (u16)w0, out w1>>16: 128 bytes x count
+	movl au_w0, %ecx
+	shrl $16, %ecx
+	andl $0xFF, %ecx
+	jecxz 9f
+	movzwl au_w0, %esi
+	andl $0xFFC, %esi
+	movl au_w1, %edi
+	shrl $16, %edi
+	andl $0xFFC, %edi
+	subl $128, %esp			# copy of the source block
+	xorl %edx, %edx
+1:	leal (%esi,%edx), %eax
+	andl $0xFFC, %eax
+	movl au_buf(%eax), %eax
+	movl %eax, (%esp,%edx)
+	addl $4, %edx
+	cmpl $128, %edx
+	jb 1b
+2:	xorl %edx, %edx
+3:	movl (%esp,%edx), %eax
+	pushl %eax
+	leal (%edi,%edx), %eax
+	andl $0xFFC, %eax
+	popl au_tmp
+	pushl %ecx
+	movl au_tmp, %ecx
+	movl %ecx, au_buf(%eax)
+	popl %ecx
+	addl $4, %edx
+	cmpl $128, %edx
+	jb 3b
+	addl $128, %edi
+	decl %ecx
+	jnz 2b
+	addl $128, %esp
+9:	ret
+
+n_copyblocks:				# count (w0>>16)&0xff blocks of (u16)w1 bytes, in 32-byte steps
+	movl au_w0, %ecx
+	shrl $16, %ecx
+	andl $0xFF, %ecx
+	jecxz 9f
+	movzwl au_w0, %esi
+	movl au_w1, %edi
+	shrl $16, %edi
+	movzwl au_w1, %ebp		# block size
+1:	movl %ebp, %ebx
+2:	xorl %edx, %edx			# 0x20 bytes
+3:	leal (%esi,%edx), %eax
+	andl $0xFFC, %eax
+	movl au_buf(%eax), %eax
+	pushl %eax
+	leal (%edi,%edx), %eax
+	andl $0xFFC, %eax
+	popl au_buf(%eax)
+	addl $4, %edx
+	cmpl $0x20, %edx
+	jb 3b
+	addl $0x20, %esi
+	addl $0x20, %edi
+	subl $0x20, %ebx
+	jg 2b
+	decl %ecx
+	jnz 1b
+9:	ret
+
+n_envsetup1:				# value[2] = (w0>>8)&0xff00, step[2] = (u16)w0, step[0..1] = w1
+	movl au_w0, %eax
+	shrl $8, %eax
+	andl $0xFF00, %eax
+	movl %eax, nd_env+8
+	movzwl au_w0, %eax
+	movl %eax, nd_step+8
+	movl au_w1, %eax
+	shrl $16, %eax
+	movl %eax, nd_step
+	movzwl au_w1, %eax
+	movl %eax, nd_step+4
+	ret
+n_envsetup2:
+	movl au_w1, %eax
+	shrl $16, %eax
+	movl %eax, nd_env
+	movzwl au_w1, %eax
+	movl %eax, nd_env+4
+	ret
+
+# ENVMIXER: in (w0>>12)&0xff0, count (w0>>8)&0xff samples (multiple of 8),
+# swap wet L/R (w0 bit 4), xor masks (w0 bits 3..0), buffers dl dr wl wr in w1
+	.bss
+ne_x:	.space 16			# xor masks l r l2 r2
+ne_buf:	.space 16			# sample indices dl dr wl wr
+ne_in:	.space 4
+ne_n:	.space 4
+	.text
+n_envmixer:
+	movl au_w0, %eax
+	shrl $12, %eax
+	andl $0xFF0, %eax
+	shrl $1, %eax
+	movl %eax, ne_in
+	movl au_w0, %eax
+	shrl $8, %eax
+	andl $0xFF, %eax
+	addl $7, %eax
+	andl $~7, %eax
+	movl %eax, ne_n
+	movl au_w0, %edx		# xors: bit1 -> l, bit0 -> r, bit3 -> l2, bit2 -> r2
+	xorl %eax, %eax
+	testl $2, %edx
+	setnz %al
+	negl %eax
+	movl %eax, ne_x
+	xorl %eax, %eax
+	testl $1, %edx
+	setnz %al
+	negl %eax
+	movl %eax, ne_x+4
+	xorl %eax, %eax
+	testl $8, %edx
+	setnz %al
+	negl %eax
+	movl %eax, ne_x+8
+	xorl %eax, %eax
+	testl $4, %edx
+	setnz %al
+	negl %eax
+	movl %eax, ne_x+12
+	movl au_w1, %eax		# dl (w1>>20)&0xff0, dr (w1>>12)&0xff0, wl (w1>>4)&0xff0, wr (w1<<4)&0xff0
+	shrl $20, %eax
+	andl $0xFF0, %eax
+	shrl $1, %eax
+	movl %eax, ne_buf
+	movl au_w1, %eax
+	shrl $12, %eax
+	andl $0xFF0, %eax
+	shrl $1, %eax
+	movl %eax, ne_buf+4
+	movl au_w1, %eax
+	shrl $4, %eax
+	andl $0xFF0, %eax
+	shrl $1, %eax
+	movl %eax, ne_buf+8
+	movl au_w1, %eax
+	shll $4, %eax
+	andl $0xFF0, %eax
+	shrl $1, %eax
+	movl %eax, ne_buf+12
+	testl $0x10, %edx		# swap wet L/R
+	jz 1f
+	movl ne_buf+8, %eax
+	xchgl %eax, ne_buf+12
+	movl %eax, ne_buf+8
+1:	xorl %ebp, %ebp			# sample k
+2:	cmpl ne_n, %ebp
+	jae 9f
+	movl ne_in, %eax		# in[k]
+	addl %ebp, %eax
+	SPTR %eax
+	movswl (%eax), %esi
+	movl %esi, %eax			# l = (in * env0) >> 16 ^ x0
+	imull nd_env, %eax
+	sarl $16, %eax
+	xorl ne_x, %eax
+	movswl %ax, %ebx		# ebx = l
+	movl %esi, %eax			# r
+	imull nd_env+4, %eax
+	sarl $16, %eax
+	xorl ne_x+4, %eax
+	movswl %ax, %edi		# edi = r
+	movl %ebx, %eax			# dl += l
+	movl ne_buf, %edx
+	call ne_acc
+	movl %edi, %eax			# dr += r
+	movl ne_buf+4, %edx
+	call ne_acc
+	movl %ebx, %eax			# l2 = (l * env2) >> 16 ^ x2
+	imull nd_env+8, %eax
+	sarl $16, %eax
+	xorl ne_x+8, %eax
+	movswl %ax, %eax
+	movl ne_buf+8, %edx
+	call ne_acc
+	movl %edi, %eax			# r2
+	imull nd_env+8, %eax
+	sarl $16, %eax
+	xorl ne_x+12, %eax
+	movswl %ax, %eax
+	movl ne_buf+12, %edx
+	call ne_acc
+	incl %ebp
+	testl $7, %ebp			# every 8 samples the envelopes step (u16)
+	jnz 2b
+	xorl %ecx, %ecx
+3:	movl nd_env(,%ecx,4), %eax
+	addl nd_step(,%ecx,4), %eax
+	andl $0xFFFF, %eax
+	movl %eax, nd_env(,%ecx,4)
+	incl %ecx
+	cmpl $3, %ecx
+	jb 3b
+	jmp 2b
+9:	ret
+
+# ne_acc(eax = value, edx = buffer base sample index, ebp = k): buf[k] += value
+ne_acc:
+	addl %ebp, %edx
+	SPTR %edx
+	movswl (%edx), %ecx
+	addl %ecx, %eax
+	call clamp16
+	movw %ax, (%edx)
+	ret
+
+n_resample:				# flags (w0>>16), pitch (u16)w0, state w1
+	movl au_w1, %eax
+	andl $0xFFFFFF, %eax
+	movl %eax, rs_state
+	movzwl au_w0, %eax
+	addl %eax, %eax
+	movl %eax, rs_pitch
+	movl au_w0, %eax
+	shrl $16, %eax
+	andl $1, %eax
+	movl %eax, rs_init
+	movl nd_in, %esi
+	shrl $1, %esi
+	subl $4, %esi
+	movl nd_out, %edi
+	shrl $1, %edi
+	movl nd_count, %ebp
+	addl $15, %ebp
+	andl $~15, %ebp
+	shrl $1, %ebp
+	jz 9f
+	jmp resample_run
+9:	ret
+
+n_resample_zoh:				# pitch (u16)w0, accumulator (u16)w1
+	movzwl au_w0, %ebx
+	addl %ebx, %ebx
+	movzwl au_w1, %edx
+	movl nd_in, %esi
+	shrl $1, %esi
+	movl nd_out, %edi
+	shrl $1, %edi
+	movl nd_count, %ecx
+	shrl $1, %ecx
+	jecxz 9f
+1:	movl %esi, %eax
+	SPTR %eax
+	movw (%eax), %ax
+	pushl %eax
+	movl %edi, %eax
+	SPTR %eax
+	popl %ebp
+	movw %bp, (%eax)
+	incl %edi
+	addl %ebx, %edx
+	movl %edx, %eax
+	shrl $16, %eax
+	addl %eax, %esi
+	andl $0xFFFF, %edx
+	decl %ecx
+	jnz 1b
+9:	ret
+
+n_adpcm:				# flags (w0>>16), state w1; in/out/count from SETBUFF
+	movl au_w1, %eax
+	andl $0xFFFFFF, %eax
+	movl %eax, ad_state
+	movl nd_count, %eax
+	addl $31, %eax
+	andl $~31, %eax
+	movl %eax, ad_count
+	movl nd_in, %eax
+	movl %eax, ad_in
+	movl nd_out, %eax
+	shrl $1, %eax
+	movl %eax, ad_out
+	movl au_w0, %ebx
+	shrl $16, %ebx
+	andl $7, %ebx
+	jmp adpcm_run
+
+n_filter:				# FIR filter: not implemented yet (pass-through)
+	.ifdef DEBUG
+	cmpl $0, nd_warn
+	jne 1f
+	movl $1, nd_warn
+	DMSG "audio: nead FILTER not implemented (pass-through)\n"
+1:
+	.endif
 	ret
 
 # ------------------------------------------------------------------ AI output

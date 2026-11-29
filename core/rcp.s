@@ -650,7 +650,10 @@ pi_dma_to_cart:
 	leal -0x08000000(%edi), %eax
 	cmpl $0x00020000, %eax
 	jae 1f
-	call flash_dma_write		# esi=dram ebx=len
+	pushl %edi
+	movl %eax, %edi			# cart offset in the domain
+	call flash_dma_write		# esi=dram ebx=len edi=offset
+	popl %edi
 1:	movl pi_regs, %eax
 	addl %ebx, %eax
 	movl %eax, pi_regs

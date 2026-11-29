@@ -8,7 +8,13 @@
 #   A5 pppp  program: set offset, then D2 writes the buffer
 #   E1       status/ID mode                             F0  read-array mode
 # In read-array mode a PI read from 0x08000000 + a reads flash offset a*2.
-# The image lives here; the shim persists it (MSG_FLASH both ways).
+#
+# The same domain holds SRAM on other cartridges (Ocarina of Time).  Nothing
+# in the ROM says which; flash games always write a command to 0x08010000
+# before touching data, SRAM games never do.  So the domain acts as plain
+# SRAM (DMA in/out at the cart offset) until the first flash command, and as
+# FlashRAM from then on.  Either way the image lives here and the shim
+# persists it (MSG_FLASH both ways).
 
 	.include "defs.inc"
 
@@ -27,6 +33,7 @@ fl_buf:		.space 128
 fl_mode:	.space 4
 fl_offset:	.space 4
 fl_status:	.space 8			# hi, lo words
+fl_is_flash:	.space 4			# a flash command was seen
 	.text
 
 	.globl flash_init
@@ -52,7 +59,8 @@ flash_w32:
 	cmpl $0x08010000, %eax
 	jae 1f
 	ret				# writes to the status register: clear
-1:	movl %edx, %eax
+1:	movl $1, fl_is_flash
+	movl %edx, %eax
 	shrl $24, %eax
 	andl $0xFFFF, %edx
 	shll $7, %edx			# page * 128
@@ -144,6 +152,8 @@ flash_dma_read:
 	pushl %edi
 	pushl %ebx
 	pushl %esi
+	cmpl $0, fl_is_flash
+	je 1f				# SRAM: offset as is
 	cmpl $M_STATUS, fl_mode
 	je .Ldr_status
 	addl %esi, %esi			# read array: offset * 2
@@ -171,10 +181,33 @@ flash_dma_read:
 	popl %edi
 	ret
 
-# flash_dma_write(esi=dram, ebx=len) -- fills the page buffer
+# flash_dma_write(esi=dram, ebx=len, edi=cart offset) -- fills the page
+# buffer (flash) or writes SRAM
 	.globl flash_dma_write
 flash_dma_write:
-	pushl %esi
+	cmpl $0, fl_is_flash
+	jne 0f
+	pushl %esi			# SRAM: store at the cart offset, persist
+	pushl %edi
+	pushl %ebx
+1:	testl %ebx, %ebx
+	jz 2f
+	movl %esi, %ecx
+	xorl $3, %ecx
+	andl $0x7FFFFF, %ecx
+	movb rdram(%ecx), %al
+	movl %edi, %ecx
+	andl $FLASH_SIZE-1, %ecx
+	movb %al, flash(%ecx)
+	incl %esi
+	incl %edi
+	decl %ebx
+	jmp 1b
+2:	popl %ebx
+	popl %edi
+	popl %esi
+	jmp flash_send
+0:	pushl %esi
 	pushl %edi
 	pushl %ebx
 	xorl %edi, %edi
