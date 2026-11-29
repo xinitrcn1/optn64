@@ -182,6 +182,96 @@ timer_fire:
 	orl $CAUSE_IP7, cop0+C0_CAUSE*4
 	jmp timer_resched
 
+# fetch_piped: the VR4300 fetches an instruction two stages before it
+# executes, so a store cannot change the instruction two slots after it
+# (n64-systemtest icache "Self-modifying code within basic block (cycle
+# accurate)").  Executing cur, the word at npc is fetched already; a latch
+# of two holds them.  Only KSEG0/KSEG1 fetches are made early (they cannot
+# fault); anything else, or a redirect, fetches at execute time.
+	.bss
+fl_a:	.space 8			# address, word (for pc)
+fl_b:	.space 8			# (for npc)
+fl_av:	.space 4
+fl_bv:	.space 4
+fl_am:	.space 4			# the early fetch missed the I-cache
+fl_bm:	.space 4
+fl_redo:	.space 4
+	.text
+	.globl fetch_flush_latch, fetch_stall
+fetch_flush_latch:
+	movl $0, fl_av
+	movl $0, fl_bv
+	movl $0, fl_redo
+	ret
+# fetch_stall: a data-side stall (CACHE, line fill or write-back) holds
+# the fetch of npc, which was made as this instruction started: it is made
+# again after the stall (an I-cache fill it did is undone).  The fetch for
+# pc, a stage further on, stands (n64-systemtest icache self-modifying
+# code tests, cycle accurate and not).
+fetch_stall:
+	cmpl $0, fl_bv
+	je 2f
+	movl $0, fl_bv
+	movl $1, fl_redo
+	cmpl $0, fl_bm
+	je 2f
+	movl fl_b, %eax
+	call fl_drop
+2:	ret
+fl_drop:				# invalidate the I-cache line of vaddr eax
+	shrl $5, %eax
+	andl $511, %eax
+	movl $0, ic_flags(,%eax,4)
+	ret
+fetch_piped:
+	cmpl $0, fl_av			# the latched word for cur?
+	je 1f
+	cmpl fl_a, %eax
+	jne 1f
+	cmpl $-1, %edx
+	jne 1f
+	movl fl_a+4, %eax
+	jmp 2f
+1:	call fetch
+2:	pushl %eax
+	movl fl_b, %eax			# shift: npc's latch becomes pc's
+	movl %eax, fl_a
+	movl fl_b+4, %eax
+	movl %eax, fl_a+4
+	movl fl_bv, %eax
+	movl %eax, fl_av
+	movl fl_bm, %eax
+	movl %eax, fl_am
+	movl $0, fl_bv
+	call fl_prefetch
+	popl %eax
+	ret
+fl_prefetch:				# fetch npc now, if it cannot fault
+	cmpl $-1, npc_hi
+	jne 3f				# (kernel mode, KSEG0/KSEG1)
+	movl cop0+C0_STATUS*4, %eax
+	testl $6, %eax			# EXL/ERL: kernel
+	jnz 4f
+	testl $0x18, %eax
+	jnz 3f
+4:
+	movl npc, %eax
+	cmpl $0x80000000, %eax
+	jb 3f
+	cmpl $0xC0000000, %eax
+	jae 3f
+	testl $3, %eax
+	jnz 3f
+	movl %eax, fl_b
+	movl $-1, %edx
+	movl $0, ic_missed
+	call fetch
+	movl %eax, fl_b+4
+	movl ic_missed, %eax
+	movl %eax, fl_bm
+	movl $1, fl_bv
+3:	ret
+
 # ------------------------------------------------------------------ step loop
 
 	.globl cpu_run
@@ -231,7 +321,7 @@ cpu_run:
 	movl %ecx, npc
 	movl %edx, npc_hi
 	movl cur_hi, %edx
-	call fetch			# edx:eax = cur -> instruction
+	call fetch_piped		# edx:eax = cur -> instruction
 	movl %eax, %ebx
 	movl %eax, cur_insn
 	movl $1, %ecx			# one pipeline cycle per instruction
@@ -296,7 +386,11 @@ cpu_run:
 	movl %ebx, %eax
 	shrl $26, %eax
 	call *op_primary(,%eax,4)
-	movl cur_insn, %eax		# a load (or MFC0/DMFC0) delays its rt
+	cmpl $0, fl_redo		# a stall: fetch npc again
+	je 9f
+	movl $0, fl_redo
+	call fl_prefetch
+9:	movl cur_insn, %eax		# a load (or MFC0/DMFC0) delays its rt
 	movl %eax, %edx
 	shrl $26, %edx
 	cmpb $0, ld_prod(%edx)
@@ -351,6 +445,7 @@ ld_dest:	.space 4
 	.globl exc_raise
 exc_raise:
 	movl loop_esp, %esp
+	call fetch_flush_latch
 	.ifdef DEBUG
 	call exc_log
 	.endif
@@ -803,6 +898,7 @@ op_cop0:
 	ret
 
 .Leret:					# ERET: no delay slot; it refills the
+	call fetch_flush_latch
 	addl $2, cyc_lo			# pipeline: two more cycles (n64-systemtest
 	adcl $0, cyc_hi			# "Timing: Exceptions" round trips)
 	movl cop0+C0_STATUS*4, %eax

@@ -30,6 +30,8 @@ ic_data:	.space IC_LINES*32	# words in guest order, native endianness
 dc_tag:		.space DC_LINES*4
 dc_flags:	.space DC_LINES*4
 dc_data:	.space DC_LINES*16
+	.globl ic_missed, ic_flags
+ic_missed:	.space 4		# set by an I-cache miss
 	.text
 
 	.macro CHARGE n
@@ -52,7 +54,8 @@ ic_fetch:
 	jz 1f
 	cmpl %ecx, ic_tag(,%esi,4)
 	je 2f
-1:	pushl %eax			# miss: fill the line
+1:	movl $1, ic_missed		# miss: fill the line
+	pushl %eax
 	pushl %edx
 	movl %esi, %eax
 	call ic_fill
@@ -108,7 +111,10 @@ dc_line:
 	cmpl %ecx, dc_tag(,%esi,4)
 	je 9f
 	call dc_writeback		# victim
-1:	pushl %edx			# fill
+1:	pushl %eax			# a line fill (and any write-back) stalls
+	call fetch_stall		# the pipeline
+	popl %eax
+	pushl %edx			# fill
 	pushl %edi
 	pushl %ebx
 	movl %ecx, dc_tag(,%esi,4)
@@ -345,6 +351,9 @@ wb_drain:
 # index operations that were not translated)
 	.globl cache_op
 cache_op:
+	pushl %eax			# a CACHE operation stalls the pipeline
+	call fetch_stall
+	popl %eax
 	pushl %esi
 	pushl %edi
 	movl %edx, %esi			# vaddr
