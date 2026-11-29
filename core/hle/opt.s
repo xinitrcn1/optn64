@@ -61,6 +61,8 @@ gh:	.space 32*4		# host register holding guest g, -1 none
 gk:	.space 32*4		# 1: guest g holds the known constant gv[g]
 gv:	.space 32*4
 gkd:	.space 32*4		# constant not yet written to gpr[]
+	.globl gkm
+gkm:	.space 4		# registers with gk set (mask; gkd is a subset)
 olock:	.space 4		# host registers the current instruction needs
 oage:	.space 4
 in_stub:	.space 4	# emitting a slow path: not counted in c_host
@@ -140,8 +142,12 @@ count:
 
 # e_op -- opcode xo (one byte, or 0x0F xx)
 e_op:
-	call count
-	movl xo, %eax
+	cmpl $0, in_stub		# (count, inline)
+	jne 2f
+	incl c_host
+	movl o_cat, %eax
+	incl c_cat(,%eax,4)
+2:	movl xo, %eax
 	cmpl $0xFF, %eax
 	jbe 1f
 	shrl $8, %eax
@@ -378,6 +384,7 @@ opt_reset:
 	xorl %ecx, %ecx
 2:	movl $-1, gh(,%ecx,4)
 	movl $0, gk(,%ecx,4)
+	btrl %ecx, gkm
 	movl $0, gkd(,%ecx,4)
 	movl $0, ucnt(,%ecx,4)
 	incl %ecx
@@ -499,13 +506,13 @@ opt_block_start:
 2:	incl %ecx
 	cmpl $8, %ecx
 	jb 1b
-	xorl %ecx, %ecx
-3:	movl $0, gk(,%ecx,4)
+3:	bsfl gkm, %ecx			# forget the constants
+	jz 4f
+	btrl %ecx, gkm
+	movl $0, gk(,%ecx,4)
 	movl $0, gkd(,%ecx,4)
-	incl %ecx
-	cmpl $32, %ecx
-	jb 3b
-	movl $0, olock
+	jmp 3b
+4:	movl $0, olock
 	ret
 
 # touch(eax=host reg)
@@ -622,6 +629,7 @@ g_read:
 	call mov_ri
 	popl %eax
 	movl $0, gk(,%ebx,4)
+	btrl %ebx, gkm
 	movl $0, gkd(,%ebx,4)
 9:	pushl %eax
 	call touch
@@ -635,6 +643,7 @@ g_write:
 	movl %eax, %ebx
 	btrl %ebx, gok			# a guarded base changes: checks per access
 	movl $0, gk(,%ebx,4)
+	btrl %ebx, gkm
 	movl $0, gkd(,%ebx,4)
 	movl gh(,%ebx,4), %eax
 	testl %eax, %eax
@@ -667,6 +676,7 @@ g_const:
 	movl $0, hd(,%ecx,4)
 	movl $-1, gh(,%eax,4)
 1:	movl $1, gk(,%eax,4)
+	btsl %eax, gkm
 	movl %edx, gv(,%eax,4)
 	movl $1, gkd(,%eax,4)
 9:	ret
@@ -718,8 +728,11 @@ opt_flush_local:
 2:	incl %ebx
 	cmpl $8, %ebx
 	jb 1b
-	movl $1, %ebx
-3:	cmpl $29, %ebx
+	pushl gkm			# registers holding constants only
+3:	bsfl (%esp), %ebx
+	jz 7f
+	btrl %ebx, (%esp)
+	cmpl $29, %ebx
 	je 4f
 	cmpl $30, %ebx
 	je 4f
@@ -742,10 +755,10 @@ opt_flush_local:
 	movl gv(,%ebx,4), %edx
 	call storei_g
 6:	movl $0, gk(,%ebx,4)
+	btrl %ebx, gkm
 	movl $0, gkd(,%ebx,4)
-4:	incl %ebx
-	cmpl $32, %ebx
-	jb 3b
+4:	jmp 3b
+7:	addl $4, %esp
 	movl $0, olock
 	popl %ebx
 	ret
@@ -865,19 +878,21 @@ opt_sync:
 2:	incl %ebx
 	cmpl $8, %ebx
 	jb 1b
-	movl $1, %ebx
-3:	cmpl $29, %ebx
-	je 4f
+	pushl gkm
+3:	bsfl (%esp), %ebx
+	jz 5f
+	btrl %ebx, (%esp)
+	cmpl $29, %ebx
+	je 3b
 	cmpl $30, %ebx
-	je 4f
+	je 3b
 	cmpl $0, gkd(,%ebx,4)
-	je 4f
+	je 3b
 	movl %ebx, %eax
 	movl gv(,%ebx,4), %edx
 	call storei_g
-4:	incl %ebx
-	cmpl $32, %ebx
-	jb 3b
+	jmp 3b
+5:	addl $4, %esp
 	popl %ebx
 	ret
 
@@ -3325,9 +3340,10 @@ opt_tpl_before:
 2:	incl %ebx
 	cmpl $8, %ebx
 	jb 1b
-	movl $1, %ebx			# constants it reads
-3:	btl %ebx, %esi
-	jnc 4f
+	andl gkm, %esi			# constants it reads
+3:	bsfl %esi, %ebx
+	jz 5f
+	btrl %ebx, %esi
 	cmpl $0, gkd(,%ebx,4)
 	je 4f
 	cmpl $29, %ebx
@@ -3338,10 +3354,8 @@ opt_tpl_before:
 	movl gv(,%ebx,4), %edx
 	call storei_g
 	movl $0, gkd(,%ebx,4)
-4:	incl %ebx
-	cmpl $32, %ebx
-	jb 3b
-	popl %esi
+4:	jmp 3b
+5:	popl %esi
 	popl %ebx
 	ret
 
@@ -3358,6 +3372,7 @@ opt_tpl_after:
 	btrl %ebx, %esi
 	btrl %ebx, gok
 	movl $0, gk(,%ebx,4)
+	btrl %ebx, gkm
 	movl $0, gkd(,%ebx,4)
 	movl gh(,%ebx,4), %eax
 	testl %eax, %eax
