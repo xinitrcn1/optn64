@@ -314,6 +314,8 @@ a_loadadpcm:
 # MIXER: gain = (s16)w0, in = (w1>>16)+MAIN, out = (u16)w1 + MAIN, COUNT bytes
 a_mixer:
 	movswl au_w0, %ebp
+	testl %ebp, %ebp		# gain 0: adds nothing
+	jz 9f
 	movl au_w1, %esi
 	shrl $16, %esi
 	addl $MAIN, %esi
@@ -337,7 +339,7 @@ a_mixer:
 	incl %edi
 	decl %ecx
 	jnz 1b
-	ret
+9:	ret
 
 # INTERLEAVE: MAIN <- L0 R0 L1 R1 ... from DRY_L / DRY_R, COUNT bytes each
 a_interleave:
@@ -684,43 +686,51 @@ ah_l1:	.space 4
 ah_l2:	.space 4
 ah_n:	.space 4
 ah_src:	.space 4
+ah_acc:	.space 8*4
 	.text
 ad_half:
 	pushl %ebp
 	movl %eax, ah_l1
 	movl %edx, ah_l2
-	xorl %ecx, %ecx			# i
-1:	movswl (%esi,%ecx,2), %ebp
+	xorl %ecx, %ecx			# acc[i] = src[i] << 11 + book1[i]*l1
+1:	movswl (%esi,%ecx,2), %ebp	#   + book2[i]*l2
 	shll $11, %ebp
-	movswl (%ebx,%ecx,2), %eax	# book1[i] * l1
+	movswl (%ebx,%ecx,2), %eax
 	imull ah_l1, %eax
 	addl %eax, %ebp
-	movswl 16(%ebx,%ecx,2), %eax	# book2[i] * l2
+	movswl 16(%ebx,%ecx,2), %eax
 	imull ah_l2, %eax
 	addl %eax, %ebp
-	testl %ecx, %ecx		# j = 0 .. i-1: book2[i-1-j] * src[j]
-	jz 3f
-	movl %ecx, ah_n
-	leal 14(%ebx,%ecx,2), %edx	# &book2[i-1]
-	movl %esi, ah_src
-2:	movl ah_src, %eax
+	movl %ebp, ah_acc(,%ecx,4)
+	incl %ecx
+	cmpl $8, %ecx
+	jb 1b
+	xorl %ecx, %ecx			# + book2[i-1-j]*src[j] for j < i, by
+2:	movswl (%esi,%ecx,2), %ebp	# columns: a zero src[j] adds nothing
+	testl %ebp, %ebp		# (the same 32-bit sums in another order)
+	jz 4f
+	leal 1(%ecx), %edx		# i = j+1 .. 7, book2[i-1-j] = book2[i-j-1]
+	movl %ebx, ah_src
+	addl $16, ah_src		# &book2[0]
+3:	movl ah_src, %eax
 	movswl (%eax), %eax
 	addl $2, ah_src
-	pushl %ecx
-	movswl (%edx), %ecx
-	imull %ecx, %eax
-	popl %ecx
-	addl %eax, %ebp
-	subl $2, %edx
-	decl ah_n
-	jnz 2b
-3:	movl %ebp, %eax
+	imull %ebp, %eax
+	addl %eax, ah_acc(,%edx,4)
+	incl %edx
+	cmpl $8, %edx
+	jb 3b
+4:	incl %ecx
+	cmpl $7, %ecx
+	jb 2b
+	xorl %ecx, %ecx
+5:	movl ah_acc(,%ecx,4), %eax
 	sarl $11, %eax
 	CLAMP16
 	movw %ax, (%edi,%ecx,2)
 	incl %ecx
 	cmpl $8, %ecx
-	jb 1b
+	jb 5b
 	popl %ebp
 	ret
 
@@ -757,31 +767,50 @@ em_gain: .space 16
 .macro EMGAINS
 	movswl em_val+2, %ebx		# l_vol = value0 >> 16
 	movswl em_val+6, %edi		# r_vol
-	movl %ebx, %eax			# gains: l*dry r*dry l*wet r*wet
+	xorl %eax, %eax			# gains: l*dry r*dry l*wet r*wet, each
+	movl %eax, em_gain		# clamp((x + 0x4000) >> 15); 0 when dry
+	movl %eax, em_gain+4		# or wet is 0
+	movl %eax, em_gain+8
+	movl %eax, em_gain+12
+	cmpl $0, em_dry
+	je .Lemg1\@
+	movl %ebx, %eax
 	imull em_dry, %eax
-	addl $0x4000, %eax		# gain = clamp((x + 0x4000) >> 15)
+	addl $0x4000, %eax
 	sarl $15, %eax
 	CLAMP16
 	movl %eax, em_gain
 	movl %edi, %eax
 	imull em_dry, %eax
-	addl $0x4000, %eax		# gain = clamp((x + 0x4000) >> 15)
+	addl $0x4000, %eax
 	sarl $15, %eax
 	CLAMP16
 	movl %eax, em_gain+4
+.Lemg1\@:
+	cmpl $0, em_wet
+	je .Lemg2\@
 	movl %ebx, %eax
 	imull em_wet, %eax
-	addl $0x4000, %eax		# gain = clamp((x + 0x4000) >> 15)
+	addl $0x4000, %eax
 	sarl $15, %eax
 	CLAMP16
 	movl %eax, em_gain+8
 	movl %edi, %eax
 	imull em_wet, %eax
-	addl $0x4000, %eax		# gain = clamp((x + 0x4000) >> 15)
+	addl $0x4000, %eax
 	sarl $15, %eax
 	CLAMP16
 	movl %eax, em_gain+12
+.Lemg2\@:
 .endm
+
+# EMIXNZ -- EMIX unless the gain is 0 (adds nothing to an s16 sample)
+	.macro EMIXNZ base, gain
+	cmpl $0, \gain
+	je .Lemz\@
+	EMIX \base, \gain
+.Lemz\@:
+	.endm
 
 a_envmix:
 	movswl au_w0, %eax
@@ -856,10 +885,10 @@ a_envmix:
 	leal MAIN/2(%ebp), %eax		# input sample
 	SPTR %eax
 	movswl (%eax), %esi
-	EMIX DRY_L/2, em_gain
-	EMIX DRY_R/2, em_gain+4
-	EMIX WET_L/2, em_gain+8
-	EMIX WET_R/2, em_gain+12
+	EMIXNZ DRY_L/2, em_gain
+	EMIXNZ DRY_R/2, em_gain+4
+	EMIXNZ WET_L/2, em_gain+8
+	EMIXNZ WET_R/2, em_gain+12
 	incl %ebp
 	cmpl $COUNT/2, %ebp
 	jb .Lem
@@ -872,19 +901,11 @@ a_envmix:
 1:	leal MAIN/2(%ebp), %eax		# input sample
 	SPTR %eax
 	movswl (%eax), %esi
-	cmpl $0, em_gain
-	je 2f
-	EMIX DRY_L/2, em_gain
-2:	cmpl $0, em_gain+4
-	je 2f
-	EMIX DRY_R/2, em_gain+4
-2:	cmpl $0, em_gain+8
-	je 2f
-	EMIX WET_L/2, em_gain+8
-2:	cmpl $0, em_gain+12
-	je 2f
-	EMIX WET_R/2, em_gain+12
-2:	incl %ebp
+	EMIXNZ DRY_L/2, em_gain
+	EMIXNZ DRY_R/2, em_gain+4
+	EMIXNZ WET_L/2, em_gain+8
+	EMIXNZ WET_R/2, em_gain+12
+	incl %ebp
 	cmpl $COUNT/2, %ebp
 	jb 1b
 .Lem_save:

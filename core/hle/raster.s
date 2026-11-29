@@ -87,8 +87,12 @@ mem_c:		.space 4
 	.data
 	.balign 4
 	.globl ras_nearest
-ras_nearest:	.long 0			# filtered tiles sampled nearest (DOS: slow
-					# machines; an approximation)
+	.ifndef NEAREST
+	.set NEAREST, 0
+	.endif
+ras_nearest:	.long NEAREST		# filtered tiles sampled nearest (DOS: slow
+					# machines; an approximation; OPTDEFS
+					# --defsym NEAREST=1 for the shim)
 	.globl rk_tri, rk_texrect, rk_fillrect, rk_tload, rk_present
 rk_tri:		.long raster_tri	# (eax, edx, ecx = RV_* vertices)
 rk_texrect:	.long raster_texrect	# ([esp+4] uly ulx lry lrx (10.2) tile flip)
