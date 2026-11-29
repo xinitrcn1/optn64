@@ -49,6 +49,13 @@ blk_kill:	.space MAXL*4
 blk_s1:		.space MAXL*4		# successors: leader index, -1 exit, -2 none
 blk_s2:		.space MAXL*4
 blk_depth:	.space MAXL*4		# loop nesting (from back edges)
+blk_brl:	.space MAXL*4		# ends in a likely branch (slot may not run)
+	.globl blk_fout, fla_tab
+blk_fin:	.space MAXL*4		# FPR liveness (32-bit views by number)
+blk_fout:	.space MAXL*4
+blk_fgen:	.space MAXL*4
+blk_fkill:	.space MAXL*4
+fla_tab:	.space BWMAX*4		# FPRs live after each instruction
 	.set BWMAX, 1024
 bw_use:		.space BWMAX*4		# one block walk: per instruction
 bw_def:		.space BWMAX*4
@@ -68,6 +75,9 @@ bw_kind:	.space 4
 la_tab:		.space BWMAX*4		# live after each instruction of the block
 la_n:		.space 4
 la_base:	.space 4
+uf_end:		.space 4
+uf_gen:		.space 4
+uf_kill:	.space 4
 fb_lbl:		.space MAXL*4		# and its label
 nfb:		.space 4
 nlbl:		.space 4
@@ -376,6 +386,8 @@ emit_block:
 2:	call patch_here			# declined: the original code follows
 1:	movl cur, %eax			# what is live after each instruction
 	call block_la
+	movl cur, %eax
+	call block_fla
 	cmpl $0, opt_fb			# base checks (not in a fallback copy)
 	jne .Leb
 	call block_prescan
@@ -957,6 +969,13 @@ unit_liveness:
 	movl $-2, bw_s2
 13:	movl %eax, blk_n(,%edi,4)
 	addl %eax, ut_n
+	xorl %edx, %edx			# likely branch at the end?
+	cmpl $OK_BRL, bw_kind
+	jne 14f
+	cmpl $-2, bw_s2
+	je 14f
+	incl %edx
+14:	movl %edx, blk_brl(,%edi,4)
 	xorl %ecx, %ecx			# gen
 	xorl %edx, %edx			# kill
 	xorl %ebx, %ebx
@@ -1007,6 +1026,116 @@ unit_liveness:
 	jmp 5b
 6:	testl %esi, %esi
 	jnz 4b
+	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+
+# unit_fliveness -- the same for FPRs, from the decoded table (a likely
+# branch's delay slot defines nothing: it may not run)
+unit_fliveness:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	xorl %edi, %edi
+1:	cmpl nlead, %edi
+	jae 4f
+	movl blk_first(,%edi,4), %esi
+	movl blk_n(,%edi,4), %ebx
+	addl %esi, %ebx
+	movl %ebx, uf_end
+	movl $0, uf_gen
+	movl $0, uf_kill
+2:	cmpl uf_end, %esi
+	jae 3f
+	movl ut_word(,%esi,4), %eax
+	call insn_fud
+	movl uf_kill, %ecx
+	notl %ecx
+	andl %ecx, %eax
+	orl %eax, uf_gen
+	leal 1(%esi), %ecx		# the slot of a likely branch: no kill
+	cmpl uf_end, %ecx
+	jne 5f
+	cmpl $0, blk_brl(,%edi,4)
+	jne 6f
+5:	orl %edx, uf_kill
+6:	incl %esi
+	jmp 2b
+3:	movl uf_gen, %eax
+	movl %eax, blk_fgen(,%edi,4)
+	movl %eax, blk_fin(,%edi,4)
+	movl uf_kill, %eax
+	movl %eax, blk_fkill(,%edi,4)
+	incl %edi
+	jmp 1b
+4:	xorl %esi, %esi			# backward fixed point
+	movl nlead, %edi
+7:	decl %edi
+	js 8f
+	movl blk_s1(,%edi,4), %eax
+	call succ_fin
+	movl %eax, %ebx
+	movl blk_s2(,%edi,4), %eax
+	call succ_fin
+	orl %eax, %ebx
+	movl %ebx, blk_fout(,%edi,4)
+	movl blk_fkill(,%edi,4), %eax
+	notl %eax
+	andl %ebx, %eax
+	orl blk_fgen(,%edi,4), %eax
+	cmpl blk_fin(,%edi,4), %eax
+	je 7b
+	movl %eax, blk_fin(,%edi,4)
+	movl $1, %esi
+	jmp 7b
+8:	testl %esi, %esi
+	jnz 4b
+	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+succ_fin:
+	testl %eax, %eax
+	js 1f
+	movl blk_fin(,%eax,4), %eax
+	ret
+1:	cmpl $-1, %eax
+	movl $-1, %eax			# leaving the unit: every FPR
+	je 2f
+	xorl %eax, %eax
+2:	ret
+
+# block_fla(eax=leader index) -- FPRs live after each instruction
+block_fla:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	pushl %ebp
+	movl %eax, %edi
+	movl blk_fout(,%edi,4), %eax
+	movl %eax, o_fliveout
+	movl blk_first(,%edi,4), %esi
+	movl blk_n(,%edi,4), %ebx
+1:	decl %ebx
+	js 3f
+	movl %eax, fla_tab(,%ebx,4)
+	pushl %eax
+	leal (%esi,%ebx), %ecx
+	movl ut_word(,%ecx,4), %eax
+	call insn_fud
+	movl %eax, %ecx			# read
+	popl %eax
+	leal 1(%ebx), %ebp		# (a likely branch's slot kills nothing)
+	cmpl blk_n(,%edi,4), %ebp
+	jne 2f
+	cmpl $0, blk_brl(,%edi,4)
+	jne 4f
+2:	notl %edx
+	andl %edx, %eax
+4:	orl %ecx, %eax
+	jmp 1b
+3:	popl %ebp
 	popl %edi
 	popl %esi
 	popl %ebx
@@ -2101,6 +2230,7 @@ unit_compile:
 	movl %esi, unit_epc		# OS HLE: is the function a known no-op?
 	call hle_probe
 	call unit_liveness
+	call unit_fliveness
 	call unit_weights
 	call opt_pick_homes
 	T_MARK 1			# analysis

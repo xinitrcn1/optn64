@@ -86,6 +86,8 @@ o_kind:	.space 4
 	.globl o_fmask, o_liveout
 o_fmask:	.space 4	# registers an edge write-back keeps (liveness)
 o_liveout:	.space 4	# live at the end of the block being compiled
+	.globl o_fliveout
+o_fliveout:	.space 4	# FPRs live at its end
 o_fpd:	.space 4		# FPR destination of a load (lwc1), else 0
 o_fpv:	.space 4		# FPR value of a store (swc1), else 0
 o_skip:	.space 4
@@ -4390,3 +4392,123 @@ opt_hle_call:
 	call E_RR
 	movl $4, %eax
 	jmp jcc32
+
+# ------------------------------------------------------------------ FPR use/def
+# insn_fud(eax=insn) -> eax = FPRs read, edx = FPRs written (by number;
+# a 64-bit operand reads both registers of its pair, a 64-bit result
+# writes only the named one: conservative for either FR mode).  Keeps
+# ebx, esi, edi, ebp.
+	.globl insn_fud
+insn_fud:
+	pushl %ebx
+	movl %eax, %ebx
+	xorl %eax, %eax
+	xorl %edx, %edx
+	movl %ebx, %ecx
+	shrl $26, %ecx
+	cmpl $0x11, %ecx
+	je 5f
+	cmpl $0x31, %ecx		# lwc1 / ldc1: ft written
+	je 1f
+	cmpl $0x35, %ecx
+	je 1f
+	cmpl $0x39, %ecx		# swc1: ft read
+	je 2f
+	cmpl $0x3D, %ecx		# sdc1: the pair read
+	je 3f
+	popl %ebx
+	ret
+1:	call fud_ft
+	movl %eax, %edx
+	xorl %eax, %eax
+	popl %ebx
+	ret
+2:	call fud_ft
+	popl %ebx
+	ret
+3:	call fud_ft
+	call fud_pair
+	popl %ebx
+	ret
+5:	movl %ebx, %ecx			# COP1 by rs
+	shrl $21, %ecx
+	andl $31, %ecx
+	cmpl $16, %ecx
+	jae 10f
+	cmpl $0, %ecx			# mfc1: fs read
+	je 6f
+	cmpl $1, %ecx			# dmfc1: its pair
+	je 7f
+	cmpl $4, %ecx			# mtc1, dmtc1: fs written
+	je 8f
+	cmpl $5, %ecx
+	je 8f
+	popl %ebx			# cfc1 ctc1 bc1: no FPR
+	ret
+6:	call fud_fs
+	popl %ebx
+	ret
+7:	call fud_fs
+	call fud_pair
+	popl %ebx
+	ret
+8:	call fud_fs
+	movl %eax, %edx
+	xorl %eax, %eax
+	popl %ebx
+	ret
+10:	cmpl $22, %ecx			# formats S D W L
+	jae 19f
+	call fud_fs			# every operation reads fs
+	movl %ebx, %ecx			# arithmetic (0..3) and compares read ft
+	andl $63, %ecx
+	cmpl $4, %ecx
+	jb 11f
+	cmpl $0x30, %ecx
+	jb 12f
+11:	call fud_ft
+12:	movl %ebx, %ecx			# 64-bit formats (D, L): pairs
+	shrl $21, %ecx
+	andl $31, %ecx
+	cmpl $17, %ecx
+	je 14f
+	cmpl $21, %ecx
+	jne 15f
+14:	call fud_pair
+15:	xorl %edx, %edx			# compares write no FPR; others fd
+	movl %ebx, %ecx
+	andl $63, %ecx
+	cmpl $0x30, %ecx
+	jae 16f
+	movl %ebx, %ecx
+	shrl $6, %ecx
+	andl $31, %ecx
+	btsl %ecx, %edx
+16:	popl %ebx
+	ret
+19:	movl $-1, %eax			# unknown: reads everything
+	xorl %edx, %edx
+	popl %ebx
+	ret
+fud_ft:					# eax |= bit(ft) (ebx = insn)
+	movl %ebx, %ecx
+	shrl $16, %ecx
+	andl $31, %ecx
+	btsl %ecx, %eax
+	ret
+fud_fs:
+	movl %ebx, %ecx
+	shrl $11, %ecx
+	andl $31, %ecx
+	btsl %ecx, %eax
+	ret
+fud_pair:				# each read register's pair partner too
+	movl %eax, %ecx
+	andl $0x55555555, %ecx
+	addl %ecx, %ecx
+	orl %ecx, %eax
+	movl %eax, %ecx
+	shrl $1, %ecx
+	andl $0x55555555, %ecx
+	orl %ecx, %eax
+	ret
