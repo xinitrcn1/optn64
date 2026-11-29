@@ -6,7 +6,8 @@
 # Memory: $MEM KiB (default 262144; the target is 65536).  Hardware:
 # $CFG_VIDEO (lines added to [Video], e.g. "voodoo = 1"), $CFG_SOUND (lines
 # of a [Sound] section, e.g. "sndcard = sb16"), $CFG_EXTRA (raw sections
-# appended, e.g. a device's own settings).  Needs 86Box with
+# appended, e.g. a device's own settings), $DOSENV (SET lines for RUN.BAT,
+# ';'-separated, e.g. "BLASTER=A220 I5 D1 H5 T6").  Needs 86Box with
 # dos/86box.patch (screenshot / key commands) at $BOX, ROMs at $ROMS.
 set -e
 cd "$(dirname "$0")/.."
@@ -63,7 +64,7 @@ rm -rf $out/vm/screenshots
 # ESC skips the BIOS's "NVRAM checksum" prompt on a fresh VM
 python3 dos/run86.py $out/vm --timeout ${TIMEOUT:-3600} --shots ${SHOTS:-0} --key 6:01 --key 12:01 --done $out/data.img:LOG.TXT || true
 export MTOOLS_SKIP_CHECK=1
-for f in RESULT.TXT TIMES.BIN FRAME.RAW LOG.TXT; do
+for f in RESULT.TXT TIMES.BIN FRAME.RAW LOG.TXT DUMP.BIN; do
 	mcopy -o -i $out/data.img@@1048576 ::/$f $out/$f 2>/dev/null || rm -f $out/$f
 done
 python3 - $out <<'PY'

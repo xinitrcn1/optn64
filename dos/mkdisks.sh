@@ -34,5 +34,8 @@ mformat -i $d/data.img@@1048576 -F -T $((N - 2048)) -H 2048 -h 16 -s 63 -v DATA 
 mcopy -i $d/data.img@@1048576 $d/O64.COM ::/O64.COM
 mcopy -i $d/data.img@@1048576 "$core" ::/CORE.ELF
 mcopy -i $d/data.img@@1048576 "$rom" ::/GAME.N64
-printf 'O64 CORE.ELF GAME.N64 %s > RESULT.TXT\r\n' "$frames" > $d/run.bat
+# $DOSENV: environment for the run, ';'-separated (BLASTER=A220 I5 D1 H5;...)
+: > $d/run.bat
+IFS=';'; for e in ${DOSENV:-}; do printf 'SET %s\r\n' "$e" >> $d/run.bat; done; unset IFS
+printf 'O64 CORE.ELF GAME.N64 %s > RESULT.TXT\r\n' "$frames" >> $d/run.bat
 mcopy -i $d/data.img@@1048576 $d/run.bat ::/RUN.BAT
