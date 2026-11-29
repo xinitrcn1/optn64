@@ -101,9 +101,12 @@ dos_init:
 # no TSC: a 486): the CPU raster kernel samples filtered tiles nearest
 # (ras_nearest).  O64NEAR=0 / 1 in the DOS environment overrides.  With
 # no sound card the audio tasks are not run (au_mute; O64AUDIO=1 runs them).
+# O64SKIP=n: frame skipping, n of every n+1 graphics tasks not rasterized
+# (an approximation, off by default).
 	.section .rodata
 s_o64near:	.asciz "O64NEAR="
 s_o64audio:	.asciz "O64AUDIO="
+s_o64skip:	.asciz "O64SKIP="
 	.text
 quality_init:
 	xorl %eax, %eax
@@ -133,7 +136,16 @@ quality_init:
 	cmpb $'1', (%eax)
 	jne 4f
 	movl $0, au_mute
-4:	ret
+4:	movl $s_o64skip, %eax		# O64SKIP=n: frame skipping (raster.s)
+	call env_get
+	testl %eax, %eax
+	jz 5f
+	movzbl (%eax), %eax
+	subl $'0', %eax
+	cmpl $9, %eax
+	ja 5f
+	movl %eax, ras_skip_n
+5:	ret
 
 # clock_init -- dos_clock's source: the TSC if the CPU has one (cpu_tsc),
 # else the loader's IRQ0 tick count plus PIT channel 0 (1193182 Hz)

@@ -185,6 +185,11 @@ vesa_present:
 	call vi_geom			# vp_w, vp_h, eax = bytes per pixel
 	testl %eax, %eax
 	jz 8f
+	cmpl $0, ras_skip_n		# frame skipping: an image a dropped task
+	je 1f				# drew stays off the screen
+	call vs_dropped
+	jc .Lpub
+1:
 	movl vp_w, %eax
 	cmpl $SCR_W, %eax
 	jbe 1f
@@ -362,13 +367,38 @@ vesa_present:
 	incl vs_row
 	jmp .Ldrow
 7:	movl $1, vs_valid
-8:	xorl %eax, %eax			# 'F' without pixels: timing only
+8:
+.Lpub:	xorl %eax, %eax			# 'F' without pixels: timing only
 	xorl %edx, %edx
 	call fb_publish
 	popl %ebp
 	popl %edi
 	popl %esi
 	popl %ebx
+	ret
+
+# vs_dropped -> CF set when the VI's ORIGIN is in an image last drawn to by
+# a dropped graphics task (raster.s, frame skipping)
+vs_dropped:
+	pushl %ebx
+	movl vi_regs+2*4, %ebx		# image bytes: WIDTH * bpp * height
+	imull vp_bpp, %ebx
+	imull vp_h, %ebx
+	xorl %ecx, %ecx
+1:	cmpl $0, sk_flag(,%ecx,4)
+	je 2f
+	movl vi_regs+1*4, %eax
+	subl sk_addr(,%ecx,4), %eax
+	cmpl %ebx, %eax
+	jb 8f
+2:	incl %ecx
+	cmpl $4, %ecx
+	jb 1b
+	popl %ebx
+	clc
+	ret
+8:	popl %ebx
+	stc
 	ret
 
 # vs_conv2(esi=RDRAM words, ecx=count, edi=out) -- RGBA5551 pixel pairs (a

@@ -102,6 +102,74 @@ rk_tload:	.long rk_none		# a TMEM load from TIMG follows (all
 rk_present:	.long vi_present	# VI field: show the current image
 	.text
 rk_none:
+ras_none:
+	ret
+
+# Frame skipping (an approximation, off unless ras_skip_n is set: DOS
+# O64SKIP=n, or OPTDEFS --defsym SKIP=n): of every n+1 graphics tasks only
+# the first is rasterized (the CPU kernel); the others' primitives are
+# dropped.  The images they would have drawn are remembered (sk_*), and the
+# presenter keeps the screen as it is while the VI shows one of them, so a
+# double-buffered game shows every (n+1)th frame.  Games that read their
+# images back see the stale contents.
+	.ifndef SKIP
+	.set SKIP, 0
+	.endif
+	.data
+	.balign 4
+	.globl ras_skip_n
+ras_skip_n:	.long SKIP
+	.bss
+	.balign 4
+	.globl sk_addr, sk_flag
+ras_skip:	.space 4		# this task's primitives are dropped
+ras_cnt:	.space 4
+sk_addr:	.space 4*4		# colour images lately drawn to ...
+sk_flag:	.space 4*4		# ... by a dropped (1) or drawn task
+sk_next:	.space 4
+	.text
+# ras_frame -- a graphics task starts (gfx.s): drop its primitives?
+	.globl ras_frame
+ras_frame:
+	movl $0, ras_skip
+	movl ras_skip_n, %ecx
+	jecxz 9f
+	cmpl $raster_tri, rk_tri	# (the CPU kernel only)
+	jne 9f
+	movl ras_cnt, %eax
+	incl %eax
+	cmpl %ecx, %eax
+	jbe 1f
+	xorl %eax, %eax
+1:	movl %eax, ras_cnt
+	testl %eax, %eax
+	setnz %al
+	movzbl %al, %eax
+	movl %eax, ras_skip
+9:	ret
+# ras_mark -- a primitive into cimg_addr: remember the image as dropped or
+# drawn; CF set when the primitive is dropped (keeps every register:
+# raster_tri's arguments are in eax, edx, ecx)
+ras_mark:
+	pushl %eax
+	pushl %ecx
+	movl cimg_addr, %eax
+	xorl %ecx, %ecx
+1:	cmpl sk_addr(,%ecx,4), %eax
+	je 2f
+	incl %ecx
+	cmpl $4, %ecx
+	jb 1b
+	movl sk_next, %ecx		# a new image: the oldest entry
+	incl sk_next
+	andl $3, sk_next
+	movl %eax, sk_addr(,%ecx,4)
+2:	movl ras_skip, %eax
+	movl %eax, sk_flag(,%ecx,4)
+	popl %ecx
+	cmpl $1, %eax			# CF = (eax < 1): drawn
+	popl %eax
+	cmc
 	ret
 
 # ------------------------------------------------------------------ init
@@ -2096,6 +2164,11 @@ clip_rect:
 # raster_fillrect([esp+4]=uly, +8 ulx, +12 lry, +16 lrx) in pixels
 	.globl raster_fillrect
 raster_fillrect:
+	cmpl $0, ras_skip_n		# frame skipping: this task drawn?
+	je 0f
+	call ras_mark
+	jc ras_none
+0:
 	.ifdef DEBUG
 	incl st_fill
 	.endif
@@ -2512,6 +2585,11 @@ tr_tx:	.space 4
 	.text
 	.globl raster_texrect
 raster_texrect:
+	cmpl $0, ras_skip_n		# frame skipping: this task drawn?
+	je 0f
+	call ras_mark
+	jc ras_none
+0:
 	.ifdef DEBUG
 	incl st_rect
 	.endif
@@ -3860,6 +3938,11 @@ f_nbig:		.float -10000000.0
 # raster_tri(eax, edx, ecx = vertex pointers)
 	.globl raster_tri
 raster_tri:
+	cmpl $0, ras_skip_n		# frame skipping: this task drawn?
+	je 0f
+	call ras_mark
+	jc ras_none
+0:
 	.ifdef DEBUG
 	incl st_tri
 	.endif
