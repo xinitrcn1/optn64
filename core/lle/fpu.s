@@ -245,6 +245,7 @@ fp_arith:
 	je f_unimp
 	movl %eax, fmt
 	movl %eax, rfmt
+	call fp_cost
 	movl %ebx, %eax
 	andl $63, %eax
 	cmpl $2, fmt
@@ -271,6 +272,167 @@ fa_int:	cmpl $32, %eax			# W/L sources: only CVT.S / CVT.D
 	cmpl $33, %eax
 	je f_cvtd
 	jmp f_unimp
+
+# fp_cost: the FPU blocks the pipeline for the operation's latency, which
+# depends on the operands (n64-systemtest "Timing: COP1 instruction"):
+# ADD/SUB 3, MUL.S 5 / MUL.D 8, DIV and SQRT .S 29 / .D 58, conversions to
+# integers 5, from integers 5; a zero, infinite or NaN operand (and for MUL
+# an operand with a zero fraction, for SQRT a negative one, for CVT from an
+# integer a zero) shortens it to 2.  MOV/ABS/NEG/C/CVT.D.S take 1.
+	.bss
+fc_sf:	.space 4			# fs: special
+fc_zf:	.space 4			# fs: zero fraction
+fc_ng:	.space 4			# fs: negative
+fc_st:	.space 4			# ft: special
+fc_zt:	.space 4
+	.text
+fc_class:				# edx:eax raw, fmt -> ecx: 1 special, 2 zero
+	cmpl $1, fmt			# fraction (S/D); ints: 1 when zero
+	je 2f
+	ja 4f
+	movl %eax, %edx			# S
+	andl $0x7F800000, %edx
+	andl $0x007FFFFF, %eax
+	xorl %ecx, %ecx
+	testl %eax, %eax
+	jnz 1f
+	orl $2, %ecx
+	testl %edx, %edx
+	jz 6f
+1:	cmpl $0x7F800000, %edx
+	je 6f
+	ret
+2:	movl %edx, %ecx			# D
+	andl $0x7FF00000, %ecx
+	andl $0x000FFFFF, %edx
+	orl %eax, %edx			# edx = fraction != 0
+	pushl %ecx
+	xorl %ecx, %ecx
+	testl %edx, %edx
+	jnz 3f
+	orl $2, %ecx
+	cmpl $0, (%esp)
+	je 5f
+3:	cmpl $0x7FF00000, (%esp)
+	je 5f
+	addl $4, %esp
+	ret
+5:	addl $4, %esp
+6:	orl $1, %ecx
+	ret
+4:	xorl %ecx, %ecx			# W / L: zero
+	cmpl $2, fmt
+	jne 7f
+	xorl %edx, %edx
+7:	orl %edx, %eax
+	jnz 8f
+	movl $1, %ecx
+8:	ret
+fc_load:				# eax = register field -> edx:eax raw
+	testl $ST_FR, cop0+C0_STATUS*4
+	jnz 1f
+	andl $~1, %eax
+1:	movl fpr+4(,%eax,8), %edx
+	movl fpr(,%eax,8), %eax
+	ret
+fp_cost:
+	pushl %esi
+	FIELD_FS %eax
+	call fc_load
+	movl %edx, fc_ng
+	call fc_class
+	movl %ecx, %eax
+	andl $1, %eax
+	movl %eax, fc_sf
+	shrl $1, %ecx
+	movl %ecx, fc_zf
+	FIELD_FT %eax
+	call fc_load
+	call fc_class
+	movl %ecx, %eax
+	andl $1, %eax
+	movl %eax, fc_st
+	shrl $1, %ecx
+	movl %ecx, fc_zt
+	cmpl $0, fmt			# S: the sign is bit 31 of the low word
+	jne 1f
+	FIELD_FS %eax
+	call fc_load
+	movl %eax, fc_ng
+1:	movl %ebx, %eax
+	andl $63, %eax
+	xorl %esi, %esi			# esi = extra cycles
+	movl fc_sf, %edx
+	orl fc_st, %edx			# edx = either operand special
+	cmpl $1, %eax
+	jbe .Lfc_add
+	cmpl $2, %eax
+	je .Lfc_mul
+	cmpl $3, %eax
+	je .Lfc_div
+	cmpl $4, %eax
+	je .Lfc_sqrt
+	cmpl $8, %eax
+	jb .Lfc_done
+	cmpl $16, %eax
+	jb .Lfc_int
+	cmpl $32, %eax
+	je .Lfc_cvts
+	cmpl $33, %eax
+	je .Lfc_cvtd
+	cmpl $36, %eax
+	je .Lfc_int
+	cmpl $37, %eax
+	je .Lfc_int
+	jmp .Lfc_done
+.Lfc_add:
+	movl $2, %esi
+	jmp .Lfc_short
+.Lfc_mul:
+	movl $4, %esi
+	cmpl $1, fmt
+	jne 1f
+	movl $7, %esi
+1:	orl fc_zf, %edx
+	orl fc_zt, %edx
+	jmp .Lfc_short
+.Lfc_div:
+	movl $28, %esi
+	cmpl $1, fmt
+	jne .Lfc_short
+	movl $57, %esi
+	jmp .Lfc_short
+.Lfc_sqrt:
+	movl fc_sf, %edx
+	movl fc_ng, %ecx
+	shrl $31, %ecx
+	orl %ecx, %edx
+	jmp .Lfc_div
+.Lfc_int:
+	movl $4, %esi
+	jmp .Lfc_done
+.Lfc_cvts:
+	cmpl $1, fmt			# from D: 2
+	jne .Lfc_fromint
+	movl $1, %esi
+	jmp .Lfc_done
+.Lfc_cvtd:
+	cmpl $0, fmt			# from S: 1
+	je .Lfc_done
+.Lfc_fromint:
+	cmpl $2, fmt
+	jb .Lfc_done
+	movl $4, %esi
+	movl fc_sf, %edx		# (an integer source: 1 when zero)
+.Lfc_short:
+	testl %edx, %edx
+	jz .Lfc_done
+	movl $1, %esi
+.Lfc_done:
+	addl %esi, cyc_lo
+	adcl $0, cyc_hi
+	popl %esi
+	ret
 
 	.globl c1_unimp
 c1_unimp:				# reserved COP1 encodings (rs field)
