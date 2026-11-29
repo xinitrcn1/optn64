@@ -114,6 +114,20 @@ link_send:
 	popl %esi
 	ret
 
+# link_send_big(eax=tag, edx=payload, ecx=len) -- header, then the payload
+	.globl link_send_big
+link_send_big:
+	pushl %edx
+	pushl %ecx
+	movb %al, scratch
+	movl %ecx, scratch+4
+	movl $scratch, %edx
+	movl $MSG_HDR, %ecx
+	call write_full
+	popl %ecx
+	popl %edx
+	jmp write_full
+
 # core_exit(eax=code) -- tell the shim, then exit
 	.globl core_exit
 core_exit:
@@ -148,6 +162,12 @@ wait_input:
 	je 2f
 	cmpl $MSG_EXIT, %eax
 	je 3f
+	cmpl $MSG_FLASH, %eax
+	jne 7f
+	movl %edx, %ecx
+	call flash_receive
+	jmp 1b
+7:
 	.ifdef DEBUG
 	cmpl $MSG_DBGREQ, %eax
 	jne 5f

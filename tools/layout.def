@@ -13,6 +13,8 @@ const MSG_HDR       8
 const MSG_ROM       0x52            # 'R' payload: cartridge image, any byte order
 const MSG_INPUT     0x49            # 'I' payload: u32 controller word (also the frame ack)
 const MSG_EXIT      0x58            # 'X' no payload: window closed
+const MSG_FLASH     0x4C            # 'L' both ways: 128 KiB FlashRAM image (save data)
+const FLASH_BYTES   0x20000
 # core -> shim
 const MSG_FRAME     0x46            # 'F' payload: u16 w, u16 h, w*h XRGB8888
 const MSG_AUDIO     0x41            # 'A' payload: s16 stereo frames

@@ -13,6 +13,7 @@ _start:
 	call rcp_init
 	call rdp_init
 	call raster_init
+	call flash_init
 
 	subl $8, %esp			# rates: audio 0 (none yet), VI field rate
 	movl $0, (%esp)

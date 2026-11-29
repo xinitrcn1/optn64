@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <libgen.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/wait.h>
@@ -196,6 +197,45 @@ static void send_rom(const char *path)
 	free(buf);
 }
 
+/* Save data: $HOME/.optn64/<rom file name>.fla, 128 KiB FlashRAM image. */
+static char save_path[1024];
+
+static void save_init(const char *rom)
+{
+	const char *home = getenv("HOME");
+	char tmp[1024];
+	if (!home || !*home)
+		return;
+	snprintf(tmp, sizeof tmp, "%s", rom);
+	snprintf(save_path, sizeof save_path, "%s/.optn64", home);
+	mkdir(save_path, 0755);
+	snprintf(save_path, sizeof save_path, "%s/.optn64/%s.fla", home, basename(tmp));
+	FILE *f = fopen(save_path, "rb");
+	if (!f)
+		return;
+	static uint8_t img[FLASH_BYTES];
+	if (fread(img, 1, sizeof img, f) == sizeof img && !send_msg(MSG_FLASH, img, sizeof img))
+		die("send save");
+	fclose(f);
+}
+
+static void save_write(const uint8_t *img, uint32_t len)
+{
+	if (!save_path[0] || len != FLASH_BYTES)
+		return;
+	char tmp[1100];
+	snprintf(tmp, sizeof tmp, "%s.tmp", save_path);
+	FILE *f = fopen(tmp, "wb");
+	if (!f)
+		return;
+	bool ok = fwrite(img, 1, len, f) == len;
+	ok = fclose(f) == 0 && ok;
+	if (ok)
+		rename(tmp, save_path);
+	else
+		unlink(tmp);
+}
+
 /* Keyboard map, see docs/controls.md. */
 static const struct { SDL_Scancode sc; uint32_t bit; } keymap[] = {
 	{ SDL_SCANCODE_X, BTN_A },       { SDL_SCANCODE_C, BTN_B },
@@ -293,6 +333,7 @@ int main(int argc, char **argv)
 	signal(SIGPIPE, SIG_IGN);
 	spawn_core();
 	send_rom(rom);
+	save_init(rom);
 
 	if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
 		fprintf(stderr, "optn64: SDL_Init: %s\n", SDL_GetError());
@@ -356,6 +397,10 @@ int main(int argc, char **argv)
 			if (status)
 				fprintf(stderr, "optn64: core stopped (code %d)\n", status);
 			break;
+		}
+		if (hdr[0] == MSG_FLASH) {
+			save_write(payload, len);
+			continue;
 		}
 		if (hdr[0] == MSG_RATE && len == 8) {
 			memcpy(&vi_hz, payload + 4, 4);
