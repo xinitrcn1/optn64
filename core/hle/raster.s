@@ -786,6 +786,11 @@ tp_prep:
 pal_tab:	.space 256*4
 pal_gen:	.space 4
 pal_mode:	.space 4		# pp_tlut it was decoded for, + 1
+pal_ver:	.space 4		# rebuilds of pal_tab
+	.globl pal16
+pal16:		.space 256*4		# pal_tab packed: alpha << 24 | RGBA5551 | 1
+pal16_ver:	.space 4		# pal_ver it holds blocks of
+pal16_ok:	.space 4		# bit per 16 entries: packed
 	.text
 pal_check:				# (keeps ecx, edx, esi, edi)
 	movl pp_tlut, %eax
@@ -799,6 +804,7 @@ pal_check:				# (keeps ecx, edx, esi, edi)
 1:	pushl %ebx
 	pushl %ecx
 	pushl %edx
+	incl pal_ver
 	movl pp_tlut, %eax
 	incl %eax
 	movl %eax, pal_mode
@@ -2599,6 +2605,61 @@ raster_texrect:
 	decl %edi
 	jnz .Ltr_raw
 	jmp .Ltr_next
+# TFCW -- write pal16 entry %eax (alpha compare against tf_thr24) at %ebp
+	.macro TFCW
+	cmpl tf_thr24, %eax
+	jb .Ltfcw\@
+	.ifdef DEBUG
+	incl st_px
+	.endif
+	movl %ebp, %edx
+	xorl $2, %edx
+	andl $RDRAM_MASK, %edx
+	movw %ax, rdram(%edx)
+.Ltfcw\@:
+	.endm
+# TFC8 / TFC4 -- TFA for CI texels without a wrap: the packed palette
+	.macro TFC8
+.Ltfc8\@:
+	movl %ebx, %eax
+	sarl $16, %eax
+	xorl tf_xs, %eax
+	addl tf_row, %eax
+	andl $0xFFF, %eax
+	movzbl tmem(%eax), %ecx
+	movl pal16(,%ecx,4), %eax
+	movl %ecx, tf_lidx
+	TFCW
+	addl $2, %ebp
+	addl tr_sx, %ebx
+	decl %edi
+	jnz .Ltfc8\@
+	.endm
+	.macro TFC4
+.Ltfc4\@:
+	movl %ebx, %eax
+	sarl $16, %eax
+	xorl tf_xs, %eax
+	movl %eax, %edx
+	shrl $1, %edx
+	addl tf_row, %edx
+	andl $0xFFF, %edx
+	movzbl tmem(%edx), %ecx
+	testl $1, %eax
+	jnz .Ltfc4o\@
+	shrl $4, %ecx
+.Ltfc4o\@:
+	andl $15, %ecx
+	orl tf_pal, %ecx
+	movl pal16(,%ecx,4), %eax
+	movl %ecx, tf_lidx
+	TFCW
+	addl $2, %ebp
+	addl tr_sx, %ebx
+	decl %edi
+	jnz .Ltfc4\@
+	.endm
+
 .macro TFA wrap
 .Ltfal\@:
 	movl %ebx, %eax
@@ -2657,7 +2718,18 @@ raster_texrect:
 	movl pix_addr, %ebp
 	call tf_span			# (CF: the row's s needs wrapping)
 	jc 1f
+	cmpl $8, tf_ci
+	je 3f
+	cmpl $4, tf_ci
+	je 4f
 	TFA 0
+	jmp 2f
+3:	TFC8
+	jmp 5f
+4:	TFC4
+5:	movl tf_lidx, %eax		# the last texel, decoded
+	movl pal_tab(,%eax,4), %eax
+	movl %eax, tf_last
 	jmp 2f
 1:	TFA 1
 2:
@@ -2822,6 +2894,10 @@ tf_xs:		.space 4
 tf_row:		.space 4
 tf_last:	.space 4
 tf_mode:	.space 4		# TFM_*
+tf_ci:		.space 4		# tf_on 1, CI texels: 8 / 4 bits, else 0
+tf_pal:		.space 4		# palette << 4 (CI4)
+tf_thr24:	.space 4		# tf_thr << 24
+tf_lidx:	.space 4		# last palette index
 tf_rgb:		.space 4		# constant R,G,B (TFM_RGBC)
 tf_ac:		.space 4		# the constant factor (TFM_AMUL)
 tf_comb:	.space 4
@@ -2898,7 +2974,7 @@ tf_check:
 	jne 9f
 	movl $1, tf_on			# TEXEL0 whole
 	cmpl $0, tf_mode
-	je 9f
+	je tf_ci_check
 	movl $2, tf_on
 	jmp 9f
 5:	cmpl $cx_copy3, %eax		# R,G,B: one colour
@@ -2940,6 +3016,84 @@ tf_check:
 2:	movl %eax, tf_ac
 	orl $TFM_AMUL, tf_mode
 8:	movl $2, tf_on
+9:	ret
+
+# tf_ci_check -- tf_on = 1 with CI texels: the packed palette (pal16) for
+# the entries the tile uses, tf_ci = 8 / 4 (0: other formats)
+tf_ci_check:
+	movl $0, tf_ci
+	movl tp0+TP_DEC, %eax
+	movl $8, %edx
+	cmpl $dec_ci8, %eax
+	je 1f
+	cmpl $dec_ci8ia, %eax
+	je 1f
+	movl $4, %edx
+	cmpl $dec_ci4, %eax
+	je 1f
+	cmpl $dec_ci4ia, %eax
+	je 1f
+	ret
+1:	movl %edx, tf_ci
+	movl tf_thr, %eax
+	shll $24, %eax
+	movl %eax, tf_thr24
+	movl tp0+TP_PAL, %eax
+	movl %eax, tf_pal
+	movl pal_ver, %eax		# blocks packed for this palette
+	cmpl pal16_ver, %eax
+	je 2f
+	movl %eax, pal16_ver
+	movl $0, pal16_ok
+2:	movl $0xFFFF, %eax		# CI8: all 16 blocks; CI4: its own
+	cmpl $8, %edx
+	je 3f
+	movl tf_pal, %ecx
+	shrl $4, %ecx
+	movl $1, %eax
+	shll %cl, %eax
+3:	movl %eax, %edx
+	notl %edx
+	orl pal16_ok, %edx
+	notl %edx			# blocks wanted, not packed
+	orl %eax, pal16_ok
+	testl %edx, %edx
+	jz 9f
+	pushl %ebx
+	xorl %ebx, %ebx
+4:	btl %ebx, %edx
+	jnc 6f
+	pushl %edx
+	movl %ebx, %ecx
+	shll $4, %ecx
+5:	movl pal_tab(,%ecx,4), %eax	# pack as fb_write16, alpha on top
+	movl %eax, %edx
+	andl $0xFF000000, %edx
+	pushl %edx
+	andl $0x00F8F8F8, %eax
+	movl %eax, %edx
+	shll $8, %edx
+	andl $0xF800, %edx
+	pushl %ecx
+	movl %eax, %ecx
+	shrl $5, %ecx
+	andl $0x07C0, %ecx
+	orl %ecx, %edx
+	popl %ecx
+	shrl $18, %eax
+	orl %eax, %edx
+	orl $1, %edx
+	popl %eax
+	orl %eax, %edx
+	movl %edx, pal16(,%ecx,4)
+	incl %ecx
+	testl $15, %ecx
+	jnz 5b
+	popl %edx
+6:	incl %ebx
+	cmpl $16, %ebx
+	jb 4b
+	popl %ebx
 9:	ret
 
 # tf_span(ebx=first s 16.16 from the origin, edi=pixels; esi=tp) -> CF
