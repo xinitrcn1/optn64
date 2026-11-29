@@ -593,9 +593,11 @@ f_cmp:	call chk_fs
 	.globl op_lwc1, op_ldc1, op_swc1, op_sdc1
 	.bss
 fl_ph:	.space 4
+fl_mask:	.space 4
 	.text
 # fea(ecx = mask, edx = ACC_*) -> eax = physical
-fea:	pushl %edx
+fea:	movl %ecx, fl_mask
+	pushl %edx
 	F_RS %eax
 	movl gpr(,%eax,8), %esi
 	movl gpr+4(,%eax,8), %edi
@@ -606,7 +608,16 @@ fea:	pushl %edx
 	testl %ecx, %eax
 	jnz 1f
 	popl %ecx
-	jmp xlat
+	call xlat
+	movl %eax, fl_ph
+	cmpl $3, fl_mask
+	jne 2f
+	call re_on			# LWC1/SWC1: Reverse Endian word flip
+	jz 2f
+	xorl $4, fl_ph
+	xorl $4, xa_lo
+2:	movl fl_ph, %eax
+	ret
 1:	popl %ecx
 	jmp addr_error
 

@@ -315,6 +315,7 @@ exc_ri:
 fe_vpage:	.space 4		# vaddr >> 12 of the kept page, or -1
 fe_delta:	.space 4		# physical - virtual for that page
 fe_cached:	.space 4
+fe_re:		.space 4		# Reverse Endian fetch
 	.text
 	.globl fetch_flush
 fetch_flush:
@@ -338,12 +339,22 @@ fetch:
 	movl %ecx, fe_delta
 	movl xa_cached, %ecx
 	movl %ecx, fe_cached
+	pushl %edx
+	call re_on
+	setnz %cl
+	movzbl %cl, %ecx
+	movl %ecx, fe_re
+	popl %edx
 	movl %edx, %eax
 	shrl $12, %edx
 	movl %edx, fe_vpage
 1:	movl %eax, %edx
 	addl fe_delta, %edx		# physical
-	cmpl $0, fe_cached
+	cmpl $0, fe_re			# Reverse Endian: words of a doubleword
+	je 3f				# swap places
+	xorl $4, %eax
+	xorl $4, %edx
+3:	cmpl $0, fe_cached
 	je 2f
 	jmp ic_fetch			# (eax = vaddr, edx = paddr)
 2:	pushl %edx
