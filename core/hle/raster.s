@@ -2599,26 +2599,13 @@ raster_texrect:
 	decl %edi
 	jnz .Ltr_raw
 	jmp .Ltr_next
-# The fast row (tf_check): TEXEL0 straight through, t fixed along the row
-.Ltr_fast:
-	pushl %ebp
-	movl $tp0, %esi
-	movl pix_t, %edx
-	subl TP_ULT(%esi), %edx
-	addl TP_RND(%esi), %edx
-	sarl $16, %edx
-	TPWRAP %edx, TP_TLO, TP_THI, TP_TMIR, TP_TAND
-	TPODD %edx, %ecx
-	movl %ecx, tf_xs
-	TPROW %edx
-	movl %edx, tf_row
-	movl pix_s, %ebx
-	subl TP_ULS(%esi), %ebx
-	addl TP_RND(%esi), %ebx
-	movl pix_addr, %ebp
-1:	movl %ebx, %eax
+.macro TFA wrap
+.Ltfal\@:
+	movl %ebx, %eax
 	sarl $16, %eax
+	.if \wrap
 	TPWRAP %eax, TP_SLO, TP_SHI, TP_SMIR, TP_SAND
+	.endif
 	xorl tf_xs, %eax
 	movl tf_row, %ecx
 	call *TP_DEC(%esi)
@@ -2626,7 +2613,7 @@ raster_texrect:
 	movl %eax, %edx
 	shrl $24, %edx
 	cmpl tf_thr, %edx		# alpha compare (0: none)
-	jb 6f
+	jb .Ltfa6\@
 	.ifdef DEBUG
 	incl st_px
 	.endif
@@ -2645,10 +2632,35 @@ raster_texrect:
 	xorl $2, %eax
 	andl $RDRAM_MASK, %eax
 	movw %dx, rdram(%eax)
-6:	addl $2, %ebp
+.Ltfa6\@:	addl $2, %ebp
 	addl tr_sx, %ebx
 	decl %edi
-	jnz 1b
+	jnz .Ltfal\@
+.endm
+
+# The fast row (tf_check): TEXEL0 straight through, t fixed along the row
+.Ltr_fast:
+	pushl %ebp
+	movl $tp0, %esi
+	movl pix_t, %edx
+	subl TP_ULT(%esi), %edx
+	addl TP_RND(%esi), %edx
+	sarl $16, %edx
+	TPWRAP %edx, TP_TLO, TP_THI, TP_TMIR, TP_TAND
+	TPODD %edx, %ecx
+	movl %ecx, tf_xs
+	TPROW %edx
+	movl %edx, tf_row
+	movl pix_s, %ebx
+	subl TP_ULS(%esi), %ebx
+	addl TP_RND(%esi), %ebx
+	movl pix_addr, %ebp
+	call tf_span			# (CF: the row's s needs wrapping)
+	jc 1f
+	TFA 0
+	jmp 2f
+1:	TFA 1
+2:
 	movl tf_last, %eax		# what the slow path leaves behind
 	movl %eax, px+S_T0*4
 	movl %eax, px+S_COMB*4
@@ -2675,6 +2687,89 @@ raster_texrect:
 	movb %al, tf_out+\ch
 	.endm
 
+.macro TFB wrap
+.Ltfbl\@:
+	movl %ebx, %eax
+	sarl $16, %eax
+	.if \wrap
+	TPWRAP %eax, TP_SLO, TP_SHI, TP_SMIR, TP_SAND
+	.endif
+	xorl tf_xs, %eax
+	movl tf_row, %ecx
+	call *TP_DEC(%esi)
+	movl %eax, tf_last
+	shrl $24, %eax			# alpha
+	testl $TFM_AMUL, tf_mode
+	jz .Ltfb2\@
+	testl $TFM_ATC, tf_mode		# the texel as C: C + C >> 7
+	jz .Ltfb3\@
+	movl %eax, %edx
+	shrl $7, %edx
+	addl %edx, %eax
+.Ltfb3\@:	movl tf_ac, %ecx		# (A * C') >> 8 by quarter squares
+	leal (%eax,%ecx), %edx
+	subl %ecx, %eax
+	movl qsq(,%edx,4), %edx
+	subl qsq(,%eax,4), %edx
+	shrl $8, %edx
+	movl %edx, %eax
+.Ltfb2\@:	movl %eax, %ecx			# ecx = alpha
+	shll $24, %eax
+	testl $TFM_RGBC, tf_mode
+	jz .Ltfb4\@
+	orl tf_rgb, %eax
+	jmp .Ltfb5\@
+.Ltfb4\@:	movl tf_last, %edx
+	andl $0x00FFFFFF, %edx
+	orl %edx, %eax
+.Ltfb5\@:	movl %eax, tf_comb
+	cmpl tf_thr, %ecx		# alpha compare
+	jb .Ltfb6\@
+	testl $TFM_BLEND, tf_mode
+	jz .Ltfb7\@
+	cmpl $255, %ecx			# a = 255: the input; 0: memory
+	je .Ltfb7\@
+	movl %ebp, %eax
+	xorl $2, %eax
+	andl $RDRAM_MASK, %eax
+	movzwl rdram(%eax), %eax
+	movl rgba16_lut(,%eax,4), %eax
+	testl %ecx, %ecx
+	jz .Ltfb8\@
+	movl %eax, tf_mem
+	pushl %ebx
+	TFBL 0
+	TFBL 1
+	TFBL 2
+	popl %ebx
+	movl tf_out, %eax
+	jmp .Ltfb8\@
+.Ltfb7\@:	movl tf_comb, %eax
+.Ltfb8\@:
+	.ifdef DEBUG
+	incl st_px
+	.endif
+	andl $0x00F8F8F8, %eax		# RGBA5551 as fb_write16
+	movl %eax, %edx
+	shll $8, %edx
+	andl $0xF800, %edx
+	movl %eax, %ecx
+	shrl $5, %ecx
+	andl $0x07C0, %ecx
+	orl %ecx, %edx
+	shrl $18, %eax
+	orl %eax, %edx
+	orl $1, %edx
+	movl %ebp, %eax
+	xorl $2, %eax
+	andl $RDRAM_MASK, %eax
+	movw %dx, rdram(%eax)
+.Ltfb6\@:	addl $2, %ebp
+	addl tr_sx, %ebx
+	decl %edi
+	jnz .Ltfbl\@
+.endm
+
 # The second fast row (tf_on = 2): R,G,B TEXEL0's or a constant, alpha
 # TEXEL0's or its product with a constant, alpha compare, then the input
 # as it is or blended over memory (IN * A + MEM * (1 - A))
@@ -2694,83 +2789,12 @@ raster_texrect:
 	subl TP_ULS(%esi), %ebx
 	addl TP_RND(%esi), %ebx
 	movl pix_addr, %ebp
-1:	movl %ebx, %eax
-	sarl $16, %eax
-	TPWRAP %eax, TP_SLO, TP_SHI, TP_SMIR, TP_SAND
-	xorl tf_xs, %eax
-	movl tf_row, %ecx
-	call *TP_DEC(%esi)
-	movl %eax, tf_last
-	shrl $24, %eax			# alpha
-	testl $TFM_AMUL, tf_mode
-	jz 2f
-	testl $TFM_ATC, tf_mode		# the texel as C: C + C >> 7
-	jz 3f
-	movl %eax, %edx
-	shrl $7, %edx
-	addl %edx, %eax
-3:	movl tf_ac, %ecx		# (A * C') >> 8 by quarter squares
-	leal (%eax,%ecx), %edx
-	subl %ecx, %eax
-	movl qsq(,%edx,4), %edx
-	subl qsq(,%eax,4), %edx
-	shrl $8, %edx
-	movl %edx, %eax
-2:	movl %eax, %ecx			# ecx = alpha
-	shll $24, %eax
-	testl $TFM_RGBC, tf_mode
-	jz 4f
-	orl tf_rgb, %eax
-	jmp 5f
-4:	movl tf_last, %edx
-	andl $0x00FFFFFF, %edx
-	orl %edx, %eax
-5:	movl %eax, tf_comb
-	cmpl tf_thr, %ecx		# alpha compare
-	jb 6f
-	testl $TFM_BLEND, tf_mode
-	jz 7f
-	cmpl $255, %ecx			# a = 255: the input; 0: memory
-	je 7f
-	movl %ebp, %eax
-	xorl $2, %eax
-	andl $RDRAM_MASK, %eax
-	movzwl rdram(%eax), %eax
-	movl rgba16_lut(,%eax,4), %eax
-	testl %ecx, %ecx
-	jz 8f
-	movl %eax, tf_mem
-	pushl %ebx
-	TFBL 0
-	TFBL 1
-	TFBL 2
-	popl %ebx
-	movl tf_out, %eax
-	jmp 8f
-7:	movl tf_comb, %eax
-8:
-	.ifdef DEBUG
-	incl st_px
-	.endif
-	andl $0x00F8F8F8, %eax		# RGBA5551 as fb_write16
-	movl %eax, %edx
-	shll $8, %edx
-	andl $0xF800, %edx
-	movl %eax, %ecx
-	shrl $5, %ecx
-	andl $0x07C0, %ecx
-	orl %ecx, %edx
-	shrl $18, %eax
-	orl %eax, %edx
-	orl $1, %edx
-	movl %ebp, %eax
-	xorl $2, %eax
-	andl $RDRAM_MASK, %eax
-	movw %dx, rdram(%eax)
-6:	addl $2, %ebp
-	addl tr_sx, %ebx
-	decl %edi
-	jnz 1b
+	call tf_span			# (CF: the row's s needs wrapping)
+	jc 1f
+	TFB 0
+	jmp 2f
+1:	TFB 1
+2:
 	movl tf_last, %eax		# what the slow path leaves behind
 	movl %eax, px+S_T0*4
 	movl tf_comb, %eax
@@ -2917,6 +2941,36 @@ tf_check:
 	orl $TFM_AMUL, tf_mode
 8:	movl $2, tf_on
 9:	ret
+
+# tf_span(ebx=first s 16.16 from the origin, edi=pixels; esi=tp) -> CF
+# clear when every s of the row is a texel the wrap leaves as it is
+tf_span:
+	pushl %ebx
+	movl %edi, %eax			# last = first + (n - 1) * step
+	decl %eax
+	imull tr_sx, %eax
+	addl %ebx, %eax
+	sarl $16, %eax
+	sarl $16, %ebx
+	cmpl %eax, %ebx			# ebx = low, eax = high
+	jle 1f
+	xchgl %eax, %ebx
+1:	cmpl TP_SLO(%esi), %ebx
+	jl 8f
+	cmpl TP_SHI(%esi), %eax
+	jg 8f
+	cmpl $-1, TP_SAND(%esi)
+	je 2f
+	testl %ebx, %ebx
+	js 8f
+	cmpl TP_SAND(%esi), %eax
+	jg 8f
+2:	popl %ebx
+	clc
+	ret
+8:	popl %ebx
+	stc
+	ret
 
 # tf_const(eax=input byte address) -> CF clear when it is constant over a
 # primitive (PRIM, ENV, 1, 0)
