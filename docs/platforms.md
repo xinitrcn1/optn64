@@ -77,6 +77,9 @@ Private calls for drivers (`core/dos/dos.inc`, `o64_call` in `dos.s`):
 | `O64_MAPPHYS` 0x6F360001 | phys, len | virtual address of the range, uncached (PCD/PWT) 4 MiB pages |
 | `O64_DMABUF` 0x6F360002 | – | 64 KiB buffer, 64 KiB aligned, below 1 MiB, physical = virtual (ISA DMA, 8/16 bit); 0 if none |
 | `O64_TSCHZ` 0x6F360003 | – | TSC rate in Hz |
+| `O64_ATEXIT` 0x6F360010 | fn | 0; `fn` (flat, near `ret`, core segments, on the bottom of the core's stack) is called once when the run ends, before the loader leaves protected mode: drivers stop their DMA |
+| `O64_DUMP` 0x6F360011 | virt, lenp | 0; at the end the loader writes `DUMP.BIN` = `[virt, virt + *lenp)` (debug captures) |
+| `O64_ENV` 0x6F360012 | – | linear (= virtual) address of the DOS environment block (`NAME=value` strings, NUL each, an empty one last): `BLASTER`, `ULTRASND`, ... |
 
 Port I/O is direct (ring 0). IRQs stay masked while the core runs, so
 drivers poll (DMA counters, status ports).
@@ -85,7 +88,7 @@ On exit (frame captured, `Q`, `exit`, or a CPU exception) the loader goes
 back to real mode and writes `RESULT.TXT` (stdout: reason, frame count,
 TSC calibration and start/end, exception vector/error/EIP/CR2),
 `TIMES.BIN` (u64 TSC per frame), `FRAME.RAW` (`F` payload: u16 w, u16 h,
-XRGB8888) and `LOG.TXT` (last).
+XRGB8888), `LOG.TXT` and `DUMP.BIN` (`O64_DUMP`, if set).
 
 Memory today: the core's `.bss` holds a 64 MiB ROM buffer and 48 MiB of
 JIT/cold code, and the loader keeps its own ROM copy, so a run needs about

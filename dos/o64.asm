@@ -21,10 +21,15 @@
 ;   O64_DMABUF() -> eax = 64 KiB buffer, 64 KiB aligned, below 1 MiB, the
 ;     same address physical and virtual (ISA DMA, 8 or 16 bit); 0 if none
 ;   O64_TSCHZ() -> eax = TSC rate in Hz (calibrated against the PIT)
+;   O64_ATEXIT(fn) -- fn (flat, near ret, core segments) is called once when
+;     the run ends, still in protected mode: drivers silence their hardware
+;   O64_DUMP(virt, lenp) -- at the end, DUMP.BIN gets [virt, virt + *lenp)
+;   O64_ENV() -> eax = linear address of the DOS environment block
 ; IRQs stay masked (cli) while the core runs: drivers poll.
 ; Back in real mode the loader prints a report
 ; and writes TIMES.BIN (u64 rdtsc per frame), FRAME.RAW (the 'F' payload:
-; u16 w, u16 h, XRGB8888) and LOG.TXT (fd 2 text, debug cores).
+; u16 w, u16 h, XRGB8888), LOG.TXT (fd 2 text, debug cores) and DUMP.BIN
+; (O64_DUMP, when set).
 ;
 ; nasm -f bin -o O64.COM o64.asm
 
@@ -50,6 +55,9 @@ V_MMIO		equ 0xF0000000		; O64_MAPPHYS windows (to 0xFFC00000)
 O64_MAPPHYS	equ 0x6F360001
 O64_DMABUF	equ 0x6F360002
 O64_TSCHZ	equ 0x6F360003
+O64_ATEXIT	equ 0x6F360010
+O64_DUMP	equ 0x6F360011
+O64_ENV		equ 0x6F360012
 PG		equ 0x400000
 PDE		equ 0x83		; present, writable, 4 MiB
 
@@ -72,6 +80,9 @@ start:
 	shl eax, 4
 	mov [seg_lin], eax
 	call parse_args
+	movzx eax, word [0x2C]		; the environment segment (PSP)
+	shl eax, 4
+	mov [env_lin], eax
 	mov ah, 0x4A			; keep 64 KiB (a .COM owns all memory)
 	mov bx, 0x1000
 	int 0x21
@@ -683,6 +694,12 @@ sys80:
 	je sys_dmabuf
 	cmp eax, O64_TSCHZ
 	je sys_tschz
+	cmp eax, O64_ATEXIT
+	je sys_atexit
+	cmp eax, O64_DUMP
+	je sys_dump
+	cmp eax, O64_ENV
+	je sys_env
 	mov [r_sys], eax
 	mov dword [r_reason], R_SYS
 	jmp finish
@@ -696,6 +713,24 @@ sys_ret:
 
 sys_tschz:
 	mov eax, [tsc_hz]
+	jmp sys_ret
+
+sys_atexit:
+	mov eax, [ebp + 56]
+	mov [atexit_fn], eax
+	xor eax, eax
+	jmp sys_ret
+
+sys_dump:
+	mov eax, [ebp + 56]
+	mov [dump_virt], eax
+	mov eax, [ebp + 60]
+	mov [dump_lenp], eax
+	xor eax, eax
+	jmp sys_ret
+
+sys_env:
+	mov eax, [env_lin]
 	jmp sys_ret
 
 sys_dmabuf:
@@ -921,7 +956,33 @@ finish:
 	mov es, ax
 	mov ss, ax
 	mov esp, pm_stack_top
-	mov eax, cr0
+	mov eax, [atexit_fn]		; O64_ATEXIT: once (a fault in it ends here)
+	test eax, eax
+	jz .nx
+	mov dword [atexit_fn], 0
+	mov ecx, [seg_lin]
+	add ecx, atexit_tramp
+	mov [far_ptr], ecx
+	mov word [far_ptr + 4], SEL_FC
+	mov bx, SEL_FD			; on the bottom of the core's stack
+	mov ss, bx
+	mov esp, V_STK - PG + 0x10000
+	call far [far_ptr]
+	mov ax, SEL_D32
+	mov ds, ax
+	mov es, ax
+	mov ss, ax
+	mov esp, pm_stack_top
+.nx:	mov eax, [dump_lenp]		; O64_DUMP: the length, while paged
+	test eax, eax
+	jz .nd
+	push ds
+	mov bx, SEL_FD
+	mov ds, bx
+	mov eax, [eax]
+	pop ds
+	mov [dump_len], eax
+.nd:	mov eax, cr0
 	and eax, 0x7FFFFFFF
 	mov cr0, eax
 	xor eax, eax
@@ -960,6 +1021,16 @@ rm_back:
 	sti
 	jmp report
 
+; atexit_tramp(eax=fn) -- runs in the flat code segment: core segments,
+; a near call, back to the loader
+atexit_tramp:
+	mov bx, SEL_FD
+	mov ds, bx
+	mov es, bx
+	cld
+	call eax
+	retf
+
 ; ------------------------------------------------------------ report
 
 report:
@@ -997,6 +1068,12 @@ report:
 	mov esi, V_LOG
 	mov ecx, [log_pos]
 	call write_file
+	mov ecx, [dump_len]		; DUMP.BIN (O64_DUMP)
+	jecxz .nodump
+	mov dx, name_dump
+	mov esi, [dump_virt]
+	call write_file
+.nodump:
 	call xms_free
 	mov ax, 0x4C00
 	cmp dword [r_reason], R_DONE
@@ -1119,6 +1196,7 @@ msg_nl:		db 13, 10, '$'
 name_times:	db 'TIMES.BIN', 0
 name_frame:	db 'FRAME.RAW', 0
 name_log:	db 'LOG.TXT', 0
+name_dump:	db 'DUMP.BIN', 0
 
 ; report lines: label, variable, size (4 or 8)
 rep_tab:
@@ -1246,6 +1324,12 @@ r_eip:		resd 1
 r_cr2:		resd 1
 r_esp:		resd 1
 r_sys:		resd 1
+env_lin:	resd 1
+atexit_fn:	resd 1
+far_ptr:	resd 2
+dump_virt:	resd 1
+dump_lenp:	resd 1
+dump_len:	resd 1
 	alignb 8
 idt:		resb 256 * 8
 phbuf:		resb 16 * 32
