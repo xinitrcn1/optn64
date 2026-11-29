@@ -945,6 +945,10 @@ opt_insn:
 	je .Llwc1
 	cmpl $0x39, %eax
 	je .Lswc1
+	cmpl $0x37, %eax
+	je .Lld
+	cmpl $0x3F, %eax
+	je .Lsd
 	cmpl $0x08, %eax
 	jb .Lno
 	cmpl $0x0F, %eax
@@ -1585,6 +1589,121 @@ fold_alu:
 	movl $0x89, xo
 	call E_RA
 	jmp .Lyes
+
+.Lld:					# ld rt, off(base): $sp or a checked base
+	CLASS 32
+	movl o_rt, %eax			# (not into its own base: two loads from it)
+	cmpl o_rs, %eax
+	je .Lno
+	call ld_base
+	jc .Lno
+	cmpl $0, o_rt
+	je .Lyes
+	movl o_rt, %eax			# low word (guest word at +4) -> cache
+	call g_write
+	movl %eax, %esi
+	movl %eax, xr
+	movl $0x8B, xo
+	movl o_B, %eax
+	movl %eax, xm
+	movl o_imm, %eax
+	addl $4, %eax
+	movl %eax, xa
+	call E_RM
+	movl $EAX, xr			# high word -> gpr hi
+	movl o_imm, %eax
+	movl %eax, xa
+	call E_RM
+	movl o_rt, %eax
+	leal gpr+4(,%eax,8), %eax
+	movl %eax, xa
+	movl $0x89, xo
+	call E_RA
+	movl %esi, xr			# tag = low word
+	movl o_rt, %eax
+	leal gpr_tag(,%eax,4), %eax
+	movl %eax, xa
+	call E_RA
+	jmp .Lyes
+
+.Lsd:					# sd rt, off(base): high = tag == low ? hi : sext
+	CLASS 64
+	call ld_base
+	jc .Lno
+	cmpl $0, o_rt
+	jne 1f
+	movl $0xC7, xo			# $zero: two zero words
+	movl $0, xr
+	movl o_B, %eax
+	movl %eax, xm
+	movl o_imm, %eax
+	movl %eax, xa
+	call E_RM
+	xorl %eax, %eax
+	call od
+	addl $4, xa
+	call E_RM
+	xorl %eax, %eax
+	call od
+	jmp .Lyes
+1:	movl o_rt, %eax
+	call g_read
+	movl %eax, %esi
+	movl $0x89, xo			# movl %r, %eax ; sarl $31, %eax
+	movl %esi, xr
+	movl $EAX, xm
+	call E_RR
+	movl $0xC1, xo
+	movl $7, xr
+	call E_RR
+	movl $31, %eax
+	call ob
+	movl $0x3B, xo			# cmpl gpr_tag[rt], %r
+	movl %esi, xr
+	movl o_rt, %eax
+	leal gpr_tag(,%eax,4), %eax
+	movl %eax, xa
+	call E_RA
+	movl $0x0F44, xo		# cmove gpr hi[rt], %eax
+	movl $EAX, xr
+	movl o_rt, %eax
+	leal gpr+4(,%eax,8), %eax
+	movl %eax, xa
+	call E_RA
+	movl $0x89, xo			# movl %eax, off(base) ; movl %r, off+4(base)
+	movl o_B, %eax
+	movl %eax, xm
+	movl o_imm, %eax
+	movl %eax, xa
+	call E_RM
+	movl %esi, xr
+	addl $4, xa
+	call E_RM
+	jmp .Lyes
+
+# ld_base -> CF clear and o_B = host register of the base if ld/sd can be
+# direct: base $sp, or a base checked at block start covering both words
+ld_base:
+	movl o_rs, %eax
+	cmpl $29, %eax
+	je 1f
+	call guarded
+	jnc 8f
+	movl o_rs, %eax
+	movl o_imm, %edx
+	addl $4, %edx
+	cmpl gmax(,%eax,4), %edx
+	jg 8f
+	call g_read
+	movl %eax, o_B
+	call lock
+	clc
+	ret
+1:	movl $ESP, o_B
+	clc
+	ret
+8:	stc
+	ret
 
 .Lmem:
 	movl %eax, %edi
@@ -2623,6 +2742,7 @@ gcnt:	.space 32*4		# accesses
 gst:	.space 32*4		# 1: stored through
 gwr:	.space 4		# registers written so far in the prescan
 gok:	.space 4		# guarded bases still holding the checked value
+pre_twice:	.space 4
 opt_fb:	.space 4		# compiling a fallback copy: no guards, no fall-through
 	.text
 
@@ -2651,6 +2771,10 @@ opt_pre_insn:
 	je 1f
 	cmpl $0x39, %eax		# swc1
 	je 2f
+	cmpl $0x37, %eax		# ld / sd: two words (off, off + 4)
+	je 6f
+	cmpl $0x3F, %eax
+	je 7f
 	cmpl $0x20, %eax
 	jb 9f
 	cmpl $0x2B, %eax
@@ -2689,6 +2813,14 @@ opt_pre_insn:
 	movl %edx, gmax(,%eax,4)
 5:	incl gcnt(,%eax,4)
 	orl %ecx, gst(,%eax,4)
+	cmpl $0, pre_twice
+	je 9f
+	movl $0, pre_twice		# the second word of ld / sd
+	addl $4, %edx
+	jmp 3b
+7:	movl $1, %ecx
+6:	movl $1, pre_twice
+	jmp 1b
 9:	movl %ebx, %eax			# its destination is written from here on
 	call insn_dest
 	btsl %eax, gwr
