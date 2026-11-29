@@ -32,6 +32,7 @@ cache, is static `.bss`. Details: [ipc.md](ipc.md).
 | RSP HLE | OSTask inspection on SP start; graphics (F3DEX2 and S2DEX backgrounds, switched by `G_LOAD_UCODE`, `gfx.s`), audio (naudio and nead ABIs, `audio.s`) and JPEG (`jpeg.s`) tasks run natively |
 | audio out | each AI buffer goes to the shim as `MSG_AUDIO`; the shim feeds an SDL3 audio stream at VI clock / (DACRATE+1) |
 | rasterizer | software, integer/x87 (Pentium Pro), writes the game's own colour image in RDRAM so framebuffer effects keep working |
+| raster kernel | what draws: `gfx.s`/`rdp.s`/`rcp.s` call `rk_tri`, `rk_texrect`, `rk_fillrect`, `rk_tload` (before a TMEM load) and `rk_present` (VI field) through a table in `raster.s`; the CPU kernel is the default, the DOS core may switch to its 3dfx Voodoo kernel ([platforms.md](platforms.md)). Dispatch per primitive / load / field, never per pixel |
 | VI | converts the current RDRAM colour image to XRGB8888 for the shim |
 
 ## Memory representation
