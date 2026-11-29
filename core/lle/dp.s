@@ -104,7 +104,31 @@ dp_io_r:				# eax = register index 0..7
 	je 3f
 	cmpl $3, %eax
 	je 4f
-	xorl %eax, %eax			# clock / busy counters
+	cmpl $4, %eax
+	je 5f
+	xorl %eax, %eax			# busy counters
+	ret
+5:	pushl %ecx			# CLOCK: RCP cycles (2 per 3 CPU cycles),
+	pushl %edx			# 24 bits (n64-systemtest rsp_timing)
+	movl cyc_lo, %eax
+	movl cyc_hi, %edx
+	addl %eax, %eax
+	adcl %edx, %edx
+	movl %eax, %ecx			# 64-bit / 3
+	movl %edx, %eax
+	xorl %edx, %edx
+	pushl %ebx
+	movl $3, %ebx
+	divl %ebx
+	movl %ecx, %eax
+	divl %ebx
+	popl %ebx
+	cmpl $0, in_rsp
+	je 6f
+	subl rsp_owed, %eax
+6:	andl $0x00FFFFFF, %eax
+	popl %edx
+	popl %ecx
 	ret
 1:	movl dp_start, %eax
 	ret

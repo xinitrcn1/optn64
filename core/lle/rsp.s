@@ -55,12 +55,24 @@ rsp_catch_up:
 1:	cmpl $3, rsp_acc
 	jb 9f
 	subl $3, rsp_acc
+	movl rsp_acc, %eax		# the RCP cycle this step runs at (for
+	xorl %edx, %edx			# DPC_CLOCK): now, less the steps still
+	movl $3, %ecx			# owed in this batch
+	divl %ecx
+	movl %eax, rsp_owed
+	movl $1, in_rsp
 	call rsp_step
+	movl $0, in_rsp
 	cmpl $0, rsp_run
 	jne 1b
 	movl $0, rsp_acc
 9:	popl %ebx
 	ret
+	.bss
+	.globl in_rsp, rsp_owed
+in_rsp:		.space 4
+rsp_owed:	.space 4
+	.text
 rsp_started:				# (sp.s: HALT was cleared)
 	movl cyc_lo, %eax
 	movl %eax, rsp_last
