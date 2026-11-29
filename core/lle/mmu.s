@@ -50,7 +50,7 @@ xlat:
 .Lx32_ns:
 	cmpl $0x80000000, %eax
 	jb .Ltlb			# useg / suseg
-	testl $0x10, cop0+C0_STATUS*4	# KSU = 01: supervisor
+	testl $0x08, cop0+C0_STATUS*4	# KSU = 01: supervisor
 	jz .Ladderr
 	cmpl $0xC0000000, %eax
 	jb .Ladderr
@@ -113,7 +113,7 @@ xlat:
 .Lx64_ns:
 	cmpl $0x100, %edx		# xuseg / xsuseg
 	jb .Ltlb
-	testl $0x10, cop0+C0_STATUS*4
+	testl $0x08, cop0+C0_STATUS*4
 	jz .Ladderr
 	movl %edx, %ecx			# supervisor: xsseg and csseg
 	shrl $30, %ecx
@@ -330,8 +330,11 @@ tlb_wi:
 tlb_write:
 	pushl %esi
 	call tlb_entry
-	movl cop0+C0_PAGEMASK*4, %eax
-	andl $0x01FFE000, %eax
+	movl cop0+C0_PAGEMASK*4, %eax	# per bit pair, the upper bit counts
+	andl $0x01554000, %eax
+	movl %eax, %edx
+	shrl $1, %edx
+	orl %edx, %eax
 	movl %eax, (%esi)
 	movl cop0+C0_ENTRYHI*4, %edx	# VPN2 & ~mask, ASID
 	notl %eax
@@ -342,9 +345,11 @@ tlb_write:
 	movl cop0_hi+C0_ENTRYHI*4, %eax
 	andl $0xC00000FF, %eax
 	movl %eax, 8(%esi)
-	movl cop0+C0_ENTRYLO0*4, %eax
+	movl cop0+C0_ENTRYLO0*4, %eax	# 20-bit PFN, C, D, V (G apart)
+	andl $0x03FFFFFF, %eax
 	movl %eax, 12(%esi)
 	movl cop0+C0_ENTRYLO1*4, %edx
+	andl $0x03FFFFFF, %edx
 	movl %edx, 16(%esi)
 	andl %edx, %eax			# G = G0 & G1
 	andl $1, %eax
@@ -379,7 +384,7 @@ tlb_p:
 	incl %edi
 	cmpl $NTLB, %edi
 	jb 1b
-	orl $0x80000000, cop0+C0_INDEX*4	# P: no match (index unchanged)
+	movl $0x80000000, cop0+C0_INDEX*4	# P: no match
 	jmp 4f
 3:	movl %edi, cop0+C0_INDEX*4
 4:	popl %edi

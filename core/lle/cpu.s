@@ -179,7 +179,7 @@ cpu_run:
 	movl $0x20000000, cop0+C0_ENTRYHI*4	# (anything; IPL3 leaves junk)
 	movl $0, cop0+C0_ENTRYHI*4
 	movl $31, cop0+C0_RANDOM*4
-	movl $0x00000B22, fcr0		# FPU implementation/revision
+	movl $0x00000A00, fcr0		# FPU implementation/revision
 	call timer_resched
 .Lstep:
 	movl $0, gpr			# r0 reads zero
@@ -420,7 +420,7 @@ need64:
 	.balign 4
 # write masks (low word, high word) and kind: 0 plain, 1 64-bit register
 c0_wmask:
-	.long 0x0000003F	# 0 Index (P is read-only)
+	.long 0x8000003F	# 0 Index (P writable too)
 	.long 0			# 1 Random
 	.long 0x3FFFFFFF	# 2 EntryLo0
 	.long 0x3FFFFFFF	# 3 EntryLo1
@@ -444,7 +444,7 @@ c0_wmask:
 	.long 0, 0, 0, 0, 0
 	.long 0x000000FF	# 26 ParityError
 	.long 0			# 27 CacheErr
-	.long 0x0FFFFFC0	# 28 TagLo
+	.long 0xFFFFFFFF	# 28 TagLo
 	.long 0			# 29 TagHi
 	.long 0xFFFFFFFF	# 30 ErrorEPC
 	.long 0
@@ -474,6 +474,8 @@ c0_read:
 	je 1f
 	cmpl $C0_COUNT, %eax
 	je 2f
+	cmpl $C0_TAGHI, %eax
+	je 8f
 	movl cop0_hi(,%eax,4), %edx
 	movl cop0(,%eax,4), %eax
 	ret
@@ -485,6 +487,9 @@ c0_read:
 	ret
 7:	movl c0_latch, %eax
 	movl c0_latch+4, %edx
+	ret
+8:	xorl %eax, %eax			# TagHi: always 0
+	xorl %edx, %edx
 	ret
 
 # random_now() -> eax: Random counts down once per instruction from 31 to
@@ -586,7 +591,14 @@ op_cop0:
 	je .Lmtc0
 	cmpl $5, %eax
 	je .Ldmtc0
+	cmpl $2, %eax			# CFC0, CTC0, BC0: no effect on the VR4300
+	je 9f
+	cmpl $6, %eax
+	je 9f
+	cmpl $8, %eax
+	je 9f
 	jmp exc_ri
+9:	ret
 .Lmfc0:
 	F_RD %eax
 	call c0_read
@@ -600,11 +612,10 @@ op_cop0:
 	F_RT %ecx
 	SETG %ecx
 	ret
-.Lmtc0:					# 32-bit write: sign-extended
+.Lmtc0:					# MTC0 transfers all 64 bits of rt too
 	F_RT %eax
 	movl gpr(,%eax,8), %ecx
-	movl %ecx, %edx
-	sarl $31, %edx
+	movl gpr+4(,%eax,8), %edx
 	F_RD %eax
 	jmp c0_write
 .Ldmtc0:
@@ -627,6 +638,8 @@ op_cop0:
 	je tlb_p
 	cmpl $0x18, %eax
 	je .Leret
+	cmpl $0x10, %eax		# (0x10 is Reserved; others are no-ops)
+	je exc_ri
 	cmpl $0x20, %eax		# emux (emulator extensions): hardware
 	je emux_detect			# treats undefined functions as NOPs
 	cmpl $0x25, %eax

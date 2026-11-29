@@ -90,8 +90,8 @@ s_jr:	F_RS %eax
 s_jalr:	F_RS %eax
 	movl gpr(,%eax,8), %eax		# read before rd may overwrite rs
 	pushl %eax
-	movl cur_pc, %eax
-	addl $8, %eax
+	movl pc, %eax			# link: after this jump's delay slot
+	addl $4, %eax
 	call set_rd32
 	popl %eax
 	jmp jump_to
@@ -210,13 +210,18 @@ dsar:	F_RT %edx
 	F_RT %edi
 	.endm
 
-s_mult:
-	CHARGE 4
-	pushl %esi
+s_mult:					# rs (64-bit) times rt sign-extended from
+	CHARGE 4			# bit 34; the low 64 bits of the product
+	pushl %esi			# split into HI/LO (n64-systemtest MULT)
 	pushl %edi
-	RSRT
-	movl gpr(,%esi,8), %eax
-	imull gpr(,%edi,8)
+	call ld_ab			# (rs is used whole, rt as 35 bits)
+	movl m_b+4, %eax
+	shll $29, %eax
+	sarl $29, %eax
+	movl %eax, m_b+4
+	call mul64u
+	movl m_p, %eax
+	movl m_p+4, %edx
 	jmp set_hilo32
 s_multu:
 	CHARGE 4
@@ -703,8 +708,8 @@ r_bgezall:
 link_ra:
 	F_RS %ecx
 	pushl gpr+4(,%ecx,8)
-	movl cur_pc, %eax
-	addl $8, %eax
+	movl pc, %eax
+	addl $4, %eax
 	cltd
 	movl %eax, gpr+31*8
 	movl %edx, gpr+31*8+4
@@ -787,13 +792,12 @@ not_taken:
 op_j:	movl %ebx, %eax
 	andl $0x03FFFFFF, %eax
 	shll $2, %eax
-	movl cur_pc, %edx		# region of the delay slot
-	addl $4, %edx
+	movl pc, %edx			# region of the delay slot
 	andl $0xF0000000, %edx
 	orl %edx, %eax
 	jmp jump_to
-op_jal:	movl cur_pc, %eax
-	addl $8, %eax
+op_jal:	movl pc, %eax			# (pc+4: right even in a delay slot)
+	addl $4, %eax
 	cltd
 	movl %eax, gpr+31*8
 	movl %edx, gpr+31*8+4
