@@ -490,16 +490,259 @@ wrap:
 4:	andl wrap_mask(,%edi,4), %eax
 5:	ret
 
-# shiftc(eax=coord 16.16, ecx=shift) -> shifted coord
-shiftc:
-	cmpl $10, %ecx
-	ja 1f
-	sarl %cl, %eax
+# ------------------------------------------------------------------ prepared tiles
+
+# What sampling a tile needs per pixel, derived once per primitive
+# (tp_prep): the coordinate shifts, the origin, wrap bounds / mirror bit /
+# mask per axis, row addressing (a shift when the line is a power of two)
+# and the texel decoder for the format.  ts_run then samples without
+# calls into wrap / texel_raw and without per-texel format dispatch.
+	.set TP_SH,	0	# bytes: s >> a, s << b, t >> c, t << d (0 none)
+	.set TP_ULS,	4	# origin, 16.16
+	.set TP_ULT,	8
+	.set TP_SLO,	12	# along s: clamp low / high, mirror bit, mask
+	.set TP_SHI,	16
+	.set TP_SMIR,	20
+	.set TP_SAND,	24
+	.set TP_TLO,	28	# along t
+	.set TP_THI,	32
+	.set TP_TMIR,	36
+	.set TP_TAND,	40
+	.set TP_LSH,	44	# row = t << LSH, or t * LINE when LIM is set
+	.set TP_LIM,	48
+	.set TP_LINE,	52
+	.set TP_TMEM,	56
+	.set TP_XS,	60	# odd rows: s ^ XS (TMEM's 32-bit word swap)
+	.set TP_PAL,	64	# palette << 4
+	.set TP_DEC,	68	# decoder (eax = s, ecx = row, esi = tp) -> eax
+	.set TP_SZ,	72
+
+	.bss
+	.balign 4
+tp0:	.space TP_SZ			# TEXEL0's tile
+tp1:	.space TP_SZ			# TEXEL1's
+ts_fs:	.space 4			# 3-point filter scratch
+ts_ft:	.space 4
+ts_x0:	.space 4
+ts_x1:	.space 4
+ts_r0:	.space 4
+ts_c:	.space 12
+ts_wp:	.space 4			# weights of P, Q
+ts_wq:	.space 4
+
+	.section .rodata
+	.balign 4
+# decoders by size (4, 8, 16, 32 bpp) x kind (other, CI via an RGBA16
+# TLUT, CI via an IA16 TLUT, IA)
+tp_dec_tab:
+	.long dec_i4, dec_ci4, dec_ci4ia, dec_ia4
+	.long dec_i8, dec_ci8, dec_ci8ia, dec_ia8
+	.long dec_rgba16, dec_rgba16, dec_rgba16, dec_ia16
+	.long dec_rgba32, dec_rgba32, dec_rgba32, dec_rgba32
+tp_xs_tab:	.long 8, 4, 2, 2	# the 4-byte swap in texels, per size
+i4_tab:	.long 0x00000000, 0x11111111, 0x22222222, 0x33333333
+	.long 0x44444444, 0x55555555, 0x66666666, 0x77777777
+	.long 0x88888888, 0x99999999, 0xAAAAAAAA, 0xBBBBBBBB
+	.long 0xCCCCCCCC, 0xDDDDDDDD, 0xEEEEEEEE, 0xFFFFFFFF
+ia4_tab: .long 0x00000000, 0xFF000000, 0x00242424, 0xFF242424
+	.long 0x00494949, 0xFF494949, 0x006D6D6D, 0xFF6D6D6D
+	.long 0x00929292, 0xFF929292, 0x00B6B6B6, 0xFFB6B6B6
+	.long 0x00DBDBDB, 0xFFDBDBDB, 0x00FFFFFF, 0xFFFFFFFF
+	.text
+
+# tp_prep_all -- tp0 / tp1 for the tiles the combiner samples
+tp_prep_all:
+	pushl %edi
+	cmpl $0, pp_tex0
+	je 1f
+	movl pp_t0, %ecx
+	movl $tp0, %edi
+	call tp_prep
+1:	cmpl $0, pp_tex1
+	je 2f
+	movl pp_t1, %ecx
+	movl $tp1, %edi
+	call tp_prep
+2:	popl %edi
 	ret
-1:	negl %ecx
-	addl $16, %ecx
+
+# tp_prep(ecx=tile, edi=&tp)
+tp_prep:
+	pushl %ebx
+	pushl %esi
+	movl %ecx, %esi
+	movzbl T_SHIFTT(%esi), %eax
+	call tp_shift
+	movl %eax, %edx
+	shll $16, %edx
+	movzbl T_SHIFTS(%esi), %eax
+	call tp_shift
+	orl %edx, %eax
+	movl %eax, TP_SH(%edi)
+	movl T_ULS(%esi), %eax
+	shll $14, %eax
+	movl %eax, TP_ULS(%edi)
+	movl T_ULT(%esi), %eax
+	shll $14, %eax
+	movl %eax, TP_ULT(%edi)
+	movzbl T_CMS(%esi), %eax
+	movzbl T_MASKS(%esi), %edx
+	movl T_CLAMPS(%esi), %ecx
+	leal TP_SLO(%edi), %ebx
+	call tp_wrap
+	movzbl T_CMT(%esi), %eax
+	movzbl T_MASKT(%esi), %edx
+	movl T_CLAMPT(%esi), %ecx
+	leal TP_TLO(%edi), %ebx
+	call tp_wrap
+	movl T_LINE(%esi), %eax		# rows
+	movl %eax, TP_LINE(%edi)
+	movl $1, TP_LIM(%edi)
+	movl $0, TP_LSH(%edi)
+	testl %eax, %eax
+	jz 1f
+	leal -1(%eax), %edx
+	testl %edx, %eax
+	jnz 1f
+	bsfl %eax, %eax			# a power of two: shift
+	movl %eax, TP_LSH(%edi)
+	movl $0, TP_LIM(%edi)
+1:	movl T_TMEM(%esi), %eax
+	movl %eax, TP_TMEM(%edi)
+	movl T_PAL(%esi), %eax
+	shll $4, %eax
+	movl %eax, TP_PAL(%edi)
+	movzbl T_SIZE(%esi), %ecx	# decoder
+	andl $3, %ecx
+	movl tp_xs_tab(,%ecx,4), %eax
+	movl %eax, TP_XS(%edi)
+	shll $2, %ecx			# kind: 0 other, 1 CI, 2 CI (IA TLUT), 3 IA
+	movzbl T_FMT(%esi), %eax
+	cmpl $3, %eax
+	jne 2f
+	orl $3, %ecx
+	jmp 3f
+2:	cmpl $2, %eax
+	jne 3f
+	orl $1, %ecx
+	cmpl $3, pp_tlut
+	jne 3f
+	orl $2, %ecx
+3:	movl tp_dec_tab(,%ecx,4), %eax
+	movl %eax, TP_DEC(%edi)
+	popl %esi
+	popl %ebx
+	ret
+
+# tp_shift(eax=shift) -> eax = shr | shl << 8 (<= 10 right, else 16-n left)
+tp_shift:
+	cmpl $10, %eax
+	jbe 1f
+	negl %eax
+	addl $16, %eax
+	shll $8, %eax
+1:	ret
+
+# tp_wrap(eax=cm, edx=mask, ecx=clamp limit, ebx=&lo hi mirror mask):
+# clamp to [0, limit] with the clamp bit or no mask, else no bounds;
+# mirror on odd repeats with the mirror bit and a mask; mask
+tp_wrap:
+	movl $0x80000000, (%ebx)
+	movl $0x7FFFFFFF, 4(%ebx)
+	testl $2, %eax
+	jnz 1f
+	testl %edx, %edx
+	jnz 2f
+1:	movl $0, (%ebx)
+	movl %ecx, 4(%ebx)
+2:	movl $0, 8(%ebx)
+	movl $-1, 12(%ebx)
+	testl %edx, %edx
+	jz 3f
+	movl wrap_mask(,%edx,4), %ecx
+	movl %ecx, 12(%ebx)
+	testl $1, %eax
+	jz 3f
+	movl %edx, %ecx
+	movl $1, %eax
 	shll %cl, %eax
-	ret
+	movl %eax, 8(%ebx)
+3:	ret
+
+# TPWRAP reg, axis -- wrap a texel coordinate (as wrap does)
+	.macro TPWRAP r, lo, hi, mir, msk
+	cmpl \lo(%esi), \r
+	jl .Lwlo\@
+.Lwlob\@:
+	cmpl \hi(%esi), \r
+	jg .Lwhi\@
+.Lwhib\@:
+	testl \mir(%esi), \r
+	jnz .Lwmi\@
+.Lwmib\@:
+	andl \msk(%esi), \r
+	.pushsection .text, 1
+.Lwlo\@: movl \lo(%esi), \r
+	jmp .Lwlob\@
+.Lwhi\@: movl \hi(%esi), \r
+	jmp .Lwhib\@
+.Lwmi\@: notl \r
+	jmp .Lwmib\@
+	.popsection
+	.endm
+
+# TPROW t -- \t = row address of wrapped row \t (clobbers ecx)
+	.macro TPROW t
+	cmpl $0, TP_LIM(%esi)
+	jne .Lrim\@
+	movl TP_LSH(%esi), %ecx
+	shll %cl, \t
+.Lrimb\@:
+	addl TP_TMEM(%esi), \t
+	.pushsection .text, 1
+.Lrim\@: imull TP_LINE(%esi), \t
+	jmp .Lrimb\@
+	.popsection
+	.endm
+
+# TPODD t, out -- \out = XS for an odd row \t, else 0
+	.macro TPODD t, out
+	movl \t, \out
+	andl $1, \out
+	negl \out
+	andl TP_XS(%esi), \out
+	.endm
+
+# ts_run(esi=&tp, eax=s, edx=t 16.16) -> eax = R,G,B,A (ecx, edx clobbered)
+ts_run:
+	cmpl $0, TP_SH(%esi)
+	jne .Lts_sh
+.Lts_shb:
+	subl TP_ULS(%esi), %eax
+	subl TP_ULT(%esi), %edx
+	cmpl $0, pp_filt
+	jne .Lts_bil
+	sarl $16, %eax
+	sarl $16, %edx
+	TPWRAP %eax, TP_SLO, TP_SHI, TP_SMIR, TP_SAND
+	TPWRAP %edx, TP_TLO, TP_THI, TP_TMIR, TP_TAND
+	TPODD %edx, %ecx
+	xorl %ecx, %eax
+	TPROW %edx
+	movl %edx, %ecx
+	jmp *TP_DEC(%esi)
+	.pushsection .text, 1
+.Lts_sh:
+	movb TP_SH(%esi), %cl
+	sarl %cl, %eax
+	movb TP_SH+1(%esi), %cl
+	shll %cl, %eax
+	movb TP_SH+2(%esi), %cl
+	sarl %cl, %edx
+	movb TP_SH+3(%esi), %cl
+	shll %cl, %edx
+	jmp .Lts_shb
+	.popsection
 
 # TSCH -- one channel of the 3-point mix (see .Lmix); shifts the colours on
 	.macro TSCH
@@ -522,118 +765,74 @@ shiftc:
 	shrl $8, %edx
 	.endm
 
-# tex_sample(ecx=tile, eax=s, edx=t 16.16) -> eax = R,G,B,A
-	.bss
-ts_tile:	.space 4
-ts_s:		.space 4
-ts_t:		.space 4
-ts_c:		.space 16
-	.text
-tex_sample:
-	pushl %ebx
-	movl %ecx, ts_tile
-	pushl %edx
-	movzbl T_SHIFTS(%ecx), %ecx
-	call shiftc
-	movl ts_tile, %ecx
-	movl T_ULS(%ecx), %ebx
-	shll $14, %ebx
-	subl %ebx, %eax
-	movl %eax, ts_s
-	popl %eax
-	movzbl T_SHIFTT(%ecx), %ecx
-	call shiftc
-	movl ts_tile, %ecx
-	movl T_ULT(%ecx), %ebx
-	shll $14, %ebx
-	subl %ebx, %eax
-	movl %eax, ts_t
-	cmpl $0, pp_filt
-	jne .Lbilerp
-	movl ts_s, %eax
-	sarl $16, %eax
-	movl ts_t, %edx
-	sarl $16, %edx
-	call texel
-	popl %ebx
-	ret
-
 # N64 3-point filter: the triangle of texels nearer the sample point.
 # The four coordinates are wrapped once (each wraps on its own).
-	.bss
-ts_ws:		.space 8		# wrapped s0, s0 + 1
-ts_wt:		.space 8		# wrapped t0, t0 + 1
-ts_wp:		.space 4		# weights of P, Q
-ts_wq:		.space 4
-	.text
-.Lbilerp:
-	pushl %esi
+.Lts_bil:
+	pushl %ebx
 	pushl %edi
 	pushl %ebp
-	movl ts_tile, %esi
-	movzbl T_CMS(%esi), %ebx
-	movzbl T_MASKS(%esi), %edi
-	movl T_CLAMPS(%esi), %ecx
-	movl ts_s, %ebp
-	sarl $16, %ebp
-	movl %ebp, %eax
-	call wrap
-	movl %eax, ts_ws
-	leal 1(%ebp), %eax
-	call wrap
-	movl %eax, ts_ws+4
-	movzbl T_CMT(%esi), %ebx
-	movzbl T_MASKT(%esi), %edi
-	movl T_CLAMPT(%esi), %ecx
-	movl ts_t, %ebp
-	sarl $16, %ebp
-	movl %ebp, %eax
-	call wrap
-	movl %eax, ts_wt
-	leal 1(%ebp), %eax
-	call wrap
-	movl %eax, ts_wt+4
-	movl ts_ws, %eax		# c00
-	movl ts_wt, %edx
-	movl %esi, %ecx
-	call texel_raw
-	movl %eax, ts_c
-	movl ts_ws+4, %eax		# c10
-	movl ts_wt, %edx
-	movl %esi, %ecx
-	call texel_raw
-	movl %eax, ts_c+4
-	movl ts_ws, %eax		# c01
-	movl ts_wt+4, %edx
-	movl %esi, %ecx
-	call texel_raw
-	movl %eax, ts_c+8
-	movl ts_s, %ebx
+	movl %eax, %ebx
 	shrl $11, %ebx
-	andl $31, %ebx			# fs
-	movl ts_t, %ecx
+	andl $31, %ebx
+	movl %ebx, ts_fs
+	movl %edx, %ecx
 	shrl $11, %ecx
-	andl $31, %ecx			# ft
-	leal (%ebx,%ecx), %eax
+	andl $31, %ecx
+	movl %ecx, ts_ft
+	sarl $16, %eax
+	leal 1(%eax), %ebx
+	TPWRAP %eax, TP_SLO, TP_SHI, TP_SMIR, TP_SAND
+	TPWRAP %ebx, TP_SLO, TP_SHI, TP_SMIR, TP_SAND
+	movl %eax, %ebp			# ebp = s0, ebx = s1 (wrapped)
+	sarl $16, %edx
+	leal 1(%edx), %edi
+	TPWRAP %edx, TP_TLO, TP_THI, TP_TMIR, TP_TAND
+	TPWRAP %edi, TP_TLO, TP_THI, TP_TMIR, TP_TAND
+	TPODD %edx, %eax
+	movl %eax, ts_x0
+	TPODD %edi, %eax
+	movl %eax, ts_x1
+	TPROW %edx
+	movl %edx, ts_r0
+	TPROW %edi			# edi = row 1
+	movl ts_x0, %eax		# c00
+	xorl %ebp, %eax
+	movl ts_r0, %ecx
+	call *TP_DEC(%esi)
+	movl %eax, ts_c
+	movl ts_x0, %eax		# c10
+	xorl %ebx, %eax
+	movl ts_r0, %ecx
+	call *TP_DEC(%esi)
+	movl %eax, ts_c+4
+	movl ts_x1, %eax		# c01
+	xorl %ebp, %eax
+	movl %edi, %ecx
+	call *TP_DEC(%esi)
+	movl %eax, ts_c+8
+	pushl %esi
+	movl ts_fs, %ebp
+	movl ts_ft, %ecx
+	leal (%ebp,%ecx), %eax
 	cmpl $32, %eax
 	jae .Lupper
-	movl %ebx, ts_wp		# c00 + (c10 - c00)*fs + (c01 - c00)*ft
+	movl %ebp, ts_wp		# c00 + (c10 - c00)*fs + (c01 - c00)*ft
 	movl %ecx, ts_wq
 	movl ts_c, %ebx
 	movl ts_c+4, %ecx
 	movl ts_c+8, %edx
 	jmp .Lmix
 .Lupper:				# c11 + (c01 - c11)*(32-fs) + (c10 - c11)*(32-ft)
-	negl %ebx
-	addl $32, %ebx
-	movl %ebx, ts_wp
+	negl %ebp
+	addl $32, %ebp
+	movl %ebp, ts_wp
 	negl %ecx
 	addl $32, %ecx
 	movl %ecx, ts_wq
-	movl ts_ws+4, %eax
-	movl ts_wt+4, %edx
-	movl %esi, %ecx
-	call texel_raw
+	movl ts_x1, %eax		# c11
+	xorl %ebx, %eax
+	movl %edi, %ecx
+	call *TP_DEC(%esi)
 	movl %eax, %ebx
 	movl ts_c+8, %ecx
 	movl ts_c+4, %edx
@@ -644,10 +843,129 @@ ts_wq:		.space 4
 	TSCH
 	TSCH
 	movl %ebp, %eax
+	popl %esi
 	popl %ebp
 	popl %edi
-	popl %esi
 	popl %ebx
+	ret
+
+# decoders(eax=s, odd rows already swapped; ecx=row address; esi=tp)
+# -> eax = R,G,B,A; ecx, edx clobbered
+dec_i4:
+	movl %eax, %edx
+	shrl $1, %edx
+	addl %edx, %ecx
+	andl $0xFFF, %ecx
+	movzbl tmem(%ecx), %ecx
+	testl $1, %eax
+	jnz 1f
+	shrl $4, %ecx
+1:	andl $15, %ecx
+	movl i4_tab(,%ecx,4), %eax
+	ret
+dec_ia4:
+	movl %eax, %edx
+	shrl $1, %edx
+	addl %edx, %ecx
+	andl $0xFFF, %ecx
+	movzbl tmem(%ecx), %ecx
+	testl $1, %eax
+	jnz 1f
+	shrl $4, %ecx
+1:	andl $15, %ecx
+	movl ia4_tab(,%ecx,4), %eax
+	ret
+dec_ci4:
+	call ci4_index
+	jmp tlut_rgba
+dec_ci4ia:
+	call ci4_index
+	jmp tlut_ia
+ci4_index:				# -> ecx = palette << 4 | index
+	movl %eax, %edx
+	shrl $1, %edx
+	addl %edx, %ecx
+	andl $0xFFF, %ecx
+	movzbl tmem(%ecx), %ecx
+	testl $1, %eax
+	jnz 1f
+	shrl $4, %ecx
+1:	andl $15, %ecx
+	orl TP_PAL(%esi), %ecx
+	ret
+dec_ci8:
+	addl %eax, %ecx
+	andl $0xFFF, %ecx
+	movzbl tmem(%ecx), %ecx
+tlut_rgba:				# TLUT entry ecx at 0x800 + i*8 (big-endian)
+	movzbl tmem+0x800(,%ecx,8), %eax
+	movzbl tmem+0x801(,%ecx,8), %edx
+	shll $8, %eax
+	orl %edx, %eax
+	movl rgba16_lut(,%eax,4), %eax
+	ret
+dec_ci8ia:
+	addl %eax, %ecx
+	andl $0xFFF, %ecx
+	movzbl tmem(%ecx), %ecx
+tlut_ia:
+	movzbl tmem+0x800(,%ecx,8), %eax
+	movzbl tmem+0x801(,%ecx,8), %edx
+	jmp ia16
+dec_i8:
+	addl %eax, %ecx
+	andl $0xFFF, %ecx
+	movzbl tmem(%ecx), %eax
+	movl %eax, %edx
+	shll $8, %edx
+	orl %edx, %eax
+	movl %eax, %edx
+	shll $16, %edx
+	orl %edx, %eax
+	ret
+dec_ia8:				# intensity * 17 in R,G,B, alpha * 17
+	addl %eax, %ecx
+	andl $0xFFF, %ecx
+	movzbl tmem(%ecx), %ecx
+	movl %ecx, %eax
+	shrl $4, %eax
+	andl $15, %ecx
+	movl i4_tab(,%eax,4), %eax
+	movl i4_tab(,%ecx,4), %edx
+	andl $0x00FFFFFF, %eax
+	andl $0xFF000000, %edx
+	orl %edx, %eax
+	ret
+dec_rgba16:
+	leal (%ecx,%eax,2), %ecx
+	andl $0xFFF, %ecx
+	movzbl tmem(%ecx), %eax
+	movzbl tmem+1(%ecx), %edx
+	shll $8, %eax
+	orl %edx, %eax
+	movl rgba16_lut(,%eax,4), %eax
+	ret
+dec_ia16:
+	leal (%ecx,%eax,2), %ecx
+	andl $0xFFF, %ecx
+	movzbl tmem(%ecx), %eax
+	movzbl tmem+1(%ecx), %edx
+ia16:					# eax = I, edx = A -> I,I,I,A
+	shll $24, %edx
+	movl %eax, %ecx
+	shll $8, %ecx
+	orl %ecx, %eax
+	shll $8, %ecx
+	orl %ecx, %eax
+	orl %edx, %eax
+	ret
+dec_rgba32:				# RG in the low half, BA in the high
+	leal (%ecx,%eax,2), %ecx
+	andl $0x7FF, %ecx
+	movzwl tmem(%ecx), %eax
+	movzwl tmem+0x800(%ecx), %edx
+	shll $16, %edx
+	orl %edx, %eax
 	ret
 
 # ------------------------------------------------------------------ combiner
@@ -912,22 +1230,23 @@ pp_pixel:
 	addl $DECAL_BIAS, %edx
 3:	cmpl %edx, %eax
 	ja .Lreject
-1:	cmpl $0, pp_tex0
+1:	pushl %esi
+	cmpl $0, pp_tex0
 	je 4f
-	movl pp_t0, %ecx
+	movl $tp0, %esi
 	movl pix_s, %eax
 	movl pix_t, %edx
-	call tex_sample
+	call ts_run
 	movl %eax, px+S_T0*4
 	shrl $24, %eax
 	imull $0x01010101, %eax
 	movl %eax, px+S_T0A*4
 4:	cmpl $0, pp_tex1
 	je 5f
-	movl pp_t1, %ecx
+	movl $tp1, %esi
 	movl pix_s, %eax
 	movl pix_t, %edx
-	call tex_sample
+	call ts_run
 	movl %eax, px+S_T1*4
 	shrl $24, %eax
 	imull $0x01010101, %eax
@@ -935,7 +1254,6 @@ pp_pixel:
 5:	movzbl px+S_SHADE*4+3, %eax
 	imull $0x01010101, %eax
 	movl %eax, px+S_SHADEA*4
-	pushl %esi
 	movl $pp_cc, %esi
 	call cc_eval
 	cmpl $0, pp_two
@@ -1150,6 +1468,7 @@ raster_fillrect:
 	movl $0, pix_t
 	movl prim_z, %eax
 	movl %eax, pix_z
+	call tp_prep_all
 	movl rc_y0, %ebp
 1:	cmpl rc_y1, %ebp
 	jge 9b
@@ -1255,6 +1574,7 @@ raster_texrect:
 	movl $0, px+S_SHADE*4
 	movl prim_z, %eax
 	movl %eax, pix_z
+	call tp_prep_all
 	movl rc_y0, %ebp
 .Ltr_row:
 	cmpl rc_y1, %ebp
@@ -1471,6 +1791,7 @@ raster_tri:
 	movl pp_tex0, %eax
 	orl pp_tex1, %eax
 	movl %eax, span_tex
+	call tp_prep_all
 
 	# rows: ceil(y0 - 0.5) .. ceil(y2 - 0.5)
 	movl tri_v, %eax
