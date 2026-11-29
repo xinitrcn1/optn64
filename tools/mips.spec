@@ -3,30 +3,54 @@
 # tools/genrec.py assembles every template with GNU as (AT&T syntax) and
 # turns relocations against the hole symbols below into patch entries
 # (copy-and-patch, Xu & Kjolstad, OOPSLA 2021).  Relocations against core
-# symbols (gpr, r_hi, vtlb_r, ...) stay as link-time constants; PC-relative
-# ones (call helper) are re-patched at emit time.
+# symbols (gpr, r_hi, vtlb_r, ...) stay link-time constants; calls to core
+# helpers are routed through generated thunks that leave guest registers
+# and the guest stack alone (see docs/cpu.md).
 #
-# Baseline target is the Pentium Pro (i686): integer ops, CMOV, x87 with
-# FCOMI.  No MMX/SSE in baseline templates.
+# Target: Pentium Pro (i686) -- integer ops, CMOV, x87 with FCOMI.  No MMX/SSE.
+#
+# Register model
+#   Guest $sp (r29) lives in %esp and $fp (r30) in %ebp while compiled code
+#   runs; every other GPR lives in memory (gpr[]).  The generator builds a
+#   variant of each template for every binding of RS/RT/RD to memory, %esp
+#   or %ebp, so "movl RS, %eax" becomes "movl %esp, %eax" when rs = 29.
+#   RDRAM is identity-mapped at 0x80000000, so a KSEG0 address in %esp is a
+#   valid host pointer to the same word (word-native layout).
+#
+# Lazy high words
+#   32-bit operations write only the low word.  A 64-bit producer writes low,
+#   high, and a tag (= low).  A 64-bit consumer takes the stored high word if
+#   the tag still equals the low word, else the sign extension of the low
+#   word (GETHI).  Comparisons and 32-bit ops use the low word only, which is
+#   exact for sign-extended values.
 #
 # Holes (32-bit unless used in an 8-bit field):
-#   RS RT RD          address of GPR n (low word; +4 = high word)
+#   RS RT RD          low word of GPR n (memory, or %esp / %ebp by variant)
+#   RSH RTH RDH       address of the stored high word
+#   RST RTT RDT       address of the high-word tag
 #   FS FT FD          address of FPR n, 32-bit view   (honours Status.FR)
 #   FSD FTD FDD       address of FPR n, 64-bit view
 #   SIMM SIMMHI       sign-extended imm16, and its high word (0 / -1)
+#   SIMMB SIMMH       SIMM ^ 3 and SIMM ^ 2 (byte / halfword offsets from an
+#                     8-aligned base in word-native memory)
 #   UIMM              zero-extended imm16
 #   SA                shift amount
-#   LUI LUIHI         imm16 << 16 sign-extended, and high word
+#   LUI               imm16 << 16
 #   PC LINK TARGET    this insn's address, PC+8, branch/jump target
 #   EPC               PC for exceptions; PC of the branch | 1 in a delay slot
 #   INSN              raw instruction word
-#   CYC               instructions executed in the block up to this exit
-#   ARG0 ARG1         compiler-supplied values for exit templates
+#   CYC               instructions charged at this exit
+#   ARG0 ARG1         compiler-supplied values
+#   J0 J1             PC-relative: jump to another place in the same unit
 #
 # Syntax:
 #   op NAME TABLE INDEX [kind=K] [dest=rt|rd] [target=rel|abs]
 #     ...template...
 #   end
+#   alt NAME if COND[,COND...]      -- specialised template for the op above;
+#     ...                              the first alt whose conditions all
+#   end                                hold is used.  CONDs: rs=rt rs=rd
+#                                      rt=rd rs=0 rt=0 imm=0 sa=0 rs=sp
 #   hop NAME TABLE INDEX HELPER [kind=K] [target=...]   -- calls HELPER(eax=INSN, edx=EPC)
 #   tpl NAME ... end                                    -- non-instruction template
 # kinds: normal br brl j jr end jx
@@ -39,24 +63,41 @@
 # Tables: primary special regimm cop0 cop0co cop1 bc1 cop1S cop1D cop1W cop1L
 
 %prelude
-	# eax -> 64-bit dst, sign-extended
-	.macro SX dst
-	cltd
-	movl %eax, \dst
-	movl %edx, \dst+4
+	# leave compiled code: spill $sp/$fp, back to the dispatcher
+	.macro EXIT
+	movl %esp, gpr+29*8
+	movl %ebp, gpr+30*8
+	movl host_sp, %esp
+	ret
 	.endm
 
-	# effective address RS+SIMM -> eax, host page base -> edx, ZF if slow
-	.macro EA table
-	movl RS, %eax
+	# 64-bit result in edx:eax to a register
+	.macro W64 lo, hi, tag
+	movl %eax, \lo
+	movl %edx, \hi
+	movl %eax, \tag
+	.endm
+
+	# high word of a register -> \dst (not %ecx; clobbers %ecx and flags)
+	.macro GETHI lo, hi, tag, dst
+	movl \lo, \dst
+	sarl $31, \dst
+	movl \lo, %ecx
+	cmpl \tag, %ecx
+	cmovel \hi, \dst
+	.endm
+
+	# effective address base+SIMM -> eax, page entry -> edx; ZF clear: slow
+	.macro EA base, table
+	movl \base, %eax
 	addl $SIMM, %eax
 	movl %eax, %edx
 	shrl $12, %edx
 	movl \table(,%edx,4), %edx
-	testl %edx, %edx
+	testb $1, %dl
 	.endm
 
-	# shared tail for HI/LO results: eax=lo edx=hi (32-bit, sign-extend both)
+	# HI/LO from a 32-bit multiply/divide: eax=lo edx=hi, both sign-extended
 	.macro HILO32
 	movl %edx, %ecx
 	cltd
@@ -68,7 +109,7 @@
 	movl %edx, r_hi+4
 	.endm
 
-	# FPU compare: ucomis{s,d} done; al = result for cond c (0..7)
+	# FPU compare: fucomip done; al = result for cond c (0..7)
 	.macro FCOND c
 	.if (\c & 7) == 0
 	xorl %eax, %eax
@@ -120,22 +161,21 @@
 	.endm
 %end
 
-# ---------------------------------------------------------------- exits
+# ---------------------------------------------------------------- block exits (single blocks)
 tpl X_NEXT			# continue at ARG0
 	movl $ARG0, pc
 	subl $CYC, cyc_left
-	ret
+	EXIT
 end
 
 tpl X_BRANCH			# taken -> TARGET, else ARG0
+	subl $CYC, cyc_left
 	cmpb $0, bflag
 	je 1f
 	movl $TARGET, pc
-	subl $CYC, cyc_left
-	ret
+	EXIT
 1:	movl $ARG0, pc
-	subl $CYC, cyc_left
-	ret
+	EXIT
 end
 
 tpl X_LIKELY			# not taken: skip delay slot, exit to ARG0
@@ -143,29 +183,29 @@ tpl X_LIKELY			# not taken: skip delay slot, exit to ARG0
 	jne 1f
 	movl $ARG0, pc
 	subl $CYC, cyc_left
-	ret
+	EXIT
 1:
 end
 
 tpl X_JUMP
 	movl $TARGET, pc
 	subl $CYC, cyc_left
-	ret
+	EXIT
 end
 
 tpl X_JR
 	movl btarget, %eax
 	movl %eax, pc
 	subl $CYC, cyc_left
-	ret
+	EXIT
 end
 
 tpl X_JX			# helper set pc
 	subl $CYC, cyc_left
-	ret
+	EXIT
 end
 
-tpl X_CU1			# before a block's first COP1 instruction:
+tpl X_CU1			# before a unit's first COP1 instruction:
 	testl $0x20000000, cop0+12*4	# Status.CU1 clear -> Coprocessor Unusable
 	jnz 1f				# (libultra saves FPRs lazily on this trap)
 	movl $EPC, %edx
@@ -176,326 +216,420 @@ end
 tpl X_IDLE			# "b ." with nop delay: burn the rest of the timeslice
 	movl $PC, pc
 	movl $0, cyc_left
-	ret
+	EXIT
+end
+
+# ---------------------------------------------------------------- unit glue
+# A unit is one discovered function; its blocks jump to each other directly.
+
+tpl U_GOTO			# successor in this unit: charge, continue or yield
+	subl $CYC, cyc_left
+	jle 1f
+	jmp J0
+1:	movl $ARG0, pc
+	EXIT
+end
+
+tpl U_IFNOT			# not taken (bflag == 0) -> J0
+	cmpb $0, bflag
+	je J0
+end
+
+tpl U_FAR			# constant target outside the unit (ARG0), ARG1 = &blk_tab[phys]
+	subl $CYC, cyc_left
+	jle 1f
+	movl ARG1, %ecx
+	testl %ecx, %ecx
+	jz 1f
+	cmpl $ARG0, -4(%ecx)
+	jne 1f
+	jmp *%ecx
+1:	movl $ARG0, pc
+	EXIT
+end
+
+tpl U_SLOW			# constant target not in RDRAM/KSEG0: dispatcher
+	subl $CYC, cyc_left
+	movl $ARG0, pc
+	EXIT
+end
+
+tpl U_JR			# register target (btarget): inline lookup
+	subl $CYC, cyc_left
+	movl btarget, %eax
+	jle 1f
+	leal 0x80000000(%eax), %edx	# KSEG0 -> physical
+	cmpl $0x00800000, %edx
+	jae 1f
+	movl blk_tab(%edx), %ecx
+	testl %ecx, %ecx
+	jz 1f
+	cmpl %eax, -4(%ecx)
+	jne 1f
+	jmp *%ecx
+1:	movl %eax, pc
+	EXIT
 end
 
 # ---------------------------------------------------------------- ALU imm
 op ADDI primary 0x08 dest=rt	# overflow trap not modelled
 	movl RS, %eax
 	addl $SIMM, %eax
-	SX RT
+	movl %eax, RT
+end
+alt ADDI if rs=rt
+	addl $SIMM, RT
 end
 op ADDIU primary 0x09 dest=rt
 	movl RS, %eax
 	addl $SIMM, %eax
-	SX RT
+	movl %eax, RT
+end
+alt ADDIU if rs=rt
+	addl $SIMM, RT
+end
+alt ADDIU if rs=0
+	movl $SIMM, RT
 end
 op SLTI primary 0x0A dest=rt
-	movl RS, %eax
-	movl RS+4, %edx
-	subl $SIMM, %eax
-	sbbl $SIMMHI, %edx
+	xorl %eax, %eax
+	cmpl $SIMM, RS
 	setl %al
-	movzbl %al, %eax
 	movl %eax, RT
-	movl $0, RT+4
 end
 op SLTIU primary 0x0B dest=rt
-	movl RS, %eax
-	movl RS+4, %edx
-	subl $SIMM, %eax
-	sbbl $SIMMHI, %edx
+	xorl %eax, %eax
+	cmpl $SIMM, RS
 	setb %al
-	movzbl %al, %eax
 	movl %eax, RT
-	movl $0, RT+4
 end
 op ANDI primary 0x0C dest=rt
 	movl RS, %eax
 	andl $UIMM, %eax
 	movl %eax, RT
-	movl $0, RT+4
+end
+alt ANDI if rs=rt
+	andl $UIMM, RT
 end
 op ORI primary 0x0D dest=rt
 	movl RS, %eax
-	movl RS+4, %edx
 	orl $UIMM, %eax
 	movl %eax, RT
-	movl %edx, RT+4
+end
+alt ORI if rs=rt
+	orl $UIMM, RT
+end
+alt ORI if rs=0
+	movl $UIMM, RT
 end
 op XORI primary 0x0E dest=rt
 	movl RS, %eax
-	movl RS+4, %edx
 	xorl $UIMM, %eax
 	movl %eax, RT
-	movl %edx, RT+4
+end
+alt XORI if rs=rt
+	xorl $UIMM, RT
 end
 op LUI primary 0x0F dest=rt
 	movl $LUI, RT
-	movl $LUIHI, RT+4
 end
 op DADDI primary 0x18 dest=rt
+	GETHI RS, RSH, RST, %edx
 	movl RS, %eax
-	movl RS+4, %edx
 	addl $SIMM, %eax
 	adcl $SIMMHI, %edx
-	movl %eax, RT
-	movl %edx, RT+4
+	W64 RT, RTH, RTT
 end
 op DADDIU primary 0x19 dest=rt
+	GETHI RS, RSH, RST, %edx
 	movl RS, %eax
-	movl RS+4, %edx
 	addl $SIMM, %eax
 	adcl $SIMMHI, %edx
-	movl %eax, RT
-	movl %edx, RT+4
+	W64 RT, RTH, RTT
 end
 
 # ---------------------------------------------------------------- ALU reg
 op ADD special 0x20 dest=rd	# overflow trap not modelled
 	movl RS, %eax
 	addl RT, %eax
-	SX RD
+	movl %eax, RD
+end
+alt ADD if rs=rd
+	movl RT, %eax
+	addl %eax, RD
 end
 op ADDU special 0x21 dest=rd
 	movl RS, %eax
 	addl RT, %eax
-	SX RD
+	movl %eax, RD
+end
+alt ADDU if rt=0
+	movl RS, %eax
+	movl %eax, RD
+end
+alt ADDU if rs=0
+	movl RT, %eax
+	movl %eax, RD
+end
+alt ADDU if rs=rd
+	movl RT, %eax
+	addl %eax, RD
+end
+alt ADDU if rt=rd
+	movl RS, %eax
+	addl %eax, RD
 end
 op SUB special 0x22 dest=rd
 	movl RS, %eax
 	subl RT, %eax
-	SX RD
+	movl %eax, RD
 end
 op SUBU special 0x23 dest=rd
 	movl RS, %eax
 	subl RT, %eax
-	SX RD
+	movl %eax, RD
+end
+alt SUBU if rs=0
+	movl RT, %eax
+	negl %eax
+	movl %eax, RD
+end
+alt SUBU if rs=rd
+	movl RT, %eax
+	subl %eax, RD
 end
 op AND special 0x24 dest=rd
 	movl RS, %eax
-	movl RS+4, %edx
 	andl RT, %eax
-	andl RT+4, %edx
 	movl %eax, RD
-	movl %edx, RD+4
+end
+alt AND if rs=rd
+	movl RT, %eax
+	andl %eax, RD
 end
 op OR special 0x25 dest=rd
 	movl RS, %eax
-	movl RS+4, %edx
 	orl RT, %eax
-	orl RT+4, %edx
 	movl %eax, RD
-	movl %edx, RD+4
+end
+alt OR if rt=0
+	movl RS, %eax
+	movl %eax, RD
+end
+alt OR if rs=0
+	movl RT, %eax
+	movl %eax, RD
+end
+alt OR if rs=rd
+	movl RT, %eax
+	orl %eax, RD
 end
 op XOR special 0x26 dest=rd
 	movl RS, %eax
-	movl RS+4, %edx
 	xorl RT, %eax
-	xorl RT+4, %edx
 	movl %eax, RD
-	movl %edx, RD+4
+end
+alt XOR if rs=rd
+	movl RT, %eax
+	xorl %eax, RD
 end
 op NOR special 0x27 dest=rd
 	movl RS, %eax
-	movl RS+4, %edx
 	orl RT, %eax
-	orl RT+4, %edx
 	notl %eax
-	notl %edx
 	movl %eax, RD
-	movl %edx, RD+4
 end
 op SLT special 0x2A dest=rd
 	movl RS, %eax
-	movl RS+4, %edx
-	subl RT, %eax
-	sbbl RT+4, %edx
-	setl %al
-	movzbl %al, %eax
-	movl %eax, RD
-	movl $0, RD+4
+	xorl %edx, %edx
+	cmpl RT, %eax
+	setl %dl
+	movl %edx, RD
 end
 op SLTU special 0x2B dest=rd
 	movl RS, %eax
-	movl RS+4, %edx
-	subl RT, %eax
-	sbbl RT+4, %edx
-	setb %al
-	movzbl %al, %eax
-	movl %eax, RD
-	movl $0, RD+4
+	xorl %edx, %edx
+	cmpl RT, %eax
+	setb %dl
+	movl %edx, RD
 end
 op DADD special 0x2C dest=rd
+	GETHI RT, RTH, RTT, %edx
+	movl %edx, scratch64
+	GETHI RS, RSH, RST, %edx
 	movl RS, %eax
-	movl RS+4, %edx
 	addl RT, %eax
-	adcl RT+4, %edx
-	movl %eax, RD
-	movl %edx, RD+4
+	adcl scratch64, %edx
+	W64 RD, RDH, RDT
 end
 op DADDU special 0x2D dest=rd
+	GETHI RT, RTH, RTT, %edx
+	movl %edx, scratch64
+	GETHI RS, RSH, RST, %edx
 	movl RS, %eax
-	movl RS+4, %edx
 	addl RT, %eax
-	adcl RT+4, %edx
-	movl %eax, RD
-	movl %edx, RD+4
+	adcl scratch64, %edx
+	W64 RD, RDH, RDT
 end
 op DSUB special 0x2E dest=rd
+	GETHI RT, RTH, RTT, %edx
+	movl %edx, scratch64
+	GETHI RS, RSH, RST, %edx
 	movl RS, %eax
-	movl RS+4, %edx
 	subl RT, %eax
-	sbbl RT+4, %edx
-	movl %eax, RD
-	movl %edx, RD+4
+	sbbl scratch64, %edx
+	W64 RD, RDH, RDT
 end
 op DSUBU special 0x2F dest=rd
+	GETHI RT, RTH, RTT, %edx
+	movl %edx, scratch64
+	GETHI RS, RSH, RST, %edx
 	movl RS, %eax
-	movl RS+4, %edx
 	subl RT, %eax
-	sbbl RT+4, %edx
-	movl %eax, RD
-	movl %edx, RD+4
+	sbbl scratch64, %edx
+	W64 RD, RDH, RDT
 end
 
 # ---------------------------------------------------------------- shifts
 op SLL special 0x00 dest=rd
 	movl RT, %eax
 	shll $SA, %eax
-	SX RD
+	movl %eax, RD
+end
+alt SLL if rt=rd,sa=0
+end
+alt SLL if rt=rd
+	shll $SA, RD
 end
 op SRL special 0x02 dest=rd
 	movl RT, %eax
 	shrl $SA, %eax
-	SX RD
+	movl %eax, RD
+end
+alt SRL if rt=rd
+	shrl $SA, RD
 end
 op SRA special 0x03 dest=rd
 	movl RT, %eax
 	sarl $SA, %eax
-	SX RD
+	movl %eax, RD
+end
+alt SRA if rt=rd
+	sarl $SA, RD
 end
 op SLLV special 0x04 dest=rd
 	movl RS, %ecx
 	movl RT, %eax
 	shll %cl, %eax
-	SX RD
+	movl %eax, RD
 end
 op SRLV special 0x06 dest=rd
 	movl RS, %ecx
 	movl RT, %eax
 	shrl %cl, %eax
-	SX RD
+	movl %eax, RD
 end
 op SRAV special 0x07 dest=rd
 	movl RS, %ecx
 	movl RT, %eax
 	sarl %cl, %eax
-	SX RD
+	movl %eax, RD
 end
 op DSLLV special 0x14 dest=rd
+	GETHI RT, RTH, RTT, %edx
 	movl RS, %ecx
 	movl RT, %eax
-	movl RT+4, %edx
 	shldl %cl, %eax, %edx
 	shll %cl, %eax
 	testb $32, %cl
 	jz 1f
 	movl %eax, %edx
 	xorl %eax, %eax
-1:	movl %eax, RD
-	movl %edx, RD+4
+1:	W64 RD, RDH, RDT
 end
 op DSRLV special 0x16 dest=rd
+	GETHI RT, RTH, RTT, %edx
 	movl RS, %ecx
 	movl RT, %eax
-	movl RT+4, %edx
 	shrdl %cl, %edx, %eax
 	shrl %cl, %edx
 	testb $32, %cl
 	jz 1f
 	movl %edx, %eax
 	xorl %edx, %edx
-1:	movl %eax, RD
-	movl %edx, RD+4
+1:	W64 RD, RDH, RDT
 end
 op DSRAV special 0x17 dest=rd
+	GETHI RT, RTH, RTT, %edx
 	movl RS, %ecx
 	movl RT, %eax
-	movl RT+4, %edx
 	shrdl %cl, %edx, %eax
 	sarl %cl, %edx
 	testb $32, %cl
 	jz 1f
 	movl %edx, %eax
 	sarl $31, %edx
-1:	movl %eax, RD
-	movl %edx, RD+4
+1:	W64 RD, RDH, RDT
 end
 op DSLL special 0x38 dest=rd
+	GETHI RT, RTH, RTT, %edx
 	movl RT, %eax
-	movl RT+4, %edx
 	shldl $SA, %eax, %edx
 	shll $SA, %eax
-	movl %eax, RD
-	movl %edx, RD+4
+	W64 RD, RDH, RDT
 end
 op DSRL special 0x3A dest=rd
+	GETHI RT, RTH, RTT, %edx
 	movl RT, %eax
-	movl RT+4, %edx
 	shrdl $SA, %edx, %eax
 	shrl $SA, %edx
-	movl %eax, RD
-	movl %edx, RD+4
+	W64 RD, RDH, RDT
 end
 op DSRA special 0x3B dest=rd
+	GETHI RT, RTH, RTT, %edx
 	movl RT, %eax
-	movl RT+4, %edx
 	shrdl $SA, %edx, %eax
 	sarl $SA, %edx
-	movl %eax, RD
-	movl %edx, RD+4
+	W64 RD, RDH, RDT
 end
 op DSLL32 special 0x3C dest=rd
-	movl RT, %eax
-	shll $SA, %eax
-	movl $0, RD
-	movl %eax, RD+4
+	movl RT, %edx
+	shll $SA, %edx
+	xorl %eax, %eax
+	W64 RD, RDH, RDT
 end
 op DSRL32 special 0x3E dest=rd
-	movl RT+4, %eax
+	GETHI RT, RTH, RTT, %eax
 	shrl $SA, %eax
-	movl %eax, RD
-	movl $0, RD+4
+	xorl %edx, %edx
+	W64 RD, RDH, RDT
 end
 op DSRA32 special 0x3F dest=rd
-	movl RT+4, %eax
+	GETHI RT, RTH, RTT, %eax
 	sarl $SA, %eax
-	SX RD
+	movl %eax, RD
 end
 
 # ---------------------------------------------------------------- mul/div
 op MFHI special 0x10 dest=rd
 	movl r_hi, %eax
 	movl r_hi+4, %edx
-	movl %eax, RD
-	movl %edx, RD+4
+	W64 RD, RDH, RDT
 end
 op MTHI special 0x11
+	GETHI RS, RSH, RST, %edx
 	movl RS, %eax
-	movl RS+4, %edx
 	movl %eax, r_hi
 	movl %edx, r_hi+4
 end
 op MFLO special 0x12 dest=rd
 	movl r_lo, %eax
 	movl r_lo+4, %edx
-	movl %eax, RD
-	movl %edx, RD+4
+	W64 RD, RDH, RDT
 end
 op MTLO special 0x13
+	GETHI RS, RSH, RST, %edx
 	movl RS, %eax
-	movl RS+4, %edx
 	movl %eax, r_lo
 	movl %edx, r_lo+4
 end
@@ -550,8 +684,7 @@ hop DDIVU special 0x1F op_ddivu
 op J primary 0x02 kind=j target=abs
 end
 op JAL primary 0x03 kind=j target=abs
-	movl $LINK, %eax
-	SX gpr+31*8
+	movl $LINK, gpr+31*8
 end
 op JR special 0x08 kind=jr
 	movl RS, %eax
@@ -560,127 +693,110 @@ end
 op JALR special 0x09 kind=jr	# link written after reading rs (rs == rd is undefined)
 	movl RS, %eax
 	movl %eax, btarget
-	movl $LINK, %eax
-	SX RD
+	movl $LINK, RD
 	movl $0, gpr
-	movl $0, gpr+4
 end
 op BEQ primary 0x04 kind=br target=rel
 	movl RS, %eax
-	movl RS+4, %edx
-	xorl RT, %eax
-	xorl RT+4, %edx
-	orl %edx, %eax
+	cmpl RT, %eax
+	sete bflag
+end
+alt BEQ if rt=0
+	cmpl $0, RS
 	sete bflag
 end
 op BNE primary 0x05 kind=br target=rel
 	movl RS, %eax
-	movl RS+4, %edx
-	xorl RT, %eax
-	xorl RT+4, %edx
-	orl %edx, %eax
+	cmpl RT, %eax
+	setne bflag
+end
+alt BNE if rt=0
+	cmpl $0, RS
 	setne bflag
 end
 op BLEZ primary 0x06 kind=br target=rel
-	movl RS, %eax
-	movl RS+4, %edx
-	subl $1, %eax
-	sbbl $0, %edx
-	setl bflag			# rs - 1 < 0  <=>  rs <= 0  (rs != INT64_MIN)
+	cmpl $0, RS
+	setle bflag
 end
 op BGTZ primary 0x07 kind=br target=rel
-	movl RS, %eax
-	movl RS+4, %edx
-	subl $1, %eax
-	sbbl $0, %edx
-	setge bflag
+	cmpl $0, RS
+	setg bflag
 end
 op BEQL primary 0x14 kind=brl target=rel
 	movl RS, %eax
-	movl RS+4, %edx
-	xorl RT, %eax
-	xorl RT+4, %edx
-	orl %edx, %eax
+	cmpl RT, %eax
 	sete bflag
 end
 op BNEL primary 0x15 kind=brl target=rel
 	movl RS, %eax
-	movl RS+4, %edx
-	xorl RT, %eax
-	xorl RT+4, %edx
-	orl %edx, %eax
+	cmpl RT, %eax
 	setne bflag
 end
 op BLEZL primary 0x16 kind=brl target=rel
-	movl RS, %eax
-	movl RS+4, %edx
-	subl $1, %eax
-	sbbl $0, %edx
-	setl bflag
+	cmpl $0, RS
+	setle bflag
 end
 op BGTZL primary 0x17 kind=brl target=rel
-	movl RS, %eax
-	movl RS+4, %edx
-	subl $1, %eax
-	sbbl $0, %edx
-	setge bflag
+	cmpl $0, RS
+	setg bflag
 end
 op BLTZ regimm 0x00 kind=br target=rel
-	cmpl $0, RS+4
+	cmpl $0, RS
 	setl bflag
 end
 op BGEZ regimm 0x01 kind=br target=rel
-	cmpl $0, RS+4
+	cmpl $0, RS
 	setge bflag
 end
 op BLTZL regimm 0x02 kind=brl target=rel
-	cmpl $0, RS+4
+	cmpl $0, RS
 	setl bflag
 end
 op BGEZL regimm 0x03 kind=brl target=rel
-	cmpl $0, RS+4
+	cmpl $0, RS
 	setge bflag
 end
 op BLTZAL regimm 0x10 kind=br target=rel
-	cmpl $0, RS+4
+	cmpl $0, RS
 	setl bflag
-	movl $LINK, %eax
-	SX gpr+31*8
+	movl $LINK, gpr+31*8
 end
 op BGEZAL regimm 0x11 kind=br target=rel
-	cmpl $0, RS+4
+	cmpl $0, RS
 	setge bflag
-	movl $LINK, %eax
-	SX gpr+31*8
+	movl $LINK, gpr+31*8
 end
 op BLTZALL regimm 0x12 kind=brl target=rel
-	cmpl $0, RS+4
+	cmpl $0, RS
 	setl bflag
-	movl $LINK, %eax
-	SX gpr+31*8
+	movl $LINK, gpr+31*8
 end
 op BGEZALL regimm 0x13 kind=brl target=rel
-	cmpl $0, RS+4
+	cmpl $0, RS
 	setge bflag
-	movl $LINK, %eax
-	SX gpr+31*8
+	movl $LINK, gpr+31*8
 end
 
 # ---------------------------------------------------------------- loads
+# base = $sp: identity-mapped stack, one host load (byte/half via SIMMB/SIMMH)
 op LB primary 0x20 dest=rt
-	EA vtlb_r
-	jz 1f
+	EA RS, vtlb_r
+	jnz 1f
 	xorl $3, %eax
 	movsbl (%edx,%eax), %eax
 	jmp 2f
 1:	movl $EPC, %ecx
 	call mem_r8
 	movsbl %al, %eax
-2:	SX RT
+2:	movl %eax, RT
+end
+alt LB if rs=sp
+	movsbl SIMMB(%esp), %eax
+	movl %eax, RT
 end
 op LBU primary 0x24 dest=rt
-	EA vtlb_r
-	jz 1f
+	EA RS, vtlb_r
+	jnz 1f
 	xorl $3, %eax
 	movzbl (%edx,%eax), %eax
 	jmp 2f
@@ -688,22 +804,29 @@ op LBU primary 0x24 dest=rt
 	call mem_r8
 	movzbl %al, %eax
 2:	movl %eax, RT
-	movl $0, RT+4
+end
+alt LBU if rs=sp
+	movzbl SIMMB(%esp), %eax
+	movl %eax, RT
 end
 op LH primary 0x21 dest=rt
-	EA vtlb_r
-	jz 1f
+	EA RS, vtlb_r
+	jnz 1f
 	xorl $2, %eax
 	movswl (%edx,%eax), %eax
 	jmp 2f
 1:	movl $EPC, %ecx
 	call mem_r16
 	movswl %ax, %eax
-2:	SX RT
+2:	movl %eax, RT
+end
+alt LH if rs=sp
+	movswl SIMMH(%esp), %eax
+	movl %eax, RT
 end
 op LHU primary 0x25 dest=rt
-	EA vtlb_r
-	jz 1f
+	EA RS, vtlb_r
+	jnz 1f
 	xorl $2, %eax
 	movzwl (%edx,%eax), %eax
 	jmp 2f
@@ -711,47 +834,58 @@ op LHU primary 0x25 dest=rt
 	call mem_r16
 	movzwl %ax, %eax
 2:	movl %eax, RT
-	movl $0, RT+4
+end
+alt LHU if rs=sp
+	movzwl SIMMH(%esp), %eax
+	movl %eax, RT
 end
 op LW primary 0x23 dest=rt
-	EA vtlb_r
-	jz 1f
-	movl (%edx,%eax), %eax
-	jmp 2f
-1:	movl $EPC, %ecx
-	call mem_r32
-2:	SX RT
-end
-op LWU primary 0x27 dest=rt
-	EA vtlb_r
-	jz 1f
+	EA RS, vtlb_r
+	jnz 1f
 	movl (%edx,%eax), %eax
 	jmp 2f
 1:	movl $EPC, %ecx
 	call mem_r32
 2:	movl %eax, RT
-	movl $0, RT+4
+end
+alt LW if rs=sp
+	movl SIMM(%esp), %eax
+	movl %eax, RT
+end
+op LWU primary 0x27 dest=rt
+	EA RS, vtlb_r
+	jnz 1f
+	movl (%edx,%eax), %eax
+	jmp 2f
+1:	movl $EPC, %ecx
+	call mem_r32
+2:	xorl %edx, %edx
+	W64 RT, RTH, RTT
 end
 op LD primary 0x37 dest=rt
-	EA vtlb_r
-	jz 1f
+	EA RS, vtlb_r
+	jnz 1f
 	movl 4(%edx,%eax), %ecx		# guest word at +4 is the low half
 	movl (%edx,%eax), %edx
 	movl %ecx, %eax
 	jmp 2f
 1:	movl $EPC, %ecx
 	call mem_r64
-2:	movl %eax, RT
-	movl %edx, RT+4
+2:	W64 RT, RTH, RTT
+end
+alt LD if rs=sp
+	movl SIMM(%esp), %edx
+	movl SIMM+4(%esp), %eax
+	W64 RT, RTH, RTT
 end
 op LL primary 0x30 dest=rt	# no LLbit: SC always succeeds (single core)
-	EA vtlb_r
-	jz 1f
+	EA RS, vtlb_r
+	jnz 1f
 	movl (%edx,%eax), %eax
 	jmp 2f
 1:	movl $EPC, %ecx
 	call mem_r32
-2:	SX RT
+2:	movl %eax, RT
 end
 hop LWL primary 0x22 op_lwl
 hop LWR primary 0x26 op_lwr
@@ -759,67 +893,85 @@ hop LDL primary 0x1A op_ldl
 hop LDR primary 0x1B op_ldr
 
 # ---------------------------------------------------------------- stores
+# The stack never holds code, so base = $sp stores skip write tracking.
 op SB primary 0x28
-	EA vtlb_w
-	jz 1f
+	movl RT, %ecx
+	EA RS, vtlb_w
+	jnz 1f
 	xorl $3, %eax
-	movb RT, %cl
 	movb %cl, (%edx,%eax)
 	jmp 2f
-1:	movl RT, %edx
+1:	movl %ecx, %edx
 	movl $EPC, %ecx
 	call mem_w8
 2:
 end
+alt SB if rs=sp
+	movl RT, %eax
+	movb %al, SIMMB(%esp)
+end
 op SH primary 0x29
-	EA vtlb_w
-	jz 1f
+	movl RT, %ecx
+	EA RS, vtlb_w
+	jnz 1f
 	xorl $2, %eax
-	movw RT, %cx
 	movw %cx, (%edx,%eax)
 	jmp 2f
-1:	movl RT, %edx
+1:	movl %ecx, %edx
 	movl $EPC, %ecx
 	call mem_w16
 2:
 end
+alt SH if rs=sp
+	movl RT, %eax
+	movw %ax, SIMMH(%esp)
+end
 op SW primary 0x2B
-	EA vtlb_w
-	jz 1f
 	movl RT, %ecx
+	EA RS, vtlb_w
+	jnz 1f
 	movl %ecx, (%edx,%eax)
 	jmp 2f
-1:	movl RT, %edx
+1:	movl %ecx, %edx
 	movl $EPC, %ecx
 	call mem_w32
 2:
 end
+alt SW if rs=sp
+	movl RT, %eax
+	movl %eax, SIMM(%esp)
+end
 op SC primary 0x38
-	EA vtlb_w
-	jz 1f
 	movl RT, %ecx
+	EA RS, vtlb_w
+	jnz 1f
 	movl %ecx, (%edx,%eax)
 	jmp 2f
-1:	movl RT, %edx
+1:	movl %ecx, %edx
 	movl $EPC, %ecx
 	call mem_w32
 2:	movl $1, RT
-	movl $0, RT+4
 end
 op SD primary 0x3F
-	EA vtlb_w
-	jz 1f
-	movl RT+4, %ecx
+	GETHI RT, RTH, RTT, %eax
+	movl %eax, w64_hi
+	EA RS, vtlb_w
+	jnz 1f
+	movl w64_hi, %ecx
 	movl %ecx, (%edx,%eax)
 	movl RT, %ecx
 	movl %ecx, 4(%edx,%eax)
 	jmp 2f
-1:	pushl RT+4
-	movl RT, %edx
+1:	movl RT, %edx
 	movl $EPC, %ecx
-	call mem_w64			# eax=addr edx=lo [esp+4]=hi ecx=epc
-	addl $4, %esp
+	call mem_w64			# eax=addr edx=lo w64_hi=hi ecx=epc
 2:
+end
+alt SD if rs=sp
+	GETHI RT, RTH, RTT, %eax
+	movl %eax, SIMM(%esp)
+	movl RT, %eax
+	movl %eax, SIMM+4(%esp)
 end
 hop SWL primary 0x2A op_swl
 hop SWR primary 0x2E op_swr
@@ -857,16 +1009,16 @@ hop TLBWR cop0co 0x06 op_tlbwr kind=end
 hop TLBP cop0co 0x08 op_tlbp
 hop ERET cop0co 0x18 op_eret kind=jx
 
+
 # ---------------------------------------------------------------- COP1 moves
 op MFC1 cop1 0x00 dest=rt
 	movl FS, %eax
-	SX RT
+	movl %eax, RT
 end
 op DMFC1 cop1 0x01 dest=rt
 	movl FSD, %eax
 	movl FSD+4, %edx
-	movl %eax, RT
-	movl %edx, RT+4
+	W64 RT, RTH, RTT
 end
 hop CFC1 cop1 0x02 op_cfc1
 op MTC1 cop1 0x04
@@ -874,8 +1026,8 @@ op MTC1 cop1 0x04
 	movl %eax, FS
 end
 op DMTC1 cop1 0x05
+	GETHI RT, RTH, RTT, %edx
 	movl RT, %eax
-	movl RT+4, %edx
 	movl %eax, FSD
 	movl %edx, FSD+4
 end
@@ -899,17 +1051,21 @@ end
 
 # ---------------------------------------------------------------- COP1 load/store
 op LWC1 primary 0x31
-	EA vtlb_r
-	jz 1f
+	EA RS, vtlb_r
+	jnz 1f
 	movl (%edx,%eax), %eax
 	jmp 2f
 1:	movl $EPC, %ecx
 	call mem_r32
 2:	movl %eax, FT
 end
+alt LWC1 if rs=sp
+	movl SIMM(%esp), %eax
+	movl %eax, FT
+end
 op LDC1 primary 0x35
-	EA vtlb_r
-	jz 1f
+	EA RS, vtlb_r
+	jnz 1f
 	movl 4(%edx,%eax), %ecx
 	movl (%edx,%eax), %edx
 	movl %ecx, %eax
@@ -919,9 +1075,15 @@ op LDC1 primary 0x35
 2:	movl %eax, FTD
 	movl %edx, FTD+4
 end
+alt LDC1 if rs=sp
+	movl SIMM+4(%esp), %eax
+	movl %eax, FTD
+	movl SIMM(%esp), %eax
+	movl %eax, FTD+4
+end
 op SWC1 primary 0x39
-	EA vtlb_w
-	jz 1f
+	EA RS, vtlb_w
+	jnz 1f
 	movl FT, %ecx
 	movl %ecx, (%edx,%eax)
 	jmp 2f
@@ -930,20 +1092,30 @@ op SWC1 primary 0x39
 	call mem_w32
 2:
 end
+alt SWC1 if rs=sp
+	movl FT, %eax
+	movl %eax, SIMM(%esp)
+end
 op SDC1 primary 0x3D
-	EA vtlb_w
-	jz 1f
+	EA RS, vtlb_w
+	jnz 1f
 	movl FTD+4, %ecx
 	movl %ecx, (%edx,%eax)
 	movl FTD, %ecx
 	movl %ecx, 4(%edx,%eax)
 	jmp 2f
-1:	pushl FTD+4
+1:	movl FTD+4, %ecx
+	movl %ecx, w64_hi
 	movl FTD, %edx
 	movl $EPC, %ecx
 	call mem_w64
-	addl $4, %esp
 2:
+end
+alt SDC1 if rs=sp
+	movl FTD+4, %eax
+	movl %eax, SIMM(%esp)
+	movl FTD, %eax
+	movl %eax, SIMM+4(%esp)
 end
 
 # ---------------------------------------------------------------- COP1 arithmetic
@@ -1125,3 +1297,4 @@ end
 
 # ---------------------------------------------------------------- reserved
 hop RESERVED primary -1 op_reserved kind=jx
+

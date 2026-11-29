@@ -55,6 +55,10 @@ op_dmultu:
 	pushl %edi
 	FIELD_RS %esi
 	FIELD_RT %edi
+	movl %esi, %eax			# lazy high words: make them valid
+	call gpr_canon
+	movl %edi, %eax
+	call gpr_canon
 	leal gpr(,%esi,8), %esi
 	leal gpr(,%edi,8), %edi
 	call mul64u
@@ -67,6 +71,10 @@ op_dmult:
 	pushl %edi
 	FIELD_RS %esi
 	FIELD_RT %edi
+	movl %esi, %eax			# lazy high words: make them valid
+	call gpr_canon
+	movl %edi, %eax
+	call gpr_canon
 	leal gpr(,%esi,8), %esi
 	leal gpr(,%edi,8), %edi
 	call mul64u
@@ -126,6 +134,10 @@ op_ddivu:
 	pushl %edi
 	FIELD_RS %esi
 	FIELD_RT %edi
+	movl %esi, %eax			# lazy high words: make them valid
+	call gpr_canon
+	movl %edi, %eax
+	call gpr_canon
 	leal gpr(,%esi,8), %esi
 	leal gpr(,%edi,8), %edi
 	movl (%edi), %ebx
@@ -157,6 +169,10 @@ op_ddiv:
 	pushl %ebp
 	FIELD_RS %esi
 	FIELD_RT %edi
+	movl %esi, %eax			# lazy high words: make them valid
+	call gpr_canon
+	movl %edi, %eax
+	call gpr_canon
 	leal gpr(,%esi,8), %esi
 	leal gpr(,%edi,8), %edi
 	movl (%edi), %ebx
@@ -236,6 +252,10 @@ u_rt0:	.space 4
 	pushl %esi
 	pushl %edi
 	movl %edx, u_epc
+	pushl %eax
+	FIELD_RT %eax
+	call gpr_canon			# partial 64-bit access: high word valid
+	popl %eax
 	call ea_rt
 	.endm
 	.macro UEPILOGUE
@@ -327,6 +347,13 @@ op_ldl:
 	decl %edi
 	jns 1b
 	call guard_r0_end
+	movl %esi, %eax			# loaded 64 bits: tag the high word
+	subl $gpr, %eax			# (not for r0, which went to a scratch slot)
+	cmpl $32*8, %eax
+	jae 7f
+	shrl $3, %eax
+	call gpr_tag_set
+7:
 	UEPILOGUE
 
 op_ldr:
@@ -343,6 +370,13 @@ op_ldr:
 	decl %edi
 	jns 1b
 	call guard_r0_end
+	movl %esi, %eax			# loaded 64 bits: tag the high word
+	subl $gpr, %eax			# (not for r0, which went to a scratch slot)
+	cmpl $32*8, %eax
+	jae 7f
+	shrl $3, %eax
+	call gpr_tag_set
+7:
 	UEPILOGUE
 
 op_swl:

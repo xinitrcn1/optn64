@@ -2,7 +2,8 @@
 #
 # vtlb_r / vtlb_w hold one entry per 4 KiB guest virtual page:
 #   entry = host address of the page - guest virtual address of the page
-# so host = entry + vaddr.  0 means "take the slow path".  KSEG0/KSEG1
+# so host = entry + vaddr.  Real entries are multiples of 4096 (KSEG0 RDRAM
+# is identity-mapped, entry 0); the odd value VSLOW means "slow path".  KSEG0/KSEG1
 # views of RDRAM, SP memory and the cartridge are filled at start-up;
 # TLB-mapped pages are filled lazily on a slow-path hit and dropped on any
 # TLB change.  RDRAM pages holding compiled code have no vtlb_w entry, so
@@ -12,12 +13,23 @@
 
 	.set RDRAM_SIZE,	0x00800000
 	.set INST_MAX,		512		# lazily installed TLB pages tracked
+	.set VSLOW,		1		# page table entry: take the slow path
+
+	# RDRAM and SP memory sit at fixed host addresses equal to their KSEG0 /
+	# KSEG1 guest addresses (Makefile: --section-start), so guest $sp in
+	# %esp is a valid host stack pointer and stack accesses need no lookup.
+	.section .rdram, "aw", @nobits
+	.globl rdram
+rdram:		.space RDRAM_SIZE	# host 0x80000000
+	.section .spmem, "aw", @nobits
+	.globl spmem
+spmem:		.space 0x2000		# host 0xA4000000: DMEM, then IMEM
 
 	.bss
 	.balign 4096
-	.globl rdram, spmem, pifram, vtlb_r, vtlb_w
-rdram:		.space RDRAM_SIZE
-spmem:		.space 0x2000		# DMEM 0x000-0xFFF, IMEM 0x1000-0x1FFF
+	.globl pifram, vtlb_r, vtlb_w, w64_hi, scratch64
+w64_hi:		.space 4		# high word for mem_w64 (generated code)
+scratch64:	.space 4		# template scratch
 vtlb_r:		.space 0x100000*4
 vtlb_w:		.space 0x100000*4
 pifram:		.space 64
@@ -51,6 +63,15 @@ map_range:
 # mem_init -- static KSEG0/KSEG1 mappings
 	.globl mem_init
 mem_init:
+	pushl %edi
+	movl $VSLOW, %eax		# every page slow until mapped
+	movl $vtlb_r, %edi
+	movl $0x100000, %ecx
+	rep stosl
+	movl $vtlb_w, %edi
+	movl $0x100000, %ecx
+	rep stosl
+	popl %edi
 	pushl $1
 	movl $0x80000000, %eax
 	movl $rdram, %edx
@@ -94,8 +115,8 @@ code_protect:
 	cmpb $0, page_code(%edx)
 	jne 1f
 	movb $1, page_code(%edx)
-	movl $0, vtlb_w+0x80000*4(,%edx,4)
-	movl $0, vtlb_w+0xA0000*4(,%edx,4)
+	movl $VSLOW, vtlb_w+0x80000*4(,%edx,4)
+	movl $VSLOW, vtlb_w+0xA0000*4(,%edx,4)
 	cmpl $0, ninst
 	jne tlb_drop			# TLB aliases may point here too
 1:	ret
@@ -119,14 +140,14 @@ tlb_drop:
 	ja 3f
 	jecxz 2f
 1:	movl inst-4(,%ecx,4), %eax
-	movl $0, vtlb_r(,%eax,4)
-	movl $0, vtlb_w(,%eax,4)
+	movl $VSLOW, vtlb_r(,%eax,4)
+	movl $VSLOW, vtlb_w(,%eax,4)
 	decl %ecx
 	jnz 1b
 2:	movl $0, ninst
 	ret
 3:	pushl %edi			# overflowed: clear KUSEG, KSEG2, KSEG3
-	xorl %eax, %eax
+	movl $VSLOW, %eax
 	movl $vtlb_r, %edi
 	movl $0x80000, %ecx
 	rep stosl
@@ -552,7 +573,7 @@ mem_w8:
 	andl $~3, %eax
 	jmp io_w32
 
-# mem_w64(eax=vaddr, edx=low word, [esp+4]=high word, ecx=epc)
+# mem_w64(eax=vaddr, edx=low word, w64_hi=high word, ecx=epc)
 mem_w64:
 	pushl %ebx
 	pushl %edx
@@ -562,7 +583,7 @@ mem_w64:
 	popl %ebx
 	pushl %edx			# low
 	pushl %eax			# phys
-	movl 12(%esp), %edx		# high
+	movl w64_hi, %edx		# high
 	call phys_w32
 	popl %eax
 	popl %edx

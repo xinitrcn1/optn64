@@ -55,9 +55,13 @@
 # ------------------------------------------------------------------ state
 	.bss
 	.balign 64
-	.globl gpr, r_hi, r_lo, pc, cyc_left, bflag, btarget, fpr, fcr31, cop0
+	.globl gpr, gpr_tag, r_hi, r_lo, pc, cyc_left, bflag, btarget, fpr, fcr31, cop0
+	.globl host_sp, thunk_ret
 	.globl irq_check, fpu_cw
 gpr:		.space 32*8
+gpr_tag:	.space 32*4		# high word valid while tag == low word
+host_sp:	.space 4		# host stack pointer while guest code runs
+thunk_ret:	.space 4		# return address of the running helper thunk
 r_hi:		.space 8
 r_lo:		.space 8
 fpr:		.space 32*8
@@ -251,8 +255,8 @@ cpu_run:
 	movl %eax, %edx
 	shrl $12, %edx
 	movl vtlb_r(,%edx,4), %edx
-	testl %edx, %edx
-	jz .Lslowfetch
+	testb $1, %dl
+	jnz .Lslowfetch
 	addl %eax, %edx
 	subl $rdram, %edx		# phys, if in RDRAM
 	cmpl $RDRAM_SIZE, %edx
@@ -265,19 +269,26 @@ cpu_run:
 	.ifdef DEBUG
 	call trace_pc
 	.endif
-	call *%ecx
+	call enter_code
 	jmp .Lloop
 
 .Lcompile:
 	call rec_block			# eax=vaddr edx=phys -> eax=code
-	.ifdef DEBUG
 	movl %eax, %ecx
+	.ifdef DEBUG
 	movl pc, %eax
 	call trace_pc
-	movl %ecx, %eax
 	.endif
-	call *%eax
+	call enter_code
 	jmp .Lloop
+
+# enter_code(ecx=code) -- run compiled code with guest $sp in %esp and $fp
+# in %ebp; it comes back here (EXIT) with both spilled to gpr[].
+enter_code:
+	movl %esp, host_sp
+	movl gpr+29*8, %esp
+	movl gpr+30*8, %ebp
+	jmp *%ecx
 
 .Levents:
 	call run_events
@@ -390,7 +401,15 @@ emit_tpl:
 	subl %edi, %eax
 	movl %eax, (%edi)
 	jmp 5f
-2:	movl fv(,%eax,4), %eax		# hole: value + A
+2:	testl $K_RELFLAG, %eax		# jump hole: target - P + A
+	jz 6f
+	andl $K_RELFLAG-1, %eax
+	movl fv(,%eax,4), %eax
+	addl (%edi), %eax
+	subl %edi, %eax
+	movl %eax, (%edi)
+	jmp 5f
+6:	movl fv(,%eax,4), %eax		# hole: value + A
 	cmpl $1, %ecx
 	je 3f
 	addl %eax, (%edi)
@@ -481,8 +500,6 @@ fill_fields:
 	movl %eax, fv+K_UIMM*4
 	shll $16, %eax
 	movl %eax, fv+K_LUI*4
-	sarl $31, %eax
-	movl %eax, fv+K_LUIHI*4
 	movl c_pc, %eax
 	movl %eax, fv+K_PC*4
 	leal 8(%eax), %edx
@@ -490,7 +507,7 @@ fill_fields:
 	movl c_epc, %edx
 	movl %edx, fv+K_EPC*4
 	movl c_op, %ecx			# branch / jump target
-	movzbl 6(%ecx), %ecx
+	movzbl 10(%ecx), %ecx
 	cmpl $1, %ecx
 	je 1f
 	cmpl $2, %ecx
@@ -505,7 +522,145 @@ fill_fields:
 1:	movswl %bx, %edx		# branch: pc + 4 + (simm << 2)
 	leal 4(%eax,%edx,4), %eax
 2:	movl %eax, fv+K_TARGET*4
-3:	popl %ebx
+3:	movl %ebx, %eax			# high-word and tag addresses
+	shrl $21, %eax
+	andl $31, %eax
+	leal gpr+4(,%eax,8), %edx
+	movl %edx, fv+K_RSH*4
+	leal gpr_tag(,%eax,4), %edx
+	movl %edx, fv+K_RST*4
+	movl %ebx, %eax
+	shrl $16, %eax
+	andl $31, %eax
+	leal gpr+4(,%eax,8), %edx
+	movl %edx, fv+K_RTH*4
+	leal gpr_tag(,%eax,4), %edx
+	movl %edx, fv+K_RTT*4
+	movl %ebx, %eax
+	shrl $11, %eax
+	andl $31, %eax
+	leal gpr+4(,%eax,8), %edx
+	movl %edx, fv+K_RDH*4
+	leal gpr_tag(,%eax,4), %edx
+	movl %edx, fv+K_RDT*4
+	movl fv+K_SIMM*4, %eax		# byte / halfword offsets from an aligned base
+	xorl $3, %eax
+	movl %eax, fv+K_SIMMB*4
+	xorl $1, %eax
+	movl %eax, fv+K_SIMMH*4
+	popl %ebx
+	ret
+
+# select_tpl() -> eax = template for the current instruction: the first
+# alternate whose conditions hold, in the variant binding rs/rt/rd to
+# memory, %esp ($sp) or %ebp ($fp).
+select_tpl:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	movl c_insn, %ebx
+	movl %ebx, %esi			# rs
+	shrl $21, %esi
+	andl $31, %esi
+	movl %ebx, %edi			# rt
+	shrl $16, %edi
+	andl $31, %edi
+	movl %ebx, %edx			# rd
+	shrl $11, %edx
+	andl $31, %edx
+	xorl %ecx, %ecx			# condition bits
+	cmpl %edi, %esi
+	jne 1f
+	orl $C_RS_RT, %ecx
+1:	cmpl %edx, %esi
+	jne 2f
+	orl $C_RS_RD, %ecx
+2:	cmpl %edx, %edi
+	jne 3f
+	orl $C_RT_RD, %ecx
+3:	testl %esi, %esi
+	jnz 4f
+	orl $C_RS_0, %ecx
+4:	testl %edi, %edi
+	jnz 5f
+	orl $C_RT_0, %ecx
+5:	testw %bx, %bx
+	jnz 6f
+	orl $C_IMM_0, %ecx
+6:	testl $0x7C0, %ebx
+	jnz 7f
+	orl $C_SA_0, %ecx
+7:	cmpl $29, %esi
+	jne 8f
+	orl $C_RS_SP, %ecx
+8:	movl c_op, %eax			# alternates
+	movl (%eax), %ebx		# default variant table
+	movzbl 11(%eax), %edi		# count
+	movl 4(%eax), %eax
+	testl %edi, %edi
+	jz 11f
+9:	movl (%eax), %ebx		# mask
+	andl %ecx, %ebx
+	cmpl (%eax), %ebx		# all required conditions present?
+	jne 10f
+	movl 4(%eax), %ebx
+	jmp 11f
+10:	addl $8, %eax
+	decl %edi
+	jnz 9b
+	movl c_op, %eax
+	movl (%eax), %ebx
+11:	# binding index = b(rs) + 3 b(rt) + 9 b(rd), b(29) = 1, b(30) = 2
+	movl %esi, %eax
+	call bind_of
+	movl %eax, %ecx
+	movl c_insn, %eax
+	shrl $16, %eax
+	andl $31, %eax
+	call bind_of
+	leal (%eax,%eax,2), %eax
+	addl %eax, %ecx
+	movl c_insn, %eax
+	shrl $11, %eax
+	andl $31, %eax
+	call bind_of
+	leal (%eax,%eax,8), %eax
+	addl %eax, %ecx
+	movl (%ebx,%ecx,4), %eax
+	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+
+bind_of:				# eax = register -> 0, 1 ($sp), 2 ($fp)
+	cmpl $29, %eax
+	je 1f
+	cmpl $30, %eax
+	je 2f
+	xorl %eax, %eax
+	ret
+1:	movl $1, %eax
+	ret
+2:	movl $2, %eax
+	ret
+
+# gpr_canon(eax=register) -- make the stored high word valid (hand-written
+# code that reads 64-bit registers calls this first)
+	.globl gpr_canon
+gpr_canon:
+	movl gpr(,%eax,8), %edx
+	cmpl gpr_tag(,%eax,4), %edx
+	je 1f
+	movl %edx, gpr_tag(,%eax,4)
+	sarl $31, %edx
+	movl %edx, gpr+4(,%eax,8)
+1:	ret
+
+# gpr_tag_set(eax=register) -- the stored high word is valid
+	.globl gpr_tag_set
+gpr_tag_set:
+	movl gpr(,%eax,8), %edx
+	movl %edx, gpr_tag(,%eax,4)
 	ret
 
 # fetch(eax=vaddr) -> eax = instruction word (faults through mem_r32)
@@ -513,8 +668,8 @@ fetch:
 	movl %eax, %edx
 	shrl $12, %edx
 	movl vtlb_r(,%edx,4), %edx
-	testl %edx, %edx
-	jz 1f
+	testb $1, %dl
+	jnz 1f
 	movl (%edx,%eax), %eax
 	ret
 1:	movl %eax, %ecx
@@ -526,7 +681,8 @@ decode_at:
 	call fetch
 	movl %eax, c_insn
 	call rec_decode
-	leal op_tab(,%eax,8), %eax
+	shll $4, %eax
+	addl $op_tab, %eax
 	movl %eax, c_op
 	movl c_insn, %eax
 	jmp fill_fields
@@ -534,7 +690,7 @@ decode_at:
 # skip_dest() -> ZF clear if the instruction writes only r0 (emit nothing)
 skip_dest:
 	movl c_op, %ecx
-	movzbl 5(%ecx), %ecx		# dest: 0 none, 1 rt, 2 rd
+	movzbl 9(%ecx), %ecx		# dest: 0 none, 1 rt, 2 rd
 	testl %ecx, %ecx
 	jz 1f
 	movl c_insn, %eax
@@ -577,8 +733,7 @@ emit_cur:
 	call emit_tpl
 2:	call skip_dest
 	jnz 1f
-	movl c_op, %eax
-	movl (%eax), %eax
+	call select_tpl
 	call emit_tpl
 1:	incl c_n
 	ret
@@ -615,7 +770,7 @@ rec_block:
 	movl %eax, c_epc
 	call decode_at
 	movl c_op, %ecx
-	movzbl 4(%ecx), %ecx		# kind
+	movzbl 8(%ecx), %ecx		# kind
 	cmpl $OK_NORMAL, %ecx
 	je .Lnormal
 	cmpl $OK_END, %ecx
@@ -672,7 +827,7 @@ rec_block:
 	pushl c_pc			# its address
 	call emit_cur
 	movl 8(%esp), %eax
-	cmpb $OK_BRL, 4(%eax)
+	cmpb $OK_BRL, 8(%eax)
 	jne 2f
 	movl (%esp), %edx
 	addl $8, %edx
@@ -684,7 +839,7 @@ rec_block:
 	addl $4, %eax
 	call decode_at
 	movl c_op, %eax
-	cmpb $OK_NORMAL, 4(%eax)
+	cmpb $OK_NORMAL, 8(%eax)
 	jne 3f				# branch in a delay slot: treat as nop
 	call emit_cur
 	jmp 4f
@@ -693,7 +848,7 @@ rec_block:
 	popl fv+K_TARGET*4
 	popl %eax			# branch op
 	addl $8, %edx			# fall-through
-	movzbl 4(%eax), %eax
+	movzbl 8(%eax), %eax
 	cmpl $OK_J, %eax
 	je 5f
 	cmpl $OK_JR, %eax

@@ -9,24 +9,34 @@ symbols; the relocations as emits for them give the exact byte offset,
 width and addend of every patch point.  This script parses the ELF32
 object and writes
 
-  rec_gen.s     template blobs + patch lists, op descriptor table,
-                decoder tables and rec_decode()
-  rec_kinds.inc .set K_* for the hand-written emitter
+  rec_gen.s     template blobs + patch lists, register-binding variant
+                tables, specialised alternates, op descriptors, decoder
+                tables, rec_decode() and the helper thunks
+  rec_kinds.inc .set K_* / OK_* / C_* for the hand-written compiler
+
+Register binding: guest $sp and $fp live in %esp and %ebp.  Every template
+that names RS/RT/RD is assembled in up to 27 variants (each field bound to
+memory, %esp or %ebp); the compiler picks one per instruction.
 
 usage: genrec.py SPEC OUTDIR [AS...]
 """
+import itertools
 import os
 import re
 import struct
 import subprocess
 import sys
 
-HOLES = ['RS', 'RT', 'RD', 'FS', 'FT', 'FD', 'FSD', 'FTD', 'FDD',
-         'SIMM', 'SIMMHI', 'UIMM', 'SA', 'LUI', 'LUIHI',
-         'PC', 'LINK', 'TARGET', 'EPC', 'INSN', 'CYC', 'ARG0', 'ARG1']
+HOLES = ['RS', 'RT', 'RD', 'RSH', 'RTH', 'RDH', 'RST', 'RTT', 'RDT',
+         'FS', 'FT', 'FD', 'FSD', 'FTD', 'FDD',
+         'SIMM', 'SIMMHI', 'SIMMB', 'SIMMH', 'UIMM', 'SA', 'LUI',
+         'PC', 'LINK', 'TARGET', 'EPC', 'INSN', 'CYC', 'ARG0', 'ARG1',
+         'J0', 'J1']
+RELHOLES = {'J0', 'J1'}            # PC-relative uses (jmp / jcc to a hole)
 KIND = {'REL': 0}
 for i, h in enumerate(HOLES):
     KIND[h] = i + 1
+KREL_FLAG = 0x80                    # patch kind flag: value is a jump target
 
 OPKINDS = {'normal': 0, 'br': 1, 'brl': 2, 'j': 3, 'jr': 4, 'end': 5, 'jx': 6}
 DESTS = {None: 0, 'rt': 1, 'rd': 2}
@@ -34,6 +44,10 @@ TARGETS = {None: 0, 'rel': 1, 'abs': 2}
 TABLES = {'primary': 64, 'special': 64, 'regimm': 32, 'cop0': 32,
           'cop0co': 64, 'cop1': 32, 'bc1': 4,
           'cop1S': 64, 'cop1D': 64, 'cop1W': 64, 'cop1L': 64}
+CONDS = {'rs=rt': 1, 'rs=rd': 2, 'rt=rd': 4, 'rs=0': 8, 'rt=0': 16,
+         'imm=0': 32, 'sa=0': 64, 'rs=sp': 128}
+FIELDS = ['RS', 'RT', 'RD']
+BIND = [None, '%esp', '%ebp']       # 0 memory, 1 $sp, 2 $fp
 
 R_386_32, R_386_PC32, R_386_16, R_386_8 = 1, 2, 20, 22
 
@@ -91,7 +105,7 @@ def parse_spec(path):
             body.append((n, l))
     body = expand_for(body)
 
-    ops, tpls = [], []
+    ops, tpls, byname = [], [], {}
     cur = None
     for n, l in body:
         s = l.split('#', 1)[0].rstrip() if not l.startswith('\t') else l
@@ -110,7 +124,7 @@ def parse_spec(path):
                 die(f'spec:{n}: short op line')
             ent = {'name': w[1], 'table': w[2], 'index': eval(w[3]),
                    'kind': 'normal', 'dest': None, 'target': None,
-                   'text': [], 'line': n}
+                   'text': [], 'line': n, 'alts': []}
             if w[2] not in TABLES:
                 die(f'spec:{n}: unknown table {w[2]}')
             rest = w[4:]
@@ -131,8 +145,20 @@ def parse_spec(path):
                 else:
                     die(f'spec:{n}: bad flag {f}')
             ops.append(ent)
+            byname[ent['name']] = ent
             if w[0] == 'op':
                 cur = ent
+        elif w[0] == 'alt':
+            if len(w) != 4 or w[2] != 'if' or w[1] not in byname:
+                die(f'spec:{n}: alt NAME if COND,... after its op')
+            mask = 0
+            for c in w[3].split(','):
+                if c not in CONDS:
+                    die(f'spec:{n}: unknown condition {c}')
+                mask |= CONDS[c]
+            alt = {'name': w[1], 'mask': mask, 'text': [], 'line': n}
+            byname[w[1]]['alts'].append(alt)
+            cur = alt
         elif w[0] == 'tpl':
             ent = {'name': w[1], 'text': [], 'line': n}
             tpls.append(ent)
@@ -146,6 +172,22 @@ def parse_spec(path):
 
 def sym(name):
     return re.sub(r'[^A-Za-z0-9_]', '_', name)
+
+
+def fields_used(text):
+    joined = '\n'.join(text)
+    return [f for f in FIELDS if re.search(r'\b' + f + r'\b', joined)]
+
+
+def bind_text(text, binding):
+    """binding: dict field -> 0/1/2"""
+    out = []
+    for line in text:
+        for f, b in binding.items():
+            if BIND[b]:
+                line = re.sub(r'\b' + f + r'\b', BIND[b], line)
+        out.append(line)
+    return out
 
 
 # ------------------------------------------------------------------ ELF32
@@ -163,8 +205,10 @@ class Elf:
             self.sh.append(dict(name=f[0], type=f[1], off=f[4], size=f[5],
                                 link=f[6], info=f[7], entsize=f[9]))
         strs = self.sh[shstrndx]
-        for s in self.sh:
+        self.byname = {}
+        for i, s in enumerate(self.sh):
             s['nm'] = self.cstr(strs['off'] + s['name'])
+            self.byname[s['nm']] = i
         symtab = next(s for s in self.sh if s['type'] == 2)
         strtab = self.sh[symtab['link']]
         self.syms = []
@@ -173,26 +217,27 @@ class Elf:
                 '<IIIBBH', data, symtab['off'] + i * 16)
             self.syms.append(dict(name=self.cstr(strtab['off'] + nm), value=val,
                                   type=info & 15, shndx=shndx))
+        self.rels = {}
+        for r in self.sh:
+            if r['type'] == 4:
+                die('RELA relocations not expected for i386')
+            if r['type'] == 9:
+                lst = self.rels.setdefault(r['info'], [])
+                for k in range(r['size'] // 8):
+                    off, info = struct.unpack_from('<II', self.d, r['off'] + k * 8)
+                    lst.append((off, info & 0xff, self.syms[info >> 8]))
 
     def cstr(self, off):
         e = self.d.index(b'\0', off)
         return self.d[off:e].decode()
 
     def section(self, name):
-        i = next((i for i, s in enumerate(self.sh) if s['nm'] == name), None)
+        i = self.byname.get(name)
         if i is None:
             die(f'missing section {name}')
         s = self.sh[i]
-        data = self.d[s['off']:s['off'] + s['size']]
-        relocs = []
-        for r in self.sh:
-            if r['type'] == 9 and r['info'] == i:
-                for k in range(r['size'] // 8):
-                    off, info = struct.unpack_from('<II', self.d, r['off'] + k * 8)
-                    relocs.append((off, info & 0xff, self.syms[info >> 8]))
-            elif r['type'] == 4 and r['info'] == i:
-                die('RELA relocations not expected for i386')
-        return data, sorted(relocs, key=lambda x: x[0])
+        return (self.d[s['off']:s['off'] + s['size']],
+                sorted(self.rels.get(i, []), key=lambda x: x[0]))
 
 
 # ------------------------------------------------------------------ main
@@ -208,18 +253,40 @@ def main():
             die(f'duplicate template {e["name"]}')
         names.add(sym(e['name']))
 
-    # 1. assemble all templates, one section each
+    # 1. one assembly unit, one section per (template, binding) variant
+    units = []          # (label, section, text)
+    def add_variants(label, text):
+        used = fields_used(text)
+        table = {}
+        for combo in itertools.product(range(3), repeat=len(used)):
+            binding = dict(zip(used, combo))
+            vlabel = label + ''.join(f'_{f[1].lower()}{b}' for f, b in binding.items())
+            units.append((vlabel, '.t.' + vlabel, bind_text(text, binding)))
+            table[combo] = vlabel
+        vt = []         # 27 entries, index = b_rs + 3*b_rt + 9*b_rd
+        for idx in range(27):
+            b = {'RS': idx % 3, 'RT': idx // 3 % 3, 'RD': idx // 9}
+            vt.append(table[tuple(b[f] for f in used)])
+        return vt
+
+    for e in tpls:
+        units.append(('tpl_' + sym(e['name']), '.t.tpl_' + sym(e['name']), e['text']))
+    for e in ops:
+        e['vt'] = add_variants('t_' + sym(e['name']), e['text'])
+        for k, a in enumerate(e['alts']):
+            a['vt'] = add_variants(f't_{sym(e["name"])}_a{k}', a['text'])
+
     src = ['\t.text'] + prelude
-    for e in tpls + ops:
-        src.append(f'\t.section .t.{sym(e["name"])},"ax",@progbits')
-        src.extend(e['text'])
+    for label, sec, text in units:
+        src.append(f'\t.section {sec},"ax",@progbits')
+        src.extend(text)
     os.makedirs(outdir, exist_ok=True)
     s_path = os.path.join(outdir, 'templates.s')
     o_path = os.path.join(outdir, 'templates.o')
     open(s_path, 'w').write('\n'.join(src) + '\n')
     r = subprocess.run(asm + ['-o', o_path, s_path], capture_output=True, text=True)
     if r.returncode:
-        sys.stderr.write(r.stderr)
+        sys.stderr.write(r.stderr[:4000])
         die('assembling templates failed (see ' + s_path + ')')
     elf = Elf(open(o_path, 'rb').read())
 
@@ -227,32 +294,38 @@ def main():
     out = ['# generated by tools/genrec.py from tools/mips.spec -- do not edit',
            '\t.include "rec_kinds.inc"', '\t.section .rodata', '\t.balign 4']
     total = 0
-    for e in tpls + ops:
-        data, relocs = elf.section('.t.' + sym(e['name']))
+    helpers = set()
+    for label, sec, _ in units:
+        data, relocs = elf.section(sec)
         if len(data) > 0xFFFF:
-            die(f'{e["name"]}: template too large')
+            die(f'{label}: template too large')
         patches = []   # (off, kind, size, symbol or None)
         inline = {}    # off -> symbol for link-time .long
         for off, typ, s in relocs:
             nm = s['name']
             if s['shndx'] != 0 or s['type'] == 3:
-                die(f'{e["name"]}: relocation against local symbol/section {nm!r}')
+                die(f'{label}: relocation against local symbol/section {nm!r}')
             size = {R_386_32: 4, R_386_PC32: 4, R_386_16: 2, R_386_8: 1}.get(typ)
             if size is None:
-                die(f'{e["name"]}: unsupported relocation type {typ} on {nm}')
+                die(f'{label}: unsupported relocation type {typ} on {nm}')
             if nm in KIND:
                 if typ == R_386_PC32:
-                    die(f'{e["name"]}: PC-relative use of hole {nm}')
-                patches.append((off, KIND[nm], size, None))
+                    if nm not in RELHOLES:
+                        die(f'{label}: PC-relative use of hole {nm}')
+                    patches.append((off, KIND[nm] | KREL_FLAG, 4, None))
+                elif nm in RELHOLES:
+                    die(f'{label}: absolute use of jump hole {nm}')
+                else:
+                    patches.append((off, KIND[nm], size, None))
             elif typ == R_386_32:
                 inline[off] = nm
             elif typ == R_386_PC32:
-                patches.append((off, 0, 4, nm))
+                helpers.add(nm)                 # call helper -> call its thunk
+                patches.append((off, 0, 4, 'th_' + nm))
             else:
-                die(f'{e["name"]}: narrow relocation against core symbol {nm}')
-        lab = 'tpl_' + sym(e['name'])
-        out.append(f'\t.globl {lab}')
-        out.append(f'{lab}:\t.short {len(data)}, {len(patches)}')
+                die(f'{label}: narrow relocation against core symbol {nm}')
+        out.append(f'\t.globl {label}')
+        out.append(f'{label}:\t.short {len(data)}, {len(patches)}')
         i, line = 0, []
         while i < len(data):
             if i in inline:
@@ -274,14 +347,28 @@ def main():
             out.append(f'\t.short {off}\n\t.byte {kind}, {size}\n\t.long {s or 0}')
         total += len(data)
 
-    # 3. op descriptors: .long tpl; .byte kind, dest, target, 0
+    # 3. variant tables, alternates, op descriptors
+    #    op_tab entry (16 bytes): .long vtab, alts; .byte kind, dest, target, nalts; .long 0
     ops_sorted = sorted(ops, key=lambda e: e['name'] != 'RESERVED')
     if ops_sorted[0]['name'] != 'RESERVED':
         die('spec needs a RESERVED op')
-    out += ['', '\t.balign 4', '\t.globl op_tab', 'op_tab:']
+    out += ['', '\t.balign 4']
     for e in ops_sorted:
-        out.append(f'\t.long tpl_{sym(e["name"])}\n\t.byte {OPKINDS[e["kind"]]}, '
-                   f'{DESTS[e["dest"]]}, {TARGETS[e["target"]]}, 0')
+        s = sym(e['name'])
+        out.append(f'vt_{s}:\t.long ' + ','.join(e['vt']))
+        for k, a in enumerate(e['alts']):
+            out.append(f'vt_{s}_a{k}:\t.long ' + ','.join(a['vt']))
+        if e['alts']:
+            out.append(f'alts_{s}:')
+            for k, a in enumerate(e['alts']):
+                out.append(f'\t.long {a["mask"]}, vt_{s}_a{k}')
+    out += ['\t.balign 4', '\t.globl op_tab', 'op_tab:']
+    for e in ops_sorted:
+        s = sym(e['name'])
+        alts = f'alts_{s}' if e['alts'] else '0'
+        out.append(f'\t.long vt_{s}, {alts}\n\t.byte {OPKINDS[e["kind"]]}, '
+                   f'{DESTS[e["dest"]]}, {TARGETS[e["target"]]}, {len(e["alts"])}\n'
+                   f'\t.long 0')
     out.append(f'\t.set OP_COUNT, {len(ops_sorted)}')
 
     # 4. decoder tables
@@ -303,16 +390,33 @@ def main():
 	.ifdef DEBUG
 	.globl op_names
 op_names:''')
+    off = 0
     for e in ops_sorted:
-        out.append(f'\t.long 9f+{sum(len(x["name"]) + 1 for x in ops_sorted[:ids[e["name"]]])}')
+        out.append(f'\t.long 9f+{off}')
+        off += len(e['name']) + 1
     out.append('9:')
     for e in ops_sorted:
         out.append(f'\t.asciz "{e["name"]}"')
     out.append('\t.endif')
 
-    # 5. rec_decode(eax=insn) -> eax = op id
+    # 5. helper thunks: run a core helper on the host stack.  Guest $sp/$fp
+    #    are spilled to gpr[] (helpers and exceptions see them there) and
+    #    reloaded afterwards; only the transient return address of the call
+    #    lands below the guest stack pointer.
+    out.append('\n\t.text')
+    for h in sorted(helpers):
+        out.append(f'''th_{h}:
+	popl thunk_ret
+	movl %esp, gpr+29*8
+	movl %ebp, gpr+30*8
+	movl host_sp, %esp
+	call {h}
+	movl gpr+29*8, %esp
+	movl gpr+30*8, %ebp
+	jmp *thunk_ret''')
+
+    # 6. rec_decode(eax=insn) -> eax = op id
     out.append('''
-	.text
 	.globl rec_decode
 rec_decode:
 	movl %eax, %edx
@@ -379,10 +483,14 @@ rec_decode:
         f.write('# generated by tools/genrec.py -- do not edit\n')
         for k, v in KIND.items():
             f.write(f'\t.set K_{k}, {v}\n')
-        f.write(f'\t.set K_COUNT, {len(KIND)}\n')
+        f.write(f'\t.set K_COUNT, {len(KIND)}\n\t.set K_RELFLAG, {KREL_FLAG}\n')
         for k, v in OPKINDS.items():
             f.write(f'\t.set OK_{k.upper()}, {v}\n')
-    print(f'genrec: {len(ops)} ops, {len(tpls)} exit templates, {total} template bytes')
+        for k, v in CONDS.items():
+            f.write(f'\t.set C_{sym(k).upper()}, {v}\n')
+    nvar = len(units) - len(tpls)
+    print(f'genrec: {len(ops)} ops, {sum(len(e["alts"]) for e in ops)} alternates, '
+          f'{nvar} variants, {len(helpers)} thunks, {total} template bytes')
 
 
 main()
