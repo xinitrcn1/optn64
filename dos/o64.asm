@@ -1886,7 +1886,8 @@ report:
 	call print
 	add si, 6
 	jmp .lp
-.files:	mov dx, name_times		; TIMES.BIN
+.files:	call rg_report
+	mov dx, name_times		; TIMES.BIN
 	mov esi, V_TIMES
 	mov ecx, [n_frames]
 	cmp ecx, TIMES_MAX
@@ -1920,6 +1921,106 @@ report:
 	je .x
 	mov al, 1
 .x:	int 0x21
+
+; rg_report -- per region: start, end, resident pages (real mode, after
+; the run: where the frames went)
+rg_report:
+	call unreal
+	xor bx, bx
+.r:	cmp bx, [nreg]
+	jae .x
+	push bx
+	shl bx, 5
+	add bx, regions
+	mov dx, msg_rg
+	call print
+	mov eax, [bx + RG_START]
+	call hex32
+	mov dx, msg_sp
+	call print
+	mov eax, [bx + RG_END]
+	call hex32
+	mov dx, msg_sp
+	call print
+	mov esi, [bx + RG_START]	; count present pages
+	xor edi, edi
+.p:	cmp esi, [bx + RG_END]
+	jae .c
+	mov eax, esi
+	call v2p_rm
+	test eax, eax
+	jz .n
+	inc edi
+.n:	add esi, 0x1000
+	jmp .p
+.c:	mov eax, edi
+	call hex32
+	cmp dword [bx + RG_START], 0x00434000	; core data: resident runs
+	jae .runs
+	jmp .rd
+.runs:	cmp dword [bx + RG_START], 0x00500000
+	jae .rd
+	mov esi, [bx + RG_START]	; " start+pages" for every run
+	xor edi, edi			; edi = run length
+.rl:	cmp esi, [bx + RG_END]
+	jae .re
+	mov eax, esi
+	call v2p_rm
+	test eax, eax
+	jz .r0
+	test edi, edi
+	jnz .r1
+	mov dx, msg_sp
+	call print
+	mov eax, esi
+	call hex32
+	mov dl, '+'
+	mov ah, 2
+	int 0x21
+	cmp byte [con_on], 0
+	je .r1
+	mov al, '+'
+	out 0xE9, al
+.r1:	inc edi
+	jmp .rn
+.r0:	test edi, edi
+	jz .rn
+	mov eax, edi
+	call hex32
+	xor edi, edi
+.rn:	add esi, 0x1000
+	jmp .rl
+.re:	test edi, edi
+	jz .nm
+	mov eax, edi
+	call hex32
+	jmp .nm
+.rd:	cmp dword [bx + RG_START], 0x7FFF0000	; RDRAM: resident pages per MiB
+	jne .nm
+	mov esi, 0x80000000
+.mb:	xor edi, edi
+	mov ecx, 256
+.mp:	mov eax, esi
+	push ecx
+	call v2p_rm
+	pop ecx
+	test eax, eax
+	jz .mn
+	inc edi
+.mn:	add esi, 0x1000
+	loop .mp
+	mov dx, msg_sp
+	call print
+	mov eax, edi
+	call hex32
+	cmp esi, 0x80800000
+	jb .mb
+.nm:	mov dx, msg_nl
+	call print
+	pop bx
+	inc bx
+	jmp .r
+.x:	ret
 
 ; v2p_rm(eax=virtual) -> eax = physical or 0 (not present), ecx = bytes
 ; left in its page (real mode, after the run: walks the tables)
@@ -2160,6 +2261,8 @@ msg_elf:	db 'O64: not an i386 ELF', 13, 10, '$'
 msg_loaded:	db 'O64: loaded, running', 13, 10, '$'
 msg_rep:	db 'O64 report', 13, 10, '$'
 msg_nl:		db 13, 10, '$'
+msg_rg:		db 'region $'
+msg_sp:		db ' $'
 name_times:	db 'TIMES.BIN', 0
 name_frame:	db 'FRAME.RAW', 0
 name_log:	db 'LOG.TXT', 0
