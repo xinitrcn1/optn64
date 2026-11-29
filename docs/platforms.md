@@ -168,6 +168,81 @@ OoT and Smash use every frame; their second halves are slower, most
 likely from recompiling after code-cache flushes (the caches get what is
 left after RDRAM and ~4.5 MiB).
 
+### Slow machines: shortcuts
+
+Mario Party 3 in these 600 frames is its language screen: a 320x240
+frame every two fields (two graphics tasks), ~150k pixels of texture
+rectangles (a full-screen CI8 background in 40 strips, text panels
+blended over it, CI4 sprites), two full-screen fills, and ~32 audio voices
+per audio task.  Before: TSCPROF on the P5, raster 87, present 24, audio
+17, CPU and the rest ~4 of 127 ms/field; on the 486 the audio's
+multiplies weigh more (86Box charges a 32-bit `imul` 30 cycles, a real 486 13-42).  After (486, debug
+TSCPROF core, audio on): raster 60, audio 56, display lists 10, present
+7, CPU ~25 of 158 ms/field.  What changed, exact unless said otherwise
+(`work/check.sh` unchanged):
+
+- Texture rectangles whose pixels need no per-pixel pipeline take row
+  loops in `raster_texrect` (`tf_check`): 1 cycle, no depth, the combiner
+  TEXEL0 as it is, or a constant colour with TEXEL0's alpha (times a
+  constant), an alpha compare, and a blender that gives its input back or
+  blends over memory (IN·A + MEM·(1−A)).  CI texels go through a packed
+  palette (`pal16`: alpha << 24 | RGBA5551, four CI8 indices per TMEM
+  word, CI4 pairs from one byte, two pixels per image word); a constant
+  colour blended over memory is three lookups in per-alpha tables of the
+  5-bit memory channels (`tfb_t`); 4/8-bit I/IA texels there map straight
+  to an alpha (`tfa`).  The state the slow path leaves (COMB, TEXEL0) is
+  set at the end.  The 3-point filter at a sample with no fraction is that
+  texel (point sampling).
+- 16-bit fill mode writes words (`rep stosl`); our own depth buffer's clear
+  (the fill of the depth image) waits for a primitive that uses depth
+  (`zc_flush`): MP3 fills the depth image every frame and never tests it.
+  The decoded palette is rebuilt only after loads that may reach the TLUT
+  (`tlut_gen`), not after every TMEM load.
+- VESA (`vesa.s`): 16-bit rows are compared, as words, with a shadow of
+  what the screen shows; only the span from the first to the last changed
+  word is converted (two pixels per step) and written.
+- Audio: zero samples skip their multiplies (mixer, resample taps, envelope
+  mixer, ADPCM predictors); the envelope mixer recomputes its gains only
+  when a volume changes and mixes with fixed gains once both ramps are
+  done; ADPCM sums the residual products from per-codebook tables
+  (`ad_pt`: a residual is n << k); CLEAR / DMEMMOVE / ADPCM output by words.
+
+Switches (DOS environment; the defaults follow the machine, `quality_init`
+in `core/dos/dos.s`):
+
+| | default | effect |
+|---|---|---|
+| `O64NEAR=0/1` | on with 4 MiB RDRAM or no TSC | filtered tiles sampled nearest (`ras_nearest`, per prepared tile: the texel whose centre is nearest); visible: blockier magnified textures and edges of filtered sprites (OoT's title, Smash's stage objects); no change on MP3's screens, whose filtered rectangles sample whole texels |
+| `O64AUDIO=1` | audio tasks not run when there is no sound card (`au_mute`) | run them anyway |
+| `O64SKIP=n` | off | frame skipping (`ras_skip_n`): of every n+1 frames (a frame starts when drawing moves to another screen image) only the first is rasterized; the VESA presenter keeps the screen while the VI shows a dropped frame's image; a game that reads its screen image back sees stale contents |
+
+`TSCPROF` builds time the phases with `dos_clock` in the DOS core, so they
+work on the 486 too (the PIT: `work/tscsplit.py CON.TXT 1.193182`).
+
+On the 486 (release core, 600 frames; "exact" = `O64AUDIO=1 O64NEAR=0`,
+the same work as before; "default" = no card, so muted, and nearest):
+
+| | before | exact | default | default + `O64SKIP=1` |
+|---|---|---|---|---|
+| Mario Party 3 | 552 / 602 | 154.0 / 151.6 | 93.4 / 79.4 | 66.9 / 51.7 |
+| Paper Mario | 253 / 212 | 125.7 / 76.8 | 123.6 / 74.6 | |
+| Ocarina of Time (PAL) | 1408 / 2114 | 1287 / 2021 | 1038 / 1565 | |
+| Smash Bros. | 1670 / 2065 | 1559 / 1954 | 1134 / 1333 | |
+
+(ms/frame, frames 1–600 / second half.)  Mario Party 3 on the P5
+(TC430HX, P54C 200): 124.3 → 32.9 (exact) → 21.4 (muted), second half
+17.5, about the N64's own 16.7 ms per field.  OoT's frames 300–500 load
+a scene and depend on the ROM page cache: builds up to "CI8 rows ... four
+indices per TMEM word" ran OoT exact at 1016 / 1478, reading half as many
+file pages (36.5k vs 75.7k); frames 1–300 and 500–600 take the same time
+in both.  The next commit's new path disabled, or 4 KiB of padding in its
+place, still gives 1287, so the loading phase moves with the core's
+layout, not with the rasterizer's work (not understood yet).
+
+A Sound Blaster 16 on the 486 board reboots the machine shortly after the
+core starts (also before this series, release core); measured without a
+card, `O64AUDIO=1` synthesizing anyway.
+
 ## The DOS core: `optn64-core-dos`
 
 The HLE sources assembled again with `--defsym DOS=1`, plus every
