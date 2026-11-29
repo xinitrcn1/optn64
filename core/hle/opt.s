@@ -4374,3 +4374,19 @@ fp_round:
 	jmp E_RA
 	.endif
 	ret
+
+# opt_hle_call(eax=native routine) -> eax = rel32 to patch: "declined".
+# movl $routine, %eax ; call hle_thunk ; testl %eax, %eax ; jz declined
+	.globl opt_hle_call
+opt_hle_call:
+	movl %eax, %edx
+	movl $EAX, %eax
+	call mov_ri
+	movl $hle_thunk, %eax
+	call call32
+	movl $0x85, xo
+	movl $EAX, xr
+	movl $EAX, xm
+	call E_RR
+	movl $4, %eax
+	jmp jcc32

@@ -25,7 +25,7 @@ CORE_LDFLAGS=	-m elf_i386_fbsd -static --no-pie -z noexecstack -T core/common/co
 # every emulation piece is a core's own.
 COMMON_SRCS=	main.s plat.s link.s rom.s ai.s
 HLE_EMU=	cpu.s codetrack.s ops.s mem.s rcp.s boot.s flash.s eeprom.s
-HLE_SRCS=	${HLE_EMU} unit.s opt.s rsp.s rdp.s raster.s gfx.s audio.s jpeg.s
+HLE_SRCS=	${HLE_EMU} unit.s opt.s oshle.s rsp.s rdp.s raster.s gfx.s audio.s jpeg.s
 # The LLE core models the whole machine itself; from core/common it takes
 # only the host glue (its own main.s replaces the common one).
 LLE_COMMON=	plat.s link.s rom.s ai.s

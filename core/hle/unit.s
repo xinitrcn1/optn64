@@ -355,9 +355,12 @@ emit_block:
 	jne 1f
 	cmpl unit_epc, %esi
 	jne 1f
-	call hle_emit
+	call hle_emit			# -> eax: rel32 of "declined", or 0
+	testl %eax, %eax
+	jnz 2f
 	addl $4, %esi
 	jmp .Leb_done
+2:	call patch_here			# declined: the original code follows
 1:	movl cur, %eax			# what is live after each instruction
 	call block_la
 	cmpl $0, opt_fb			# base checks (not in a fallback copy)
@@ -591,7 +594,7 @@ hle_probe:
 	testl %eax, %eax
 	jns 7f
 3:	IN_RAM %esi
-	jae 9f
+	jae 20f
 	movl (%esi), %eax
 	call hp_plain
 	jnc 4f
@@ -599,21 +602,23 @@ hle_probe:
 	jmp 2b
 4:	movl (%esi), %eax		# a control transfer: its delay slot
 	call hp_ctl
-	jc 9f
+	jc 20f
 	leal 4(%esi), %ecx
 	IN_RAM %ecx
-	jae 9f
+	jae 20f
 	movl 4(%esi), %eax
 	call hp_plain
-	jnc 9f
+	jnc 20f
 7:	incl %edi
 	jmp 1b
 8:	cmpl $0, hp_cache		# all fine, and it touches the caches
-	je 9f
+	je 20f
 	movl $1, hook_kind
 	.ifdef DEBUG
 	incl st_hle
 	.endif
+	jmp 9f
+20:	call hle_match			# else: a known routine by its words?
 9:
 	.ifdef HPDEBUG
 	cmpl $0x80062740, unit_epc
@@ -701,9 +706,59 @@ tmp_mask:	.long TEMPS
 hle_emit:
 	movl $8, c_n
 	call opt_flush
+	cmpl $1, hook_kind
+	jne 1f
 	movl $31, %eax
 	xorl %edx, %edx
-	jmp opt_jr
+	call opt_jr
+	xorl %eax, %eax
+	ret
+1:	movl hook_kind, %eax		# a native routine: call it, return if done
+	movl hle_fn(,%eax,4), %eax
+	call opt_hle_call		# -> eax = rel32 of its "declined" jz
+	pushl %eax
+	movl $31, %eax
+	xorl %edx, %edx
+	call opt_jr
+	popl %eax
+	ret
+
+# hle_match -- the unit's entry starts with a known routine's words?
+hle_match:
+	pushl %esi
+	pushl %edi
+	movl $hle_sigs, %esi
+1:	movl (%esi), %eax		# kind
+	testl %eax, %eax
+	jz 9f
+	movl 4(%esi), %ecx		# words
+	leal 8(%esi), %edx
+	movl unit_epc, %edi
+	leal -KSEG0(%edi), %eax
+	shll $2, %ecx
+	addl %ecx, %eax
+	shrl $2, %ecx
+	cmpl $RDRAM_SIZE, %eax
+	ja 4f
+2:	movl (%edi), %eax
+	cmpl (%edx), %eax
+	jne 4f
+	addl $4, %edi
+	addl $4, %edx
+	decl %ecx
+	jnz 2b
+	movl (%esi), %eax		# match
+	movl %eax, hook_kind
+	.ifdef DEBUG
+	incl st_hle
+	.endif
+	jmp 9f
+4:	movl 4(%esi), %ecx		# next entry
+	leal 8(%esi,%ecx,4), %esi
+	jmp 1b
+9:	popl %edi
+	popl %esi
+	ret
 
 # ------------------------------------------------------------------ liveness
 
