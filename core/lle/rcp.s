@@ -116,8 +116,28 @@ io_w_cart:
 # without the expansion pack; n64-systemtest tests/rdram_regs), repeating
 # every 0x40 bytes
 rdreg_r:
+	testl $0x200, mi_regs		# MI "upper" mode: the odd registers'
+	jnz 1f				# other half
 	andl $0x3C, %eax
 	movl rdreg_vals(%eax), %eax
+	ret
+1:	movl %eax, %edx			# manufacturer (reg 9): NEC; device id
+	andl $0x3C, %eax		# (reg 1): the chip's id, so two chips a
+	cmpl $9*4, %eax			# module (n64-revision-test's capture of
+	je 2f				# a NUS-CPU-03 console: 2x18Mbit NEC)
+	cmpl $1*4, %eax
+	je 3f
+	xorl %eax, %eax
+	ret
+2:	movl $0x00000500, %eax		# (bytes as the RDRAM bus orders them)
+	ret
+3:	shrl $10, %edx			# (the expansion pak is one 36Mbit chip:
+	andl $0x3F, %edx		# ids 4 and 6 answer alike)
+	cmpl $4, %edx
+	jb 4f
+	movl $4, %edx
+4:	movl %edx, %eax
+	shll $24, %eax
 	ret
 	.section .rodata
 	.balign 4
