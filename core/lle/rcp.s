@@ -47,13 +47,6 @@ rdram_regs:	.space 16*4
 field_start:	.space 4
 field_cyc:	.space 4		# clock ticks per VI field
 pi_busy:	.space 4		# a cartridge DMA is in flight
-pd_len:		.space 4		# DMA block walk
-pd_dram:	.space 4
-pd_cart:	.space 4
-pd_first:	.space 4
-pd_stale:	.space 4
-pd_lm:		.space 4
-pd_lw:		.space 4
 pi_len:		.space 4		# its length in bytes
 field_no:	.space 4
 ai_busy:	.space 4		# buffers in the AI FIFO (0..2)
@@ -114,19 +107,10 @@ io_w_cart:
 	shrl $2, %eax
 	.endm
 
-# RDRAM registers as IPL3 leaves them (read back on hardware, with or
-# without the expansion pack; n64-systemtest tests/rdram_regs), repeating
-# every 0x40 bytes
 rdreg_r:
 	andl $0x3C, %eax
-	movl rdreg_vals(%eax), %eax
+	movl rdram_regs(%eax), %eax
 	ret
-	.section .rodata
-	.balign 4
-rdreg_vals:
-	.long 0xB4190010, 0, 0x2B3B1A0B, 0, 0, 0, 0x101C0A04, 0
-	.long 0, 0, 0, 0, 0, 0, 0, 0
-	.text
 rdreg_w:
 	andl $0x3C, %eax
 	movl %edx, rdram_regs(%eax)
@@ -542,12 +526,7 @@ pi_r:
 	cmpl $0, pi_busy
 	je 3f
 	movl $3, %eax
-3:	pushl %eax
-	call cart_latch_live		# a cartridge write still pending: IO busy
-	popl %eax
-	jz 4f
-	orl $2, %eax
-4:	testl $MI_PI, mi_regs+8
+3:	testl $MI_PI, mi_regs+8
 	jz 2f
 	orl $8, %eax			# interrupt pending
 2:	ret
@@ -562,13 +541,7 @@ pi_w:
 	je 1f
 	cmpl $13, %eax
 	jae 2f
-	cmpl $0, %eax			# DRAM / cart address: bit 0 always clear
-	jne 3f
-	andl $0x00FFFFFE, %edx
-3:	cmpl $1, %eax
-	jne 4f
-	andl $~1, %edx
-4:	movl %edx, pi_regs(,%eax,4)
+	movl %edx, pi_regs(,%eax,4)
 2:	ret
 1:	testl $2, %edx			# clear interrupt
 	jz 2b
@@ -587,51 +560,10 @@ pi_dma_to_ram:
 	popl %edx
 1:	movl %edx, pi_len
 	movl $1, pi_busy
-	call pi_dma_time
-	movl %eax, %edx
+	imull $PI_CYC_BYTE, %edx
+	addl $PI_CYC_SETUP, %edx
 	movl $EV_PI, %eax
 	jmp ev_schedule
-
-# pi_dma_time(edx = length) -> eax = ticks.  Each 128-byte block costs the
-# domain's latency (LAT + 1) and each halfword (PWD + 1) + (RLS + 1) RCP
-# cycles; a tick is 4/3 of an RCP cycle (fitted to the golden timings of
-# n64_pi_dma_test, n64brew "Peripheral Interface").
-pi_dma_time:
-	pushl %ebx
-	pushl %esi
-	movl $5*4, %ebx			# domain 1 timing registers, or domain 2
-	movl pi_regs+4, %eax		# for 0x05000000..0x0FFFFFFF
-	andl $0x1FFFFFFF, %eax
-	cmpl $0x05000000, %eax
-	jb 1f
-	cmpl $0x10000000, %eax
-	jae 1f
-	movl $9*4, %ebx
-1:	movl pi_regs(%ebx), %ecx	# LAT
-	andl $0xFF, %ecx
-	incl %ecx
-	movl %edx, %eax			# blocks = (len + mis + 127) / 128
-	movl pi_regs, %esi
-	andl $7, %esi
-	addl %esi, %eax
-	addl $127, %eax
-	shrl $7, %eax
-	imull %eax, %ecx		# ecx = latency total
-	movl pi_regs+4(%ebx), %eax	# PWD + 1 + RLS + 1 per halfword
-	andl $0xFF, %eax
-	movl pi_regs+12(%ebx), %esi
-	andl $3, %esi
-	leal 2(%eax,%esi), %eax
-	incl %edx
-	shrl $1, %edx
-	imull %edx, %eax
-	addl %ecx, %eax
-	leal (%eax,%eax,2), %eax	# * 3 / 4
-	shrl $2, %eax
-	addl $22, %eax			# and a fixed setup
-	popl %esi
-	popl %ebx
-	ret
 
 # pi_done -- event: the cartridge DMA completes
 	.globl pi_done
@@ -644,110 +576,24 @@ pi_done:
 	pushl %ebx
 	pushl %esi
 	pushl %edi
+	movl pi_len, %ebx		# ebx = length
+	movl pi_regs, %edi		# dram
+	andl $0x00FFFFFE, %edi
+	movl pi_regs+4, %esi		# cart
+	andl $0x1FFFFFFE, %esi
 	.ifdef DEBUG
 	incl st_pi
 	.endif
-	# The PI moves blocks of up to 128 bytes, less the RDRAM misalignment,
-	# never across a 2 KiB RDRAM page.  The first block loses its first
-	# `misalignment` bytes at the end (a hole), rounds a length one short
-	# of the block up, and when it is cut to under 8 bytes by the page end
-	# the next block is shortened by the misalignment too.  Odd lengths
-	# round up after the first block.  (n64-systemtest tests/cart_memory/
-	# dma.rs; model checked in work/pidma/model.py.)
-	movl pi_len, %eax
-	movl %eax, pd_len
-	movl pi_regs, %eax
-	andl $0x00FFFFFE, %eax
-	movl %eax, pd_dram
-	movl pi_regs+4, %eax
-	andl $0x1FFFFFFE, %eax
-	movl %eax, pd_cart
-	movl $1, pd_first
-	movl $-1, pd_stale
-1:	cmpl $0, pd_len
-	jle 9f
-	movl pd_dram, %edi
-	andl $7, %edi			# edi = misalignment
-	movl $128, %ecx			# ecx = nominal block
-	movl pd_stale, %eax
-	testl %eax, %eax
-	js 2f
-	subl %eax, %ecx
-	movl $-1, pd_stale
-	jmp 3f
-2:	subl %edi, %ecx
-3:	movl pd_len, %ebx		# ebx = cur = min(len, nominal)
-	cmpl %ecx, %ebx
-	jbe 4f
-	movl %ecx, %ebx
-4:	cmpl $0, pd_first
-	je 5f
-	decl %ecx
-	cmpl %ecx, %ebx
-	jne 5f
-	incl %ebx
-5:	movl pd_dram, %esi		# page end cut
-	andl $0x7FF, %esi
-	negl %esi
-	addl $0x800, %esi		# esi = bytes left in the page
-	xorl %edx, %edx			# edx = cut
-	cmpl %esi, %ebx
-	jbe 6f
-	movl %esi, %ebx
-	movl $1, %edx
-6:	subl %ebx, pd_len
-	testl $1, pd_len
-	jz 7f
-	incl pd_len
-7:	cmpl $0, pd_first		# first: cut to under 8 -> stale misalign
-	je 8f
-	testl %edx, %edx
-	jz 8f
-	cmpl $8, %esi
-	jae 8f
-	movl %edi, pd_stale
-8:	leal 1(%ebx), %eax		# cartridge bytes read
-	andl $~1, %eax
-	pushl %eax
-	cmpl $0, pd_first		# bytes written
-	je 10f
-	subl %edi, %ebx
-	jns 10f
-	xorl %ebx, %ebx
-10:	movl $0, pd_first
-	movl pd_dram, %eax		# (the last block, for WR_LEN)
-	andl $7, %eax
-	movl %eax, pd_lm
-	movl %ebx, pd_lw
-	movl pd_cart, %esi
-	movl pd_dram, %edi
 	pushl %ebx
 	pushl %edi
 	call dma_from_cart
-	popl %eax
+	popl %eax			# invalidate compiled code in the range
 	popl %ecx
-	pushl %ecx
 	call code_range_written
-	popl %ebx
-	popl %eax
-	addl %eax, pd_cart
-	movl pd_dram, %eax
-	leal 7(%eax,%ebx), %eax
-	andl $~7, %eax
-	movl %eax, pd_dram
-	jmp 1b
-9:	movl $0x7F, %eax		# WR_LEN reads 0x7F, less the last block's
-	movl pd_lm, %ecx		# misalignment when it stayed within its
-	movl %ecx, %edx			# first doubleword (golden files of
-	addl pd_lw, %edx		# n64_pi_dma_test; work/pidma)
-	cmpl $8, %edx
-	ja 11f
-	subl %ecx, %eax
-11:	movl %eax, pi_regs+3*4
-	movl pd_dram, %eax		# registers advance past the transfer
+	movl pi_regs, %eax		# registers advance past the transfer
+	addl %ebx, %eax
 	movl %eax, pi_regs
-	movl pd_cart, %eax
-	movl %eax, pi_regs+4
+	addl %ebx, pi_regs+4
 	movl $MI_PI, %eax
 	call mi_raise
 	popl %edi

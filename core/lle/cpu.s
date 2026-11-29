@@ -33,17 +33,11 @@ pc:		.space 4		# next instruction to execute
 cop0_hi:	.space 32*4		# high words of the 64-bit registers
 npc:		.space 4		# the one after it
 cur_pc:		.space 4		# instruction executing now
-	.globl pc_hi, npc_hi, cur_hi
-pc_hi:		.space 4		# (the PC is 64-bit: high words)
-npc_hi:		.space 4
-cur_hi:		.space 4
 ds_cur:		.space 4		# it is in a branch delay slot
 ds_next:	.space 4		# the next one will be
 fcr31:		.space 4
 fcr0:		.space 4
 llbit:		.space 4
-	.globl exc_keep_ce
-exc_keep_ce:	.space 4
 c0_latch:	.space 8		# last value written to COP0 (unused regs read it)
 cyc_lo:		.space 4		# CPU cycles since power-on
 cyc_hi:		.space 4
@@ -78,25 +72,17 @@ ev_handler:
 
 # time_now() -> eax = ticks (cycles / 2), modulo 2^32
 	.globl time_now
-time_now:				# ticks: half the CPU clock, in the
-	movl cyc_lo, %eax		# phase a Count write set
+time_now:
+	movl cyc_lo, %eax
 	movl cyc_hi, %edx
-	addl count_ph, %eax
-	adcl $0, %edx
 	shrdl $1, %edx, %eax
 	ret
 
 # count_now() -> eax = COP0 Count
-# Count runs at half the CPU clock; a write to it restarts the half-cycle
-# phase (n64-systemtest "Timing: Half cycle calibration")
-	.globl count_now
 count_now:
 	call time_now
 	addl count_off, %eax
 	ret
-	.bss
-count_ph:	.space 4
-	.text
 
 # ev_schedule(eax=event, edx=ticks from now)
 	.globl ev_schedule
@@ -135,11 +121,9 @@ ev_recompute:
 2:	incl %ecx
 	cmpl $EV_N, %ecx
 	jb 1b
-	addl %edx, %edx			# ticks -> cycles, from the last tick edge
+	addl %edx, %edx			# ticks -> cycles, from the last even cycle
 	movl cyc_lo, %eax
-	addl count_ph, %eax
 	andl $~1, %eax
-	subl count_ph, %eax
 	addl %edx, %eax
 	movl %eax, ev_dead
 	popl %ebx
@@ -183,113 +167,19 @@ timer_fire:
 	orl $CAUSE_IP7, cop0+C0_CAUSE*4
 	jmp timer_resched
 
-# fetch_piped: the VR4300 fetches an instruction two stages before it
-# executes, so a store cannot change the instruction two slots after it
-# (n64-systemtest icache "Self-modifying code within basic block (cycle
-# accurate)").  Executing cur, the word at npc is fetched already; a latch
-# of two holds them.  Only KSEG0/KSEG1 fetches are made early (they cannot
-# fault); anything else, or a redirect, fetches at execute time.
-	.bss
-fl_a:	.space 8			# address, word (for pc)
-fl_b:	.space 8			# (for npc)
-fl_av:	.space 4
-fl_bv:	.space 4
-fl_am:	.space 4			# the early fetch missed the I-cache
-fl_bm:	.space 4
-fl_redo:	.space 4
-	.text
-	.globl fetch_flush_latch, fetch_stall
-fetch_flush_latch:
-	movl $0, fl_av
-	movl $0, fl_bv
-	movl $0, fl_redo
-	ret
-# fetch_stall: a data-side stall (CACHE, line fill or write-back) holds
-# the fetch of npc, which was made as this instruction started: it is made
-# again after the stall (an I-cache fill it did is undone).  The fetch for
-# pc, a stage further on, stands (n64-systemtest icache self-modifying
-# code tests, cycle accurate and not).
-fetch_stall:
-	cmpl $0, fl_bv
-	je 2f
-	movl $0, fl_bv
-	movl $1, fl_redo
-	cmpl $0, fl_bm
-	je 2f
-	movl fl_b, %eax
-	call fl_drop
-2:	ret
-fl_drop:				# invalidate the I-cache line of vaddr eax
-	shrl $5, %eax
-	andl $511, %eax
-	movl $0, ic_flags(,%eax,4)
-	ret
-fetch_piped:
-	cmpl $0, fl_av			# the latched word for cur?
-	je 1f
-	cmpl fl_a, %eax
-	jne 1f
-	cmpl $-1, %edx
-	jne 1f
-	movl fl_a+4, %eax
-	jmp 2f
-1:	call fetch
-2:	pushl %eax
-	movl fl_b, %eax			# shift: npc's latch becomes pc's
-	movl %eax, fl_a
-	movl fl_b+4, %eax
-	movl %eax, fl_a+4
-	movl fl_bv, %eax
-	movl %eax, fl_av
-	movl fl_bm, %eax
-	movl %eax, fl_am
-	movl $0, fl_bv
-	call fl_prefetch
-	popl %eax
-	ret
-fl_prefetch:				# fetch npc now, if it cannot fault
-	cmpl $-1, npc_hi
-	jne 3f				# (kernel mode, KSEG0/KSEG1)
-	movl cop0+C0_STATUS*4, %eax
-	testl $6, %eax			# EXL/ERL: kernel
-	jnz 4f
-	testl $0x18, %eax
-	jnz 3f
-4:
-	movl npc, %eax
-	cmpl $0x80000000, %eax
-	jb 3f
-	cmpl $0xC0000000, %eax
-	jae 3f
-	testl $3, %eax
-	jnz 3f
-	movl %eax, fl_b
-	movl $-1, %edx
-	movl $0, ic_missed
-	call fetch
-	movl %eax, fl_b+4
-	movl ic_missed, %eax
-	movl %eax, fl_bm
-	movl $1, fl_bv
-3:	ret
-
 # ------------------------------------------------------------------ step loop
 
 	.globl cpu_run
 cpu_run:
 	movl %esp, loop_esp
 	movl pc, %eax
-	cltd
-	movl %edx, pc_hi
 	addl $4, %eax
-	adcl $0, %edx
 	movl %eax, npc
-	movl %edx, npc_hi
 	movl $0, ds_next
 	movl $0x20000000, cop0+C0_ENTRYHI*4	# (anything; IPL3 leaves junk)
 	movl $0, cop0+C0_ENTRYHI*4
 	movl $31, cop0+C0_RANDOM*4
-	movl $0x00000A00, fcr0		# FPU implementation/revision
+	movl $0x00000B22, fcr0		# FPU implementation/revision
 	call timer_resched
 .Lstep:
 	movl $0, gpr			# r0 reads zero
@@ -306,136 +196,24 @@ cpu_run:
 	testl $0xFF00, %eax
 	jnz .Linterrupt
 .Lfetch:
+	movl pc, %eax
+	movl %eax, cur_pc
 	movl ds_next, %edx
 	movl %edx, ds_cur
 	movl $0, ds_next
-	movl pc_hi, %edx		# cur = pc, pc = npc, npc += 4 (64-bit)
-	movl %edx, cur_hi
-	movl pc, %eax
-	movl %eax, cur_pc
-	movl npc, %ecx
-	movl %ecx, pc
-	movl npc_hi, %edx
-	movl %edx, pc_hi
-	addl $4, %ecx
-	adcl $0, %edx
-	movl %ecx, npc
-	movl %edx, npc_hi
-	movl cur_hi, %edx
-	call fetch_piped		# edx:eax = cur -> instruction
+	movl npc, %edx
+	movl %edx, pc
+	addl $4, %edx
+	movl %edx, npc
+	call fetch			# eax = cur_pc -> ebx = instruction
 	movl %eax, %ebx
-	movl %eax, cur_insn
-	movl $1, %ecx			# one pipeline cycle per instruction
-	movl ld_dest, %edx		# load interlock: the previous load's
-	testl %edx, %edx		# rt against this instruction's raw rs
-	jz 2f				# and rt fields, used or not
-	movl $0, ld_dest		# (n64-systemtest "CPU register dependency")
-	movl %ebx, %eax			# COP1 moves: rs is a sub-opcode;
-	shrl $26, %eax			# LWC1/LDC1/SWC1/SDC1: rt is an FPR
-	movzbl il_fields(%eax), %eax
-	testl $1, %eax
-	jz 5f
-	pushl %eax
-	movl %ebx, %eax
-	shrl $21, %eax
-	andl $31, %eax
-	cmpl %edx, %eax
-	popl %eax
-	je 3f
-5:	testl $2, %eax
-	jz 2f
-	movl %ebx, %eax
-	shrl $16, %eax
-	andl $31, %eax
-	cmpl %edx, %eax
-	jne 2f
-3:	incl %ecx
-2:	movl fp_dest, %edx		# FPU result used by the next FPU
-	testl %edx, %edx		# operation (fs or ft): one cycle
-	jz 2f				# (n64-systemtest "COP1 register
-	movl $0, fp_dest		# dependency")
-	decl %edx
-	movl %ebx, %eax
-	andl $0xFE000000, %eax
-	cmpl $0x46000000, %eax		# COP1 with CO set
-	jne 2f
-	movl %ebx, %eax
-	shrl $11, %eax
-	andl $31, %eax
-	cmpl %edx, %eax
-	je 8f
-	movl %ebx, %eax
-	shrl $16, %eax
-	andl $31, %eax
-	cmpl %edx, %eax
-	jne 2f
-8:	incl %ecx
-2:	movl %ebx, %eax			# (D)MTC0 to Random, EntryLo0/1, 7 and
-	andl $0xFFC00000, %eax		# EntryHi takes two cycles
-	cmpl $0x40800000, %eax
-	je 6f
-	cmpl $0x40A00000, %eax
-	jne 7f
-6:	movl %ebx, %eax
-	shrl $11, %eax
-	andl $31, %eax
-	btl %eax, mtc0_slow
-	adcl $0, %ecx
-7:	cmpl $0, prev_load		# a data-cache CACHE right after a load
-	je 10f				# waits for the load's cache access: 5
-	movl $0, prev_load		# (n64-systemtest "CPU register
-	movl %ebx, %eax			# dependency", LD; CACHE)
-	andl $0xFC010000, %eax
-	cmpl $0xBC010000, %eax
-	jne 10f
-	addl $5, %ecx
-10:	addl %ecx, cyc_lo
+	addl $1, cyc_lo			# one pipeline cycle per instruction
 	adcl $0, cyc_hi
 	incl icount
 	movl %ebx, %eax
 	shrl $26, %eax
 	call *op_primary(,%eax,4)
-	cmpl $0, fl_redo		# a stall: fetch npc again
-	je 9f
-	movl $0, fl_redo
-	call fl_prefetch
-9:	movl cur_insn, %eax		# a load (or MFC0/DMFC0) delays its rt
-	movl %eax, %edx
-	shrl $26, %edx
-	cmpb $0, ld_prod(%edx)
-	je .Lstep
-	cmpl $0x10, %edx
-	jne 4f
-	testl $0x03C00000, %eax		# COP0: only MFC0 / DMFC0
-	jnz .Lstep
-4:	shrl $16, %eax
-	andl $31, %eax
-	movl %eax, ld_dest
-	cmpl $0x10, %edx		# (a memory load, for CACHE below)
-	je .Lstep
-	movl $1, prev_load
 	jmp .Lstep
-	.section .rodata
-il_fields:				# fields an interlock compares: 1 rs, 2 rt
-	.byte 3,3,3,3,3,3,3,3, 3,3,3,3,3,3,3,3
-	.byte 3,2,3,3,3,3,3,3, 3,3,3,3,3,3,3,3	# COP1: rt only
-	.byte 3,3,3,3,3,3,3,3, 3,3,3,3,3,3,3,3
-	.byte 3,1,3,3,3,1,3,3, 3,1,3,3,3,1,3,3	# LWC1 LDC1 SWC1 SDC1: rs only
-	.balign 4
-mtc0_slow:	.long 0x0000048E		# Random EntryLo0 EntryLo1 7 EntryHi
-ld_prod:				# primary opcodes that load into rt
-	.byte 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0
-	.byte 1,0,0,0,0,0,0,0, 0,0,1,1,0,0,0,0	# COP0 (MFC0), LDL, LDR
-	.byte 1,1,1,1,1,1,1,1, 0,0,0,0,0,0,0,0	# LB .. LWU
-	.byte 1,0,0,0,1,0,0,1, 0,0,0,0,0,0,0,0	# LL, LLD, LD
-	.text
-	.bss
-	.globl cur_insn, fp_dest
-cur_insn:	.space 4
-fp_dest:	.space 4		# fd + 1 of the last FPU operation
-prev_load:	.space 4
-ld_dest:	.space 4
-	.text
 
 .Levents:
 	call run_events
@@ -444,8 +222,6 @@ ld_dest:	.space 4
 .Linterrupt:				# taken before the instruction at pc
 	movl pc, %eax
 	movl %eax, cur_pc
-	movl pc_hi, %eax
-	movl %eax, cur_hi
 	movl ds_next, %eax
 	movl %eax, ds_cur
 	movl $EXC_INT, %eax
@@ -458,26 +234,14 @@ ld_dest:	.space 4
 	.globl exc_raise
 exc_raise:
 	movl loop_esp, %esp
-	call fetch_flush_latch
 	.ifdef DEBUG
 	call exc_log
 	.endif
-	movl $4, %ecx			# entry cost: 3 cycles from decode (BREAK,
-	cmpl $EXC_SYS, %eax		# SYSCALL, RI, CpU), 4 from execute
-	jb 6f				# (n64-systemtest "Timing: Exceptions")
-	cmpl $EXC_CPU, %eax
-	ja 6f
-	movl $3, %ecx
-6:	addl %ecx, cyc_lo
-	adcl $0, cyc_hi
 	movl cop0+C0_CAUSE*4, %ecx
 	cmpl $EXC_CPU, %eax		# CE is only meaningful (kept) for CpU
-	je 5f				# (and for exc_ri_ce)
-	cmpl $0, exc_keep_ce
-	jne 5f
+	je 5f
 	andl $~0x30000000, %ecx
-5:	movl $0, exc_keep_ce
-	shll $2, %eax
+5:	shll $2, %eax
 	andl $~(0x7C | CAUSE_BD), %ecx
 	orl %eax, %ecx
 	movl $0x180, %edx		# general vector offset
@@ -489,15 +253,14 @@ exc_raise:
 	decl %eax
 	shll $7, %eax
 	movl %eax, %edx
-1:	movl cur_pc, %eax		# EPC: the instruction, or its branch
-	movl cur_hi, %ebx
+1:	movl cur_pc, %eax
 	cmpl $0, ds_cur
 	je 3f
 	subl $4, %eax
-	sbbl $0, %ebx
 	orl $CAUSE_BD, %ecx
 3:	movl %eax, cop0+C0_EPC*4
-	movl %ebx, cop0_hi+C0_EPC*4
+	sarl $31, %eax
+	movl %eax, cop0_hi+C0_EPC*4
 	orl $ST_EXL, cop0+C0_STATUS*4
 2:	movl %ecx, cop0+C0_CAUSE*4
 	movl $0, tlb_refill
@@ -505,12 +268,10 @@ exc_raise:
 	testl $ST_BEV, cop0+C0_STATUS*4
 	jz 4f
 	movl $0xBFC00200, %eax
-4:	addl %edx, %eax			# (vectors are sign-extended KSEG0/1)
+4:	addl %edx, %eax
 	movl %eax, pc
-	movl $-1, pc_hi
 	addl $4, %eax
 	movl %eax, npc
-	movl $-1, npc_hi
 	movl $0, ds_next
 	call fetch_flush
 	jmp .Lstep
@@ -527,8 +288,6 @@ cpu_exception:
 	jz 1f
 	addl $4, %edx
 1:	movl %edx, cur_pc
-	sarl $31, %edx
-	movl %edx, cur_hi
 	jmp exc_raise
 
 # exc_cpu(eax=coprocessor) -- Coprocessor Unusable
@@ -540,18 +299,6 @@ exc_cpu:
 	orl %eax, %edx
 	movl %edx, cop0+C0_CAUSE*4
 	movl $EXC_CPU, %eax
-	jmp exc_raise
-
-# exc_ri_ce(eax = coprocessor) -- Reserved Instruction with Cause.CE set
-	.globl exc_ri_ce
-exc_ri_ce:
-	shll $28, %eax
-	movl cop0+C0_CAUSE*4, %edx
-	andl $~0x30000000, %edx
-	orl %eax, %edx
-	movl %edx, cop0+C0_CAUSE*4
-	movl $1, exc_keep_ce
-	movl $EXC_RI, %eax
 	jmp exc_raise
 
 	.globl exc_ri
@@ -568,57 +315,44 @@ exc_ri:
 fe_vpage:	.space 4		# vaddr >> 12 of the kept page, or -1
 fe_delta:	.space 4		# physical - virtual for that page
 fe_cached:	.space 4
-fe_re:		.space 4		# Reverse Endian fetch
-fe_vhi:		.space 4		# high word of the kept page's address
 	.text
 	.globl fetch_flush
 fetch_flush:
 	movl $-1, fe_vpage
 	ret
-fetch:					# (edx:eax = virtual address)
+fetch:
 	testb $3, %al
 	jnz 9f
-	movl %eax, %ecx
-	shrl $12, %ecx
-	cmpl fe_vpage, %ecx
-	jne 8f
-	cmpl fe_vhi, %edx
+	movl %eax, %edx
+	shrl $12, %edx
+	cmpl fe_vpage, %edx
 	je 1f
-8:	pushl %eax			# translate the page
-	movl %edx, fe_vhi
-	movl %ecx, fe_vpage
+	pushl %eax			# translate the page
+	movl %eax, %edx
+	sarl $31, %edx			# sign-extended 32-bit PC
 	movl $ACC_FETCH, %ecx
-	movl $-1, fe_vpage		# (in case xlat faults)
 	call xlat
-	popl %edx			# vaddr low
+	popl %edx			# vaddr
 	movl %eax, %ecx
 	subl %edx, %ecx
 	movl %ecx, fe_delta
 	movl xa_cached, %ecx
 	movl %ecx, fe_cached
-	pushl %edx
-	call re_on
-	setnz %cl
-	movzbl %cl, %ecx
-	movl %ecx, fe_re
-	popl %eax
-	movl %eax, %ecx
-	shrl $12, %ecx
-	movl %ecx, fe_vpage
+	movl %edx, %eax
+	shrl $12, %edx
+	movl %edx, fe_vpage
 1:	movl %eax, %edx
 	addl fe_delta, %edx		# physical
-	cmpl $0, fe_re			# Reverse Endian: words of a doubleword
-	je 3f				# swap places
-	xorl $4, %eax
-	xorl $4, %edx
-3:	cmpl $0, fe_cached
+	cmpl $0, fe_cached
 	je 2f
 	jmp ic_fetch			# (eax = vaddr, edx = paddr)
 2:	pushl %edx
 	call uc_charge
 	popl %eax
 	jmp rd32
-9:	movl $ACC_FETCH, %ecx		# misaligned PC: AdEL, EPC = the PC
+9:	movl %eax, %edx			# misaligned PC: AdEL, EPC = the PC
+	sarl $31, %edx
+	movl $ACC_FETCH, %ecx
 	jmp addr_error
 
 # ------------------------------------------------------------------ dispatch
@@ -686,7 +420,7 @@ need64:
 	.balign 4
 # write masks (low word, high word) and kind: 0 plain, 1 64-bit register
 c0_wmask:
-	.long 0x8000003F	# 0 Index (P writable too)
+	.long 0x0000003F	# 0 Index (P is read-only)
 	.long 0			# 1 Random
 	.long 0x3FFFFFFF	# 2 EntryLo0
 	.long 0x3FFFFFFF	# 3 EntryLo1
@@ -710,7 +444,7 @@ c0_wmask:
 	.long 0, 0, 0, 0, 0
 	.long 0x000000FF	# 26 ParityError
 	.long 0			# 27 CacheErr
-	.long 0xFFFFFFFF	# 28 TagLo
+	.long 0x0FFFFFC0	# 28 TagLo
 	.long 0			# 29 TagHi
 	.long 0xFFFFFFFF	# 30 ErrorEPC
 	.long 0
@@ -740,8 +474,6 @@ c0_read:
 	je 1f
 	cmpl $C0_COUNT, %eax
 	je 2f
-	cmpl $C0_TAGHI, %eax
-	je 8f
 	movl cop0_hi(,%eax,4), %edx
 	movl cop0(,%eax,4), %eax
 	ret
@@ -754,9 +486,6 @@ c0_read:
 7:	movl c0_latch, %eax
 	movl c0_latch+4, %edx
 	ret
-8:	xorl %eax, %eax			# TagHi: always 0
-	xorl %edx, %edx
-	ret
 
 # random_now() -> eax: Random counts down once per instruction from 31 to
 # Wired, then wraps to 31 (Wired > 31: it counts down over 0..63 instead)
@@ -767,16 +496,23 @@ random_now:
 	subl rnd_base, %eax
 	movl cop0+C0_WIRED*4, %ebx
 	movl $32, %ecx
-	subl %ebx, %ecx			# period 32 - Wired
+	subl %ebx, %ecx			# period
 	jg 1f
-	addl $64, %ecx			# Wired > 31: 31..0, 63..Wired: 96 - Wired
-1:	xorl %edx, %edx
+	movl $64, %ecx			# Wired beyond 31
+	xorl %edx, %edx
 	divl %ecx
 	movl $31, %eax
 	subl %edx, %eax
 	andl $63, %eax
 	popl %ebx
 	ret
+1:	xorl %edx, %edx
+	divl %ecx
+	movl $31, %eax
+	subl %edx, %eax
+	popl %ebx
+	ret
+
 # c0_write(eax=register, edx:ecx = value (high:low))
 	.globl c0_write
 c0_write:
@@ -813,9 +549,6 @@ c0_write:
 	call fetch_flush
 	jmp fpu_mode			# FR may have changed (fpu.s)
 .Lw_count:
-	movl cyc_lo, %eax
-	andl $1, %eax
-	movl %eax, count_ph
 	pushl %ecx
 	call time_now
 	popl %ecx
@@ -829,9 +562,9 @@ c0_write:
 .Lw_wired:
 	andl $63, %ecx
 	movl %ecx, cop0+C0_WIRED*4
-	movl icount, %eax		# Random restarts at 31 once the write
-	addl $2, %eax			# lands, two pipeline stages later
-	movl %eax, rnd_base		# (n64-systemtest "Random (decrement)")
+	movl icount, %eax		# Random restarts at 31
+	incl %eax			# (it moves on with this instruction)
+	movl %eax, rnd_base
 	ret
 
 # COP0 instructions.  In user/supervisor mode they need Status.CU0.
@@ -853,14 +586,7 @@ op_cop0:
 	je .Lmtc0
 	cmpl $5, %eax
 	je .Ldmtc0
-	cmpl $2, %eax			# CFC0, CTC0, BC0: no effect on the VR4300
-	je 9f
-	cmpl $6, %eax
-	je 9f
-	cmpl $8, %eax
-	je 9f
 	jmp exc_ri
-9:	ret
 .Lmfc0:
 	F_RD %eax
 	call c0_read
@@ -874,10 +600,11 @@ op_cop0:
 	F_RT %ecx
 	SETG %ecx
 	ret
-.Lmtc0:					# MTC0 transfers all 64 bits of rt too
+.Lmtc0:					# 32-bit write: sign-extended
 	F_RT %eax
 	movl gpr(,%eax,8), %ecx
-	movl gpr+4(,%eax,8), %edx
+	movl %ecx, %edx
+	sarl $31, %edx
 	F_RD %eax
 	jmp c0_write
 .Ldmtc0:
@@ -900,8 +627,6 @@ op_cop0:
 	je tlb_p
 	cmpl $0x18, %eax
 	je .Leret
-	cmpl $0x10, %eax		# (0x10 is Reserved; others are no-ops)
-	je exc_ri
 	cmpl $0x20, %eax		# emux (emulator extensions): hardware
 	je emux_detect			# treats undefined functions as NOPs
 	cmpl $0x25, %eax
@@ -910,27 +635,19 @@ op_cop0:
 	je emux_ioctl
 	ret
 
-.Leret:					# ERET: no delay slot; it refills the
-	call fetch_flush_latch
-	addl $2, cyc_lo			# pipeline: two more cycles (n64-systemtest
-	adcl $0, cyc_hi			# "Timing: Exceptions" round trips)
+.Leret:					# ERET: no delay slot
 	movl cop0+C0_STATUS*4, %eax
 	testl $ST_ERL, %eax
 	jz 1f
 	andl $~ST_ERL, %eax
 	movl cop0+C0_ERROREPC*4, %edx
-	movl cop0_hi+C0_ERROREPC*4, %ecx
 	jmp 2f
 1:	andl $~ST_EXL, %eax
 	movl cop0+C0_EPC*4, %edx
-	movl cop0_hi+C0_EPC*4, %ecx
 2:	movl %eax, cop0+C0_STATUS*4
 	movl %edx, pc
-	movl %ecx, pc_hi
 	addl $4, %edx
-	adcl $0, %ecx
 	movl %edx, npc
-	movl %ecx, npc_hi
 	movl $0, ds_next
 	movl $0, llbit
 	jmp fetch_flush
@@ -1002,7 +719,7 @@ xlog_buf:	.space 4096
 
 # exc_log -- the first exceptions, for debugging (preserves eax)
 exc_log:
-	cmpl $200000, exc_logged
+	cmpl $64, exc_logged
 	jae 9f
 	cmpl $EXC_INT, %eax
 	je 9f
@@ -1011,10 +728,6 @@ exc_log:
 	DHEX %eax
 	DMSG " at "
 	DHEX cur_pc
-	DMSG " insn "
-	DHEX %ebx
-	DMSG " ds "
-	DHEX ds_cur
 	DNL
 9:	ret
 	.bss

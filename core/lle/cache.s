@@ -30,8 +30,6 @@ ic_data:	.space IC_LINES*32	# words in guest order, native endianness
 dc_tag:		.space DC_LINES*4
 dc_flags:	.space DC_LINES*4
 dc_data:	.space DC_LINES*16
-	.globl ic_missed, ic_flags
-ic_missed:	.space 4		# set by an I-cache miss
 	.text
 
 	.macro CHARGE n
@@ -54,8 +52,7 @@ ic_fetch:
 	jz 1f
 	cmpl %ecx, ic_tag(,%esi,4)
 	je 2f
-1:	movl $1, ic_missed		# miss: fill the line
-	pushl %eax
+1:	pushl %eax			# miss: fill the line
 	pushl %edx
 	movl %esi, %eax
 	call ic_fill
@@ -111,10 +108,7 @@ dc_line:
 	cmpl %ecx, dc_tag(,%esi,4)
 	je 9f
 	call dc_writeback		# victim
-1:	pushl %eax			# a line fill (and any write-back) stalls
-	call fetch_stall		# the pipeline
-	popl %eax
-	pushl %edx			# fill
+1:	pushl %edx			# fill
 	pushl %edi
 	pushl %ebx
 	movl %ecx, dc_tag(,%esi,4)
@@ -133,10 +127,7 @@ dc_line:
 	addl $4, %edi
 	decl %ebx
 	jnz 2b
-	call wb_drain
 	CHARGE DC_MISS
-	call rdram_refresh
-
 	popl %ebx
 	popl %edi
 	popl %edx
@@ -153,7 +144,8 @@ dc_writeback:
 	pushl %ecx
 	pushl %edi
 	pushl %ebx
-	movl dc_tag(,%esi,4), %edx	# (dirty stays set: hardware keeps it)
+	andl $~2, dc_flags(,%esi,4)
+	movl dc_tag(,%esi,4), %edx
 	shll $12, %edx
 	movl %esi, %eax			# + index bits 11:4 of the line
 	shll $4, %eax
@@ -214,135 +206,8 @@ dc_wr32:
 	ret
 
 	.globl uc_charge
-uc_charge:				# an uncached read (eax = physical): it
-	pushl %eax			# waits for the write buffer, then the bus;
-	call wb_drain			# 3 more cycles in the RDRAM bank the VI
-	popl %eax			# is scanning (n64-systemtest "Load from
-	CHARGE UC_WORD			# uncached (with VI enabled)")
-	testl $3, vi_regs
-	jz 1f
-	pushl %eax
-	xorl vi_regs+4, %eax
-	testl $0x00F00000, %eax
-	popl %eax
-	jnz 1f
-	CHARGE 3
-1:	ret
-
-# rdram_refresh: RDRAM refresh now and then holds up a line fill
-# (n64-systemtest "Load Miss": median 41 cycles, mean 42.5 NTSC / 44.05
-# PAL): a quarter of the fills wait 6 cycles (NTSC), a third 9 (PAL),
-# chosen pseudo-randomly so deterministic loops cannot alias it.
-	.bss
-ref_x:	.space 4
-	.text
-rdram_refresh:
-	pushl %edx
-	movl ref_x, %eax
-	imull $1103515245, %eax
-	addl $12345, %eax
-	movl %eax, ref_x
-	shrl $16, %eax
-	andl $0xFFFF, %eax
-	cmpl $0, tv_type
-	je 2f
-	cmpl $0x4000, %eax		# 1/4
-	jae 9f
-	CHARGE 6
-	jmp 9f
-2:	cmpl $0x5555, %eax		# 1/3
-	jae 9f
-	CHARGE 9
-9:	popl %edx
-	ret
-
-# The uncached write buffer (n64-systemtest "4 element write-buffer"):
-# up to four stores retire at once and drain one after another, UC_WORD
-# cycles a word; a fifth waits for the oldest; reads drain it first.
-	.bss
-wb_t:	.space 16			# finish cycles (ring)
-wb_head:	.space 4
-wb_n:	.space 4
-	.globl wb_merge
-wb_merge:	.space 4
-	.text
-wb_purge:				# drop finished entries
-1:	cmpl $0, wb_n
-	je 2f
-	movl wb_head, %ecx
-	movl wb_t(,%ecx,4), %eax
-	subl cyc_lo, %eax
-	jg 2f
-	incl %ecx
-	andl $3, %ecx
-	movl %ecx, wb_head
-	decl wb_n
-	jmp 1b
-2:	ret
-	.globl wb_push, wb_drain
-wb_push:				# a store of one word
-	pushl %ecx
-	pushl %edx
-	cmpl $0, wb_merge		# the second word of a doubleword store
-	je 3f				# lengthens the same entry
-	movl $0, wb_merge
-	cmpl $0, wb_n
-	je 3f
-	movl wb_head, %ecx
-	addl wb_n, %ecx
-	decl %ecx
-	andl $3, %ecx
-	addl $8, wb_t(,%ecx,4)		# (a doubleword is one bus transfer:
-					# 40 cycles; four drain within
-					# n64-systemtest's 70-loop gap)
-	popl %edx
-	popl %ecx
-	ret
-3:	call wb_purge
-	cmpl $4, wb_n
-	jb 1f
-	movl wb_head, %ecx		# full: wait for the oldest
-	movl wb_t(,%ecx,4), %eax
-	subl cyc_lo, %eax
-	addl %eax, cyc_lo
-	adcl $0, cyc_hi
-	call wb_purge
-1:	movl cyc_lo, %edx		# start = max(now, last finish)
-	cmpl $0, wb_n
-	je 2f
-	movl wb_head, %ecx
-	addl wb_n, %ecx
-	decl %ecx
-	andl $3, %ecx
-	movl wb_t(,%ecx,4), %eax
-	movl %eax, %ecx
-	subl %edx, %ecx
-	jle 2f
-	movl %eax, %edx
-2:	addl $UC_WORD, %edx
-	movl wb_head, %ecx
-	addl wb_n, %ecx
-	andl $3, %ecx
-	movl %edx, wb_t(,%ecx,4)
-	incl wb_n
-	popl %edx
-	popl %ecx
-	ret
-wb_drain:
-	pushl %ecx
-	cmpl $0, wb_n
-	je 1f
-	movl wb_head, %ecx
-	addl wb_n, %ecx
-	decl %ecx
-	andl $3, %ecx
-	movl wb_t(,%ecx,4), %eax
-	movl $0, wb_n
-	subl cyc_lo, %eax
-	jle 1f
-	addl %eax, cyc_lo
-	adcl $0, cyc_hi
-1:	popl %ecx
+uc_charge:				# an uncached word access
+	CHARGE UC_WORD
 	ret
 
 # ------------------------------------------------------------------ CACHE
@@ -351,9 +216,6 @@ wb_drain:
 # index operations that were not translated)
 	.globl cache_op
 cache_op:
-	pushl %eax			# a CACHE operation stalls the pipeline
-	call fetch_stall
-	popl %eax
 	pushl %esi
 	pushl %edi
 	movl %edx, %esi			# vaddr
@@ -377,11 +239,8 @@ cache_op:
 	cmpl $6, %eax
 	je .Li_hwb			# Hit Write Back
 	jmp .Lc_done
-.Li_inv:				# also takes the address's physical tag
+.Li_inv:
 	andl $~1, ic_flags(,%edx,4)
-	movl %edi, %eax
-	shrl $12, %eax
-	movl %eax, ic_tag(,%edx,4)
 	jmp .Lc_done
 .Li_ltag:
 	movl ic_tag(,%edx,4), %eax
@@ -468,14 +327,9 @@ i_hit:	testl $1, ic_flags(,%edx,4)
 	cmpl $6, %eax
 	je .Ld_hwb
 	jmp .Lc_done
-.Ld_wbinv:				# invalidations clear valid only; the
-	testl $1, dc_flags(,%esi,4)	# dirty bit survives; a valid line
-	jz .Lc_done			# takes the address's physical tag
+.Ld_wbinv:
 	call dc_writeback
-	andl $~1, dc_flags(,%esi,4)
-	movl %edi, %eax
-	shrl $12, %eax
-	movl %eax, dc_tag(,%esi,4)
+	andl $~3, dc_flags(,%esi,4)
 	jmp .Lc_done
 .Ld_ltag:
 	movl dc_tag(,%esi,4), %eax
@@ -493,40 +347,38 @@ i_hit:	testl $1, ic_flags(,%edx,4)
 	shrl $8, %ecx
 	andl $0x000FFFFF, %ecx
 	movl %ecx, dc_tag(,%esi,4)
-	testl $0x80, %eax		# PState 1x: valid (Clean and Dirty act
-	jnz 3f				# alike; the dirty bit is unchanged)
-	andl $~1, dc_flags(,%esi,4)	# 0x: invalid
+	shrl $6, %eax
+	andl $3, %eax
+	cmpl $3, %eax
+	sete %al
+	movzbl %al, %eax
+	movl %eax, dc_flags(,%esi,4)
 	jmp .Lc_done
-3:	orl $1, dc_flags(,%esi,4)
-	jmp .Lc_done
-.Ld_cde:				# Create Dirty Exclusive, as measured: a
-	movl dc_tag(,%esi,4), %eax	# line already holding paddr is left
-	movl %edi, %ecx			# alone; otherwise a dirty victim is
-	shrl $12, %ecx			# written back and the line takes paddr,
-	cmpl %ecx, %eax			# valid but (sic) not dirty
-	jne 1f
-	testl $1, dc_flags(,%esi,4)
-	jnz .Lc_done
-1:	call dc_writeback
-	movl %ecx, dc_tag(,%esi,4)
-	movl $1, dc_flags(,%esi,4)
+.Ld_cde:				# the line becomes paddr's, valid and dirty
+	movl dc_tag(,%esi,4), %eax	# (a different dirty line is written
+	movl %edi, %ecx			#  back first)
+	shrl $12, %ecx
+	cmpl %ecx, %eax
+	je 1f
+	call dc_writeback
+1:	movl %ecx, dc_tag(,%esi,4)
+	movl $3, dc_flags(,%esi,4)
 	jmp .Lc_done
 .Ld_hinv:
 	call d_hit
 	jne .Lc_done
-	andl $~1, dc_flags(,%esi,4)
+	andl $~3, dc_flags(,%esi,4)
 	jmp .Lc_done
 .Ld_hwbinv:
 	call d_hit
 	jne .Lc_done
 	call dc_writeback
-	andl $~1, dc_flags(,%esi,4)
+	andl $~3, dc_flags(,%esi,4)
 	jmp .Lc_done
-.Ld_hwb:				# Hit Write Back leaves the line clean
+.Ld_hwb:
 	call d_hit
 	jne .Lc_done
 	call dc_writeback
-	andl $~2, dc_flags(,%esi,4)
 	jmp .Lc_done
 d_hit:	testl $1, dc_flags(,%esi,4)
 	jz 1f

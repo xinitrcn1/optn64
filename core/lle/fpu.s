@@ -87,8 +87,8 @@ op_cop1:
 	jmp *c1_rs(,%eax,4)
 	.section .rodata
 	.balign 4
-c1_rs:	.long c_mfc1, c_dmfc1, c_cfc1, c1_unimp, c_mtc1, c_dmtc1, c_ctc1, c1_unimp
-	.long c_bc1, c1_unimp, c1_unimp, c1_unimp, c1_unimp, c1_unimp, c1_unimp, c1_unimp
+c1_rs:	.long c_mfc1, c_dmfc1, c_cfc1, exc_ri, c_mtc1, c_dmtc1, c_ctc1, exc_ri
+	.long c_bc1, exc_ri, exc_ri, exc_ri, exc_ri, exc_ri, exc_ri, exc_ri
 	.text
 
 c_mfc1:	FIELD_FS %eax
@@ -147,35 +147,8 @@ c_ctc1:	FIELD_FS %eax
 	orl $F_E, %edx
 	andl %edx, %eax
 	testl $0x3F, %eax
-	jnz 1f
+	jnz exc_fpe
 9:	ret
-1:	# The trap is taken with the next instruction already decoded: Cause.CE
-	# is its coprocessor if it is a COPz instruction, else 0 (n64-systemtest
-	# "Fire exception through CTC1 (followed by MFC1/MFC2)").
-	xorl %ecx, %ecx
-	movl pc, %eax
-	cmpl $-1, pc_hi
-	jne 2f
-	cmpl $0x80000000, %eax
-	jb 2f
-	cmpl $0xC0000000, %eax
-	jae 2f
-	andl $0x1FFFFFFC, %eax
-	call rd32
-	shrl $26, %eax
-	movl %eax, %edx
-	andl $0x3C, %edx
-	cmpl $0x10, %edx
-	jne 2f
-	andl $3, %eax
-	shll $28, %eax
-	movl %eax, %ecx
-2:	movl cop0+C0_CAUSE*4, %edx
-	andl $~0x30000000, %edx
-	orl %ecx, %edx
-	movl %edx, cop0+C0_CAUSE*4
-	movl $1, exc_keep_ce
-	jmp exc_fpe
 
 # fpu_rm -- x87 control word from FCSR.RM (nearest, zero, +inf, -inf)
 fpu_rm:	movl fcr31, %eax
@@ -193,9 +166,7 @@ exc_fpe:
 	movl $EXC_FPE, %eax
 	jmp exc_raise
 
-c_bc1:	testl $0x001C0000, %ebx		# rt beyond nd/tf: Unimplemented
-	jnz c1_unimp
-	movl fcr31, %eax		# condition C (bit 23)
+c_bc1:	movl fcr31, %eax		# condition C (bit 23)
 	shrl $23, %eax
 	andl $1, %eax
 	testl $0x10000, %ebx		# tf
@@ -212,567 +183,201 @@ c_bc1:	testl $0x001C0000, %ebx		# rt beyond nd/tf: Unimplemented
 	jmp branch_skip
 
 # ------------------------------------------------------------------ arithmetic
-#
-# VR4300 rules (n64-systemtest / nemu64-test tests/cop1, measured):
-# - a subnormal operand, or a NaN whose top fraction bit is clear (the
-#   VR4300 does not support those "signalling" NaNs), is Unimplemented (E);
-# - a NaN with the top fraction bit set gives Invalid (V) and the default
-#   NaN 0x7FBFFFFF / 0x7FF7FFFF_FFFFFFFF;
-# - a tiny result is Unimplemented unless FS is set; with FS it flushes to
-#   zero or the smallest normal (by rounding direction) and sets U and I,
-#   but is Unimplemented again if U or I is enabled;
-# - E always traps and is then the only cause; enabled causes trap; else
-#   Flags accumulate.  Traps leave fd unchanged.
-# - single results (and words) zero the upper half of the register.
 
-	.bss
-	.balign 8
-fa:	.space 8			# operand fs (raw bits)
-fb:	.space 8			# operand ft
-fmt:	.space 4			# 0 S, 1 D, 2 W, 3 L
-rfmt:	.space 4			# result format
-	.text
-
+# fp_arith: rs = format (16 S, 17 D, 20 W, 21 L), funct = operation
 fp_arith:
-	movl $0, fc_extra
 	call fpu_rm
 	movl $0, f_cause
-	F_RS %edx
-	subl $16, %edx
-	cmpl $5, %edx
-	ja f_unimp			# reserved formats
-	movl fmt_of(,%edx,4), %eax
-	cmpl $-1, %eax
-	je f_unimp
-	movl %eax, fmt
-	movl %eax, rfmt
-	call fp_cost
-	movl %ebx, %eax			# its fd (not for compares)
-	andl $0x30, %eax
-	cmpl $0x30, %eax
-	je 1f
-	movl %ebx, %eax
-	shrl $6, %eax
-	andl $31, %eax
-	incl %eax
-	movl %eax, fp_dest
-1:
 	movl %ebx, %eax
 	andl $63, %eax
-	cmpl $2, fmt
-	jae fa_int
-	jmp *fa_tab(,%eax,4)
+	F_RS %edx
+	cmpl $16, %edx
+	je fa_s
+	cmpl $17, %edx
+	je fa_d
+	cmpl $20, %edx
+	je fa_w
+	cmpl $21, %edx
+	je fa_l
+	jmp exc_ri
+
 	.section .rodata
 	.balign 4
-fmt_of:	.long 0, 1, -1, -1, 2, 3
 fa_tab:	.long f_add, f_sub, f_mul, f_div, f_sqrt, f_abs, f_mov, f_neg	# 0
 	.long f_roundl, f_truncl, f_ceill, f_floorl, f_roundw, f_truncw, f_ceilw, f_floorw # 8
-	.rept 16
-	.long f_unimp
-	.endr
+	.long f_unimp, f_unimp, f_unimp, f_unimp, f_unimp, f_unimp, f_unimp, f_unimp # 16
+	.long f_unimp, f_unimp, f_unimp, f_unimp, f_unimp, f_unimp, f_unimp, f_unimp # 24
 	.long f_cvts, f_cvtd, f_unimp, f_unimp, f_cvtw, f_cvtl, f_unimp, f_unimp # 32
-	.rept 8
-	.long f_unimp
-	.endr
+	.long f_unimp, f_unimp, f_unimp, f_unimp, f_unimp, f_unimp, f_unimp, f_unimp # 40
 	.rept 16
 	.long f_cmp
 	.endr
 	.text
-fa_int:	cmpl $32, %eax			# W/L sources: only CVT.S / CVT.D
+
+	.bss
+fmt:	.space 4			# 0 S, 1 D, 2 W, 3 L
+	.text
+fa_s:	movl $0, fmt
+	jmp *fa_tab(,%eax,4)
+fa_d:	movl $1, fmt
+	jmp *fa_tab(,%eax,4)
+fa_w:	movl $2, fmt			# only CVT.S/CVT.D take W/L sources
+	jmp fa_int
+fa_l:	movl $3, fmt
+fa_int:	cmpl $32, %eax
 	je f_cvts
 	cmpl $33, %eax
 	je f_cvtd
 	jmp f_unimp
 
-# fp_cost: the FPU blocks the pipeline for the operation's latency, which
-# depends on the operands (n64-systemtest "Timing: COP1 instruction"):
-# ADD/SUB 3, MUL.S 5 / MUL.D 8, DIV and SQRT .S 29 / .D 58, conversions to
-# integers 5, from integers 5; a zero, infinite or NaN operand (and for MUL
-# an operand with a zero fraction, for SQRT a negative one, for CVT from an
-# integer a zero) shortens it to 2.  MOV/ABS/NEG/C/CVT.D.S take 1.
-	.bss
-fc_sf:	.space 4			# fs: special
-fc_zf:	.space 4			# fs: zero fraction
-fc_ng:	.space 4			# fs: negative
-fc_st:	.space 4			# ft: special
-fc_zt:	.space 4
-fc_extra:	.space 4		# extra cycles charged for this operation
-fc_bad:		.space 4		# an input is subnormal or NaN
-fc_exp:		.space 4		# fs unbiased exponent
-	.text
-fc_class:				# edx:eax raw, fmt -> ecx: 1 special, 2 zero
-	cmpl $1, fmt			# fraction (S/D); ints: 1 when zero
-	je 2f
-	ja 4f
-	movl %eax, %edx			# S
-	andl $0x7F800000, %edx
-	andl $0x007FFFFF, %eax
-	xorl %ecx, %ecx
-	testl %eax, %eax
-	jnz 1f
-	orl $2, %ecx
-	testl %edx, %edx
-	jz 6f
-1:	cmpl $0x7F800000, %edx
-	je 6f
-	ret
-2:	movl %edx, %ecx			# D
-	andl $0x7FF00000, %ecx
-	andl $0x000FFFFF, %edx
-	orl %eax, %edx			# edx = fraction != 0
-	pushl %ecx
-	xorl %ecx, %ecx
-	testl %edx, %edx
-	jnz 3f
-	orl $2, %ecx
-	cmpl $0, (%esp)
-	je 5f
-3:	cmpl $0x7FF00000, (%esp)
-	je 5f
-	addl $4, %esp
-	ret
-5:	addl $4, %esp
-6:	orl $1, %ecx
-	ret
-4:	xorl %ecx, %ecx			# W / L: zero
-	cmpl $2, fmt
-	jne 7f
-	xorl %edx, %edx
-7:	orl %edx, %eax
-	jnz 8f
-	movl $1, %ecx
-8:	ret
-fc_bad_exp:				# edx:eax raw (S/D) -> ecx = exponent;
-	cmpl $1, fmt			# fc_bad |= subnormal or NaN
-	je 2f
-	movl %eax, %ecx
-	shrl $23, %ecx
-	andl $0xFF, %ecx
-	andl $0x007FFFFF, %eax
-	cmpl $0xFF, %ecx
-	je 4f
-	testl %ecx, %ecx
-	jnz 5f
-	jmp 3f
-2:	movl %edx, %ecx
-	shrl $20, %ecx
-	andl $0x7FF, %ecx
-	andl $0x000FFFFF, %edx
-	orl %edx, %eax
-	cmpl $0x7FF, %ecx
-	je 4f
-	testl %ecx, %ecx
-	jnz 6f
-3:	testl %eax, %eax		# exponent 0: subnormal unless zero
-	jz 7f
-	movl $1, fc_bad
-	jmp 7f
-4:	testl %eax, %eax		# max exponent: NaN unless infinite
-	jz 8f
-	movl $1, fc_bad
-8:	movl $1024, %ecx
-	ret
-5:	subl $127, %ecx
-	ret
-6:	subl $1023, %ecx
-	ret
-7:	movl $-1024, %ecx
-	ret
-fc_load:				# eax = register field -> edx:eax raw
-	testl $ST_FR, cop0+C0_STATUS*4
-	jnz 1f
-	andl $~1, %eax
-1:	movl fpr+4(,%eax,8), %edx
-	movl fpr(,%eax,8), %eax
-	ret
-fp_cost:
-	pushl %esi
-	movl $0, fc_bad
-	movl $0, fc_exp
-	cmpl $2, fmt
-	jae 9f
-	FIELD_FS %eax
-	call fc_load
-	call fc_bad_exp
-	movl %ecx, fc_exp
-	FIELD_FT %eax
-	call fc_load
-	call fc_bad_exp
-9:
-	FIELD_FS %eax
-	call fc_load
-	movl %edx, fc_ng
-	call fc_class
-	movl %ecx, %eax
-	andl $1, %eax
-	movl %eax, fc_sf
-	shrl $1, %ecx
-	movl %ecx, fc_zf
-	FIELD_FT %eax
-	call fc_load
-	call fc_class
-	movl %ecx, %eax
-	andl $1, %eax
-	movl %eax, fc_st
-	shrl $1, %ecx
-	movl %ecx, fc_zt
-	cmpl $0, fmt			# S: the sign is bit 31 of the low word
-	jne 1f
-	FIELD_FS %eax
-	call fc_load
-	movl %eax, fc_ng
-1:	movl %ebx, %eax
-	andl $63, %eax
-	xorl %esi, %esi			# esi = extra cycles
-	cmpl $2, fmt			# W/L formats other than CVT.S/CVT.D are
-	jb 2f				# unimplemented: one cycle for the real
-	cmpl $32, %eax			# operations (0..15, CVT.W, CVT.L), none
-	je 2f				# for reserved functions
-	cmpl $33, %eax
-	je 2f
-	cmpl $16, %eax
-	jb 3f
-	cmpl $36, %eax
-	je 3f
-	cmpl $37, %eax
-	jne .Lfc_done
-3:	movl $1, %esi
-	jmp .Lfc_done
-2:
-	movl fc_sf, %edx
-	orl fc_st, %edx			# edx = either operand special
-	cmpl $1, %eax
-	jbe .Lfc_add
-	cmpl $2, %eax
-	je .Lfc_mul
-	cmpl $3, %eax
-	je .Lfc_div
-	cmpl $4, %eax
-	je .Lfc_sqrt
-	cmpl $8, %eax
-	jb .Lfc_done
-	cmpl $16, %eax
-	jb .Lfc_int
-	cmpl $32, %eax
-	je .Lfc_cvts
-	cmpl $33, %eax
-	je .Lfc_cvtd
-	cmpl $36, %eax
-	je .Lfc_int
-	cmpl $37, %eax
-	je .Lfc_int
-	jmp .Lfc_done
-.Lfc_add:
-	movl $2, %esi
-	jmp .Lfc_short
-.Lfc_mul:
-	movl $4, %esi
-	cmpl $1, fmt
-	jne 1f
-	movl $7, %esi
-1:	orl fc_zf, %edx
-	orl fc_zt, %edx
-	jmp .Lfc_short
-.Lfc_div:
-	movl $28, %esi
-	cmpl $1, fmt
-	jne .Lfc_short
-	movl $57, %esi
-	jmp .Lfc_short
-.Lfc_sqrt:
-	movl fc_sf, %edx
-	movl fc_ng, %ecx
-	shrl $31, %ecx
-	orl %ecx, %edx
-	jmp .Lfc_div
-.Lfc_int:
-	movl $4, %esi
-	jmp .Lfc_done
-.Lfc_cvts:
-	cmpl $1, fmt			# from D: 2
-	jne .Lfc_fromint
-	movl $1, %esi
-	jmp .Lfc_done
-.Lfc_cvtd:
-	cmpl $0, fmt			# from S: 1
-	je .Lfc_done
-.Lfc_fromint:
-	cmpl $2, fmt
-	jb .Lfc_done
-	movl $4, %esi
-	movl fc_sf, %edx		# (an integer source: 1 when zero)
-.Lfc_short:
-	testl %edx, %edx
-	jz .Lfc_done
-	movl $1, %esi
-.Lfc_done:
-	movl %esi, fc_extra
-	addl %esi, cyc_lo
-	adcl $0, cyc_hi
-	popl %esi
-	ret
+f_unimp:				# Unimplemented Operation
+	orl $F_E, f_cause
+	jmp f_trap
 
-	.globl c1_unimp
-c1_unimp:				# reserved COP1 encodings (rs field)
-	movl $0, f_cause
-	movl $0, fc_extra
-f_unimp:				# Unimplemented Operation: traps, E only
-	cmpl $2, fmt			# result-driven traps come after the full
-	jae 2f				# latency: underflow, and W conversions of
-	cmpl $0, fc_bad			# 2^31 <= |x| < 2^32; input-driven ones
-	jne 2f				# after the short one (2)
-	movl %ebx, %eax
-	andl $63, %eax
-	cmpl $4, %eax
-	jbe 1f
-	cmpl $32, fc_exp
-	jge 2f
-	cmpl $12, %eax
-	jb 2f
-	cmpl $15, %eax
-	jbe 1f
-	cmpl $36, %eax
-	je 1f
-2:	movl fc_extra, %eax
-	decl %eax
-	jle 1f
-	subl %eax, cyc_lo
-	sbbl $0, cyc_hi
-1:	movl $0, fc_extra
-	movl $F_E, f_cause
-	movl fcr31, %eax
-	andl $~0x0003F000, %eax
-	orl $F_E << 12, %eax
-	movl %eax, fcr31
-	fninit
-	fldcw fpu_cw
-	jmp exc_fpe
-
-# Arithmetic register addressing (n64-systemtest full_vs_half_mode): the
-# 64-bit physical registers, except that with FR=0 the fs field ignores
-# its lowest bit.  Single/word operands are the low 32 bits.
-# ld_raw(eax = physical register number) -> (%edi) = raw operand of fmt
-ld_raw:	leal fpr(,%eax,8), %eax
-	movl (%eax), %edx
-	movl %edx, (%edi)
-	movl 4(%eax), %edx
-	cmpl $1, fmt
-	je 1f
-	cmpl $3, fmt
-	je 1f
-	xorl %edx, %edx
-1:	movl %edx, 4(%edi)
-	ret
-ld_fs:	call fs_phys
-	movl $fa, %edi
-	jmp ld_raw
-ld_ft:	FIELD_FT %eax
-	movl $fb, %edi
-	jmp ld_raw
-# fs_phys -> eax = the physical register the fs field selects
-fs_phys:
-	FIELD_FS %eax
-	testl $ST_FR, cop0+C0_STATUS*4
-	jnz 1f
-	andl $~1, %eax
-1:	ret
-
-# classify(esi = raw operand, fmt S/D) -> eax: 0 ordinary (zero, normal,
-# infinity), 1 subnormal, 2 NaN with top fraction bit clear, 3 other NaN
-classify:
-	cmpl $1, fmt
-	je 5f
-	movl (%esi), %eax
-	movl %eax, %edx
-	andl $0x7F800000, %edx
-	andl $0x007FFFFF, %eax
-	jz 9f				# zero or infinity
-	testl %edx, %edx
-	jz 1f
-	cmpl $0x7F800000, %edx
-	jne 9f
-	testl $0x00400000, %eax
-	jz 2f
-	jmp 3f
-5:	movl 4(%esi), %eax
-	movl %eax, %edx
-	andl $0x7FF00000, %edx
-	andl $0x000FFFFF, %eax
-	movl %eax, %ecx
-	orl (%esi), %ecx
-	jz 9f
-	testl %edx, %edx
-	jz 1f
-	cmpl $0x7FF00000, %edx
-	jne 9f
-	testl $0x00080000, %eax
-	jz 2f
-3:	movl $3, %eax
-	ret
-2:	movl $2, %eax
-	ret
-1:	movl $1, %eax
-	ret
-9:	xorl %eax, %eax
-	ret
-
-# check_ops(ecx = number of operands 1/2): unsupported operands (subnormal,
-# NaN with the top fraction bit clear) are Unimplemented and win; a NaN
-# with it set gives Invalid and the default NaN (returns with CF set)
-	.bss
-co_n:	.space 4
-co_a:	.space 4
-	.text
-check_ops:
-	movl %ecx, co_n
-	movl $fa, %esi
-	call classify
-	movl %eax, co_a
-	xorl %eax, %eax
-	cmpl $2, co_n
-	jne 1f
-	movl $fb, %esi
-	call classify
-1:	movl co_a, %edx
-	cmpl $1, %eax			# E: either operand of class 1 or 2
-	je f_unimp
-	cmpl $2, %eax
-	je f_unimp
-	cmpl $1, %edx
-	je f_unimp
-	cmpl $2, %edx
-	je f_unimp
-	cmpl $3, %eax
-	je 2f
-	cmpl $3, %edx
-	je 2f
-	clc
-	ret
-2:	orl $F_V, f_cause		# quiet NaN in: Invalid, default NaN out
-	call default_nan
-	stc
-	ret
-
-default_nan:
-	cmpl $1, rfmt
-	je 1f
-	movl $0x7FBFFFFF, ft_r
-	movl $0, ft_r+4
-	ret
-1:	movl $0xFFFFFFFF, ft_r
-	movl $0x7FF7FFFF, ft_r+4
-	ret
-
-# x87 loads of the operands in fmt
-fld_a:	cmpl $1, fmt
+# load operand register n (eax) of format fmt onto the x87 stack
+ld_op:	cmpl $1, fmt
 	je 1f
 	ja 2f
-	flds fa
+	call fs32
+	flds (%eax)
 	ret
-1:	fldl fa
+1:	call fs64
+	fldl (%eax)
 	ret
 2:	cmpl $3, fmt
 	je 3f
-	fildl fa
+	call fs32
+	fildl (%eax)
 	ret
-3:	fildll fa
+3:	call fs64
+	fildll (%eax)
 	ret
-fld_b:	cmpl $1, fmt
+ld_fs:	FIELD_FS %eax
+	jmp ld_op
+ld_ft:	FIELD_FT %eax
+	jmp ld_op
+
+# check_in(eax = register, fmt S/D): NaN or denormal operands are
+# Unimplemented on the VR4300 (signalling NaN: Invalid)
+check_in:
+	cmpl $1, fmt
 	je 1f
-	flds fb
+	call fs32
+	movl (%eax), %eax
+	movl %eax, %edx
+	andl $0x7F800000, %edx
+	jz 3f				# zero or denormal
+	cmpl $0x7F800000, %edx
+	jne 9f
+	testl $0x007FFFFF, %eax		# infinity is fine
+	jz 9f
+	jmp 5f				# NaN
+3:	testl $0x007FFFFF, %eax
+	jz 9f
+	jmp 6f				# denormal
+1:	call fs64
+	movl 4(%eax), %edx
+	movl (%eax), %eax
+	movl %edx, %ecx
+	andl $0x7FF00000, %ecx
+	jz 4f
+	cmpl $0x7FF00000, %ecx
+	jne 9f
+	andl $0x000FFFFF, %edx
+	orl %eax, %edx
+	jz 9f
+	jmp 5f
+4:	andl $0x000FFFFF, %edx
+	orl %eax, %edx
+	jz 9f
+6:	orl $F_E, f_cause		# denormal
 	ret
-1:	fldl fb
+5:	orl $F_E, f_cause		# NaN (sNaN would be V; both trap here)
+9:	ret
+chk_fs:	FIELD_FS %eax
+	jmp check_in
+chk_ft:	FIELD_FT %eax
+	jmp check_in
+
+# x87 status -> cause bits
+x87_cause:
+	fnstsw %ax
+	xorl %edx, %edx
+	testb $0x01, %al		# IE
+	jz 1f
+	orl $F_V, %edx
+1:	testb $0x04, %al		# ZE
+	jz 2f
+	orl $F_Z, %edx
+2:	testb $0x08, %al		# OE
+	jz 3f
+	orl $F_O, %edx
+3:	testb $0x10, %al		# UE
+	jz 4f
+	orl $F_U, %edx
+4:	testb $0x20, %al		# PE
+	jz 5f
+	orl $F_I, %edx
+5:	orl %edx, f_cause
 	ret
 
-# fin: store st(0) as rfmt into ft_r, derive the causes, apply the tiny and
-# NaN rules, then commit and write fd
-fin:	cmpl $1, rfmt
+# store st(0) to fd in format fmt (with the rounding of that format),
+# merge the cause, trap if enabled
+st_fd:	cmpl $1, fmt
 	je 1f
 	fstps ft_r
-	movl $0, ft_r+4
+	call x87_cause
+	call underflow_s
 	jmp 2f
 1:	fstpl ft_r
-2:	fnstsw %ax
-	xorl %edx, %edx
-	testb $0x01, %al		# IE: invalid -> default NaN
-	jz 3f
-	orl $F_V, %edx
-	pushl %eax
-	pushl %edx
-	call default_nan
-	popl %edx
-	popl %eax
-3:	testb $0x04, %al
-	jz 4f
-	orl $F_Z, %edx
-4:	testb $0x08, %al
-	jz 5f
-	orl $F_O, %edx
-5:	testb $0x20, %al
-	jz 6f
-	orl $F_I, %edx
-6:	orl %edx, f_cause
-	testb $0x10, %al		# UE (tiny and inexact) or a subnormal result
-	jnz tiny
-	call result_sub
-	jnz tiny
-	jmp commit
+	call x87_cause
+	call underflow_d
+2:	call f_commit
+	FIELD_FD %eax
+	cmpl $1, fmt
+	je 3f
+	call fs32
+	movl ft_r, %edx
+	movl %edx, (%eax)
+	ret
+3:	call fs64
+	movl ft_r, %edx
+	movl %edx, (%eax)
+	movl ft_r+4, %edx
+	movl %edx, 4(%eax)
+	ret
 
-result_sub:				# ZF clear if ft_r is subnormal (rfmt S/D)
-	cmpl $1, rfmt
-	je 1f
+# a denormal result is Unimplemented unless FS flushes it to zero
+underflow_s:
 	movl ft_r, %eax
 	testl $0x7F800000, %eax
-	jnz 8f
+	jnz 9f
 	testl $0x007FFFFF, %eax
-	ret
-1:	movl ft_r+4, %eax
+	jz 9f
+	jmp uf_common
+underflow_d:
+	movl ft_r+4, %eax
 	testl $0x7FF00000, %eax
-	jnz 8f
-	andl $0x000FFFFF, %eax
-	orl ft_r, %eax
-	ret
-8:	xorl %eax, %eax			# ZF set
-	ret
-
-tiny:	testl $0x01000000, fcr31	# FS clear: Unimplemented
-	jz f_unimp
-	movl fcr31, %eax		# FS with U or I enabled: Unimplemented
-	testl $(F_U | F_I) << 7, %eax
-	jnz f_unimp
-	orl $F_U | F_I, f_cause
-	andl $3, %eax			# flush by rounding direction
-	movl ft_r, %ecx			# sign
-	cmpl $1, rfmt
-	jne 1f
-	movl ft_r+4, %ecx
-1:	andl $0x80000000, %ecx
-	xorl %edx, %edx			# 0: zero, 1: smallest normal
-	cmpl $2, %eax			# +inf: positive values go up
+	jnz 9f
+	movl %eax, %edx
+	andl $0x000FFFFF, %edx
+	orl ft_r, %edx
+	jz 9f
+uf_common:
+	testl $0x01000000, fcr31	# FS: flush to zero (U and I)
+	jz 1f
+	andl $0x80000000, ft_r		# (single: sign kept; double: low word 0)
+	cmpl $1, fmt
 	jne 2f
-	testl %ecx, %ecx
-	jnz 3f
-	incl %edx
-	jmp 3f
-2:	cmpl $3, %eax			# -inf: negative values go down
-	jne 3f
-	testl %ecx, %ecx
-	jz 3f
-	incl %edx
-3:	cmpl $1, rfmt
-	je 4f
-	shll $23, %edx			# 0x00800000
-	orl %ecx, %edx
-	movl %edx, ft_r
-	jmp commit
-4:	shll $20, %edx			# 0x00100000_00000000
-	orl %ecx, %edx
-	movl %edx, ft_r+4
 	movl $0, ft_r
-	jmp commit
+	andl $0x80000000, ft_r+4
+2:	orl $F_U|F_I, f_cause
+	ret
+1:	orl $F_E, f_cause
+9:	ret
 
-# commit: Cause = f_cause; enabled causes trap; else Flags |= and write fd
-commit:
+# f_commit -- Cause = f_cause; trap if an enabled cause or E; else Flags |=
+f_commit:
 	movl f_cause, %eax
 	movl fcr31, %edx
 	andl $~0x0003F000, %edx
@@ -780,162 +385,149 @@ commit:
 	shll $12, %ecx
 	orl %ecx, %edx
 	movl %edx, fcr31
-	shrl $7, %edx
-	andl $0x1F, %edx
-	testl %edx, %eax
-	jz 1f
+	movl %edx, %ecx
+	shrl $7, %ecx
+	andl $0x1F, %ecx
+	orl $F_E, %ecx
+	testl %ecx, %eax
+	jnz f_trap2
+	andl $0x1F, %eax
+	shll $2, %eax
+	orl %eax, fcr31
+	ret
+f_trap2:
 	fninit
 	fldcw fpu_cw
 	jmp exc_fpe
-1:	andl $0x1F, %eax
-	shll $2, %eax
-	orl %eax, fcr31
-	# write fd (the physical register): S/W zero the upper half
-	FIELD_FD %eax
-	leal fpr(,%eax,8), %eax
-	movl ft_r, %edx
-	movl %edx, (%eax)
-	movl ft_r+4, %edx
-	cmpl $1, rfmt
-	je 2f
-	cmpl $3, rfmt
-	je 2f
-	xorl %edx, %edx
-2:	movl %edx, 4(%eax)
+f_trap:	call f_commit			# (E always traps)
 	ret
 
-	.macro BIN op
+	.macro BINOP op
+	call chk_fs
+	call chk_ft
+	call f_pending
+	fnclex
 	call ld_fs
 	call ld_ft
-	movl $2, %ecx
-	call check_ops
-	jc commit
-	fnclex
-	call fld_a
-	call fld_b
 	\op
-	jmp fin
+	jmp st_fd
 	.endm
-	.macro UN op
-	call ld_fs
-	movl $1, %ecx
-	call check_ops
-	jc commit
-	fnclex
-	call fld_a
-	\op
-	jmp fin
-	.endm
+# f_pending -- input checks found E: trap before computing
+f_pending:
+	testl $F_E, f_cause
+	jz 1f
+	jmp f_trap
+1:	ret
 
-f_add:	BIN faddp
-f_sub:	BIN fsubrp			# st1 - st0 (AT&T reverses fsubp)
-f_mul:	BIN fmulp
-f_div:	BIN fdivrp
-f_sqrt:	UN fsqrt
-f_abs:	UN fabs
-f_neg:	UN fchs
-f_mov:	call fs_phys			# raw 64-bit copy, no exceptions
-	leal fpr(,%eax,8), %eax
+f_add:	BINOP faddp
+f_sub:	BINOP fsubrp			# st1 - st0 (AT&T reverses fsubp)
+f_mul:	BINOP fmulp
+f_div:	BINOP fdivrp
+f_sqrt:	call chk_fs
+	call f_pending
+	fnclex
+	call ld_fs
+	fsqrt
+	jmp st_fd
+f_abs:	call chk_fs
+	call f_pending
+	fnclex
+	call ld_fs
+	fabs
+	jmp st_fd
+f_neg:	call chk_fs
+	call f_pending
+	fnclex
+	call ld_fs
+	fchs
+	jmp st_fd
+f_mov:	FIELD_FS %eax			# raw copy, no exceptions
+	cmpl $1, fmt
+	je 1f
+	call fs32
+	movl (%eax), %ecx
+	FIELD_FD %eax
+	call fs32
+	movl %ecx, (%eax)
+	ret
+1:	call fs64
 	movl (%eax), %ecx
 	movl 4(%eax), %edx
 	FIELD_FD %eax
-	leal fpr(,%eax,8), %eax
+	call fs64
 	movl %ecx, (%eax)
 	movl %edx, 4(%eax)
 	ret
 
-# CVT.S / CVT.D from S, D, W, L
+# conversions
 f_cvts:	cmpl $0, fmt
 	je f_unimp			# CVT.S.S
-	movl $0, %eax
-	jmp f_cvt
+	cmpl $1, fmt
+	jne 1f
+	call chk_fs
+	call f_pending
+1:	fnclex
+	call ld_fs
+	movl $0, fmt			# result format
+	jmp st_fd
 f_cvtd:	cmpl $1, fmt
 	je f_unimp			# CVT.D.D
-	movl $1, %eax
-f_cvt:	pushl %eax
+	cmpl $0, fmt
+	jne 1f
+	call chk_fs
+	call f_pending
+1:	fnclex
 	call ld_fs
-	popl %eax
-	movl %eax, rfmt
-	cmpl $2, fmt
-	jae 1f
-	movl $1, %ecx
-	call check_ops			# (the default NaN takes rfmt)
-	jc commit
-	jmp 3f
-1:	cmpl $3, fmt			# from L: only [-2^55, 2^55)
-	jne 3f
-	movl fa+4, %eax
-	sarl $23, %eax			# bits 63:55 all equal?
-	cmpl $0, %eax
-	je 3f
-	cmpl $-1, %eax
-	jne f_unimp
-3:	fnclex
-	call fld_a
-	jmp fin
+	movl $1, fmt
+	jmp st_fd
 
-# to integer: eax = x87 control word (0: the current mode), ecx = 0 W / 1 L
+# to integer with a given x87 rounding control (eax = control word or 0 for
+# the current mode), ecx = 0 word / 1 long
 to_int:	pushl %eax
 	pushl %ecx
-	call ld_fs
-	movl $fa, %esi			# any NaN, infinity or subnormal: E
-	call classify
-	testl %eax, %eax
-	jnz f_unimp
-	cmpl $1, fmt
-	je 1f
-	movl fa, %eax
-	andl $0x7F800000, %eax
-	cmpl $0x7F800000, %eax
-	je f_unimp
-	jmp 2f
-1:	movl fa+4, %eax
-	andl $0x7FF00000, %eax
-	cmpl $0x7FF00000, %eax
-	je f_unimp
-2:	popl %ecx
+	call chk_fs
+	call f_pending
+	popl %ecx
 	popl %eax
-	movl %ecx, ti_long
 	testl %eax, %eax
-	jz 3f
+	jz 1f
 	movl %eax, ti_cw
 	fldcw ti_cw
-3:	fnclex
-	call fld_a
-	frndint				# rounded in the chosen direction
+1:	fnclex
+	pushl %ecx
+	call ld_fs
+	popl %ecx
+	testl %ecx, %ecx
+	jnz 2f
+	fistpl ft_r
+	jmp 3f
+2:	fistpll ft_r
+3:	call x87_cause
 	fldcw fpu_cw
-	fnstsw %ax			# PE: inexact
-	testb $0x20, %al
+	testl $F_V, f_cause		# out of range: Unimplemented
 	jz 4f
-	orl $F_I, f_cause
-4:	cmpl $0, ti_long
-	jne 5f
-	fistpll ft_r			# W: [-2^31, 2^31)
-	movl ft_r, %eax
-	sarl $31, %eax
-	cmpl ft_r+4, %eax
-	jne f_unimp
-	movl $2, rfmt
-	movl $0, ft_r+4
-	jmp commit
-5:	fistpll ft_r			# L: |r| < 2^53
-	movl ft_r+4, %eax
-	sarl $21, %eax
-	cmpl $0, %eax
-	je 6f
-	cmpl $-1, %eax
-	jne f_unimp
-	cmpl $0, ft_r			# -2^53 itself is out as well
-	jne 6f
-	cmpl $0xFFE00000, ft_r+4
-	je f_unimp
-6:	movl $3, rfmt
-	jmp commit
+	andl $~F_V, f_cause
+	orl $F_E, f_cause
+4:	call f_commit
+	FIELD_FD %eax
+	cmpl $0, ti_long
+	je 5f
+	call fs64
+	movl ft_r, %edx
+	movl %edx, (%eax)
+	movl ft_r+4, %edx
+	movl %edx, 4(%eax)
+	ret
+5:	call fs32
+	movl ft_r, %edx
+	movl %edx, (%eax)
+	ret
 	.bss
 ti_cw:	.space 4
 ti_long:	.space 4
 	.text
 	.macro TOINT cw, long
+	movl $\long, ti_long
 	movl $\cw, %eax
 	movl $\long, %ecx
 	jmp to_int
@@ -959,85 +551,51 @@ f_ceill:
 f_floorl:
 	TOINT 0x067F, 1
 
-# C.cond: bit 0 unordered, 1 equal, 2 less, 3 signalling.  A NaN with the
-# top fraction bit set is Invalid even for the quiet forms; signalling
-# forms raise Invalid for any NaN.  Subnormals compare normally.
-f_cmp:	call ld_fs
+# C.cond.fmt: cond bits 0 unordered, 1 equal, 2 less; bit 3 signalling
+f_cmp:	call chk_fs
+	call chk_ft
+	movl f_cause, %eax		# NaN inputs here are fine (no E)
+	andl $~F_E, %eax
+	movl %eax, f_cause
+	fnclex
 	call ld_ft
-	movl $fa, %esi
-	call classify
-	movl %eax, %edi
-	movl $fb, %esi
-	call classify
-	xorl %ecx, %ecx			# any NaN / any "quiet" NaN
-	cmpl $2, %eax
-	jb 1f
-	orl $1, %ecx
-	cmpl $3, %eax
-	jne 1f
-	orl $2, %ecx
-1:	cmpl $2, %edi
-	jb 2f
-	orl $1, %ecx
-	cmpl $3, %edi
-	jne 2f
-	orl $2, %ecx
-2:	testl $2, %ecx
-	jnz 3f
-	testl $1, %ecx
-	jz 4f
-	testl $8, %ebx
-	jz 4f
-3:	orl $F_V, f_cause
-4:	xorl %esi, %esi
-	testl $1, %ecx
-	jz 5f
-	movl $1, %esi			# unordered
-	jmp 6f
-5:	fnclex
-	call fld_b
-	call fld_a			# st0 = fs, st1 = ft
+	call ld_fs			# st0 = fs, st1 = ft
 	fucomip %st(1), %st
 	fstp %st(0)
-	sete %dl
-	setb %cl
+	setp %al			# unordered
+	sete %dl			# equal (or unordered)
+	setb %cl			# less (or unordered)
+	xorl %esi, %esi
+	testb %al, %al
+	jnz 1f
 	testb %dl, %dl
-	jz 7f
+	jz 2f
 	orl $2, %esi
-7:	testb %cl, %cl
-	jz 6f
+2:	testb %cl, %cl
+	jz 3f
 	orl $4, %esi
-6:	andl %ebx, %esi
+	jmp 3f
+1:	orl $1, %esi			# unordered
+	testl $8, %ebx			# signalling compare: Invalid
+	jz 3f
+	orl $F_V, f_cause
+3:	andl %ebx, %esi			# cond bits 2..0
 	andl $7, %esi
-	movl f_cause, %eax		# Cause; an enabled V traps (C unchanged)
-	movl fcr31, %edx
-	andl $~0x0003F000, %edx
-	movl %eax, %ecx
-	shll $12, %ecx
-	orl %ecx, %edx
-	movl %edx, fcr31
-	shrl $7, %edx
-	andl $0x1F, %edx
-	testl %edx, %eax
-	jnz exc_fpe
-	shll $2, %eax
-	orl %eax, fcr31
+	call f_commit
 	andl $~0x00800000, fcr31
 	testl %esi, %esi
-	jz 8f
+	jz 4f
 	orl $0x00800000, fcr31
-8:	ret
+4:	ret
 
 # ------------------------------------------------------------------ FPU loads/stores
 
 	.globl op_lwc1, op_ldc1, op_swc1, op_sdc1
 	.bss
 fl_ph:	.space 4
-fl_mask:	.space 4
 	.text
 # fea(ecx = mask, edx = ACC_*) -> eax = physical
-fea:	movl %ecx, fl_mask
-	pushl %edx
+fea:	pushl %edx
 	F_RS %eax
 	movl gpr(,%eax,8), %esi
 	movl gpr+4(,%eax,8), %edi
@@ -1048,16 +606,7 @@ fea:	movl %ecx, fl_mask
 	testl %ecx, %eax
 	jnz 1f
 	popl %ecx
-	call xlat
-	movl %eax, fl_ph
-	cmpl $3, fl_mask
-	jne 2f
-	call re_on			# LWC1/SWC1: Reverse Endian word flip
-	jz 2f
-	xorl $4, fl_ph
-	xorl $4, xa_lo
-2:	movl fl_ph, %eax
-	ret
+	jmp xlat
 1:	popl %ecx
 	jmp addr_error
 
@@ -1119,7 +668,6 @@ op_sdc1:
 	movl fl_ph, %eax
 	addl $4, %eax
 	movl $-1, %ecx
-	movl $1, wb_merge		# one write-buffer entry for both words
 	jmp mwr
 
 # ------------------------------------------------------------------ COP2 / COP3
@@ -1144,8 +692,7 @@ op_cop2:
 	je 3f
 	cmpl $6, %eax
 	je 3f
-	movl $2, %eax			# other COP2 operations: RI with CE = 2
-	jmp exc_ri_ce
+	jmp exc_ri
 1:	movl c2_latch, %eax
 	F_RT %ecx
 	SETG32 %ecx

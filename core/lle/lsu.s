@@ -18,8 +18,7 @@ ph:	.space 4			# physical address
 
 # ea(ecx = alignment mask, edx = ACC_*) -> eax = physical address
 # (ea_lo/ea_hi hold the virtual address)
-ea:	movl %eax, ea_xor		# Reverse Endian lane flip for this size
-	pushl %edx
+ea:	pushl %edx
 	F_RS %eax
 	movl gpr(,%eax,8), %esi
 	movl gpr+4(,%eax,8), %edi
@@ -34,45 +33,15 @@ ea:	movl %eax, ea_xor		# Reverse Endian lane flip for this size
 	popl %ecx
 	call xlat
 	movl %eax, ph
-	jmp re_apply
+	ret
 1:	popl %ecx			# misaligned: address error
 	jmp addr_error
 
-	.macro EA mask, acc, rex=0
-	movl $\rex, %eax
+	.macro EA mask, acc
 	movl $\mask, %ecx
 	movl $\acc, %edx
 	call ea
 	.endm
-
-# re_apply: in user mode with Status.RE, the lanes within a doubleword are
-# reversed: the address is xored with ea_xor (byte 7, halfword 6, word 4)
-# after translation (BadVAddr keeps the raw address).  eax = ph on return.
-	.globl re_apply, re_on
-re_apply:
-	call re_on
-	jz 1f
-	movl ea_xor, %eax
-	xorl %eax, ph
-	xorl %eax, xa_lo
-1:	movl ph, %eax
-	ret
-# re_on -> ZF clear when Reverse Endian applies (user mode, Status.RE)
-re_on:	movl cop0+C0_STATUS*4, %eax
-	testl $0x02000000, %eax
-	jz 1f
-	testl $ST_EXL|ST_ERL, %eax
-	jnz 2f
-	andl $ST_KSU, %eax
-	cmpl $0x10, %eax
-	jne 2f
-	orl $1, %eax			# ZF clear
-	ret
-2:	xorl %eax, %eax			# ZF set
-1:	ret
-	.bss
-ea_xor:	.space 4
-	.text
 
 # rd32(eax = physical, any alignment) -> eax = the aligned word
 	.globl rd32
@@ -104,7 +73,6 @@ mrd:	cmpl $0, xa_cached
 # mwr(eax = physical, edx = value in its lanes, ecx = lane mask)
 mwr:	cmpl $0, xa_cached
 	je 1f
-	movl $0, wb_merge
 	pushl %edi
 	movl %ecx, %edi
 	movl %edx, %ecx
@@ -114,18 +82,15 @@ mwr:	cmpl $0, xa_cached
 	popl %edi
 	ret
 1:	pushl %eax
-	call wb_push			# uncached: through the write buffer
+	pushl %ecx
+	pushl %edx
+	call uc_charge
+	popl %edx
+	popl %ecx
 	popl %eax
+	andl $~3, %eax
 	cmpl $RDRAM_SIZE, %eax
-	jae 2f
-	testl $0x80, mi_regs		# MI init (repeat) mode: a burst
-	jz 3f
-	movl %edx, rp_hi
-	movl %edx, rp_lo
-	jmp rdram_repeat
-2:	andl $~3, %eax
-	jmp bus_w32			# RCP bus: the whole word
-3:	andl $~3, %eax
+	jae bus_w32			# RCP bus: the whole word
 	andl %ecx, %edx			# RDRAM: only the lanes written
 	notl %ecx
 	andl rdram(%eax), %ecx
@@ -133,76 +98,32 @@ mwr:	cmpl $0, xa_cached
 	movl %edx, rdram(%eax)
 	ret
 
-# rdram_repeat(eax = start): MI init ("repeat") mode makes the next RDRAM
-# write a burst: the bus doubleword rp_hi:rp_lo fills the bytes from the
-# start to (start & ~7) + length, by byte lane, wrapping within the 2 KiB
-# block; the mode then ends (n64-systemtest tests/mi/repeat.rs).
-	.bss
-rp_hi:	.space 4
-rp_lo:	.space 4
-	.text
-rdram_repeat:
-	pushl %esi
-	pushl %edi
-	movl mi_regs, %edi
-	andl $0x7F, %edi
-	incl %edi
-	movl %eax, %esi
-	andl $~7, %esi
-	addl %esi, %edi			# end
-	movl %eax, %esi			# x
-	movl %eax, %edx
-	andl $~0x7FF, %edx		# block
-1:	cmpl %edi, %esi
-	jae 2f
-	movl %esi, %ecx			# lane x & 7 of the big-endian doubleword
-	andl $7, %ecx
-	movl rp_hi, %eax
-	cmpl $4, %ecx
-	jb 3f
-	movl rp_lo, %eax
-3:	andl $3, %ecx
-	xorl $3, %ecx
-	shll $3, %ecx
-	shrl %cl, %eax
-	movl %esi, %ecx
-	andl $0x7FF, %ecx
-	orl %edx, %ecx
-	xorl $3, %ecx
-	movb %al, rdram(%ecx)
-	incl %esi
-	jmp 1b
-2:	andl $~0x80, mi_regs
-	popl %edi
-	popl %esi
-	ret
-
 # ------------------------------------------------------------------ loads
 
 	.globl op_lb, op_lbu, op_lh, op_lhu, op_lw, op_lwu, op_ld
-op_lb:	EA 0, ACC_LOAD, 7
+op_lb:	EA 0, ACC_LOAD
 	call ld8
 	movsbl %al, %eax
 	jmp set_rt32
-op_lbu:	EA 0, ACC_LOAD, 7
+op_lbu:	EA 0, ACC_LOAD
 	call ld8
 	movzbl %al, %eax
 	xorl %edx, %edx
 	jmp set_rt
-op_lh:	EA 1, ACC_LOAD, 6
+op_lh:	EA 1, ACC_LOAD
 	call ld16
 	movswl %ax, %eax
 	jmp set_rt32
-op_lhu:	EA 1, ACC_LOAD, 6
+op_lhu:	EA 1, ACC_LOAD
 	call ld16
 	movzwl %ax, %eax
 	xorl %edx, %edx
 	jmp set_rt
-op_lw:	EA 3, ACC_LOAD, 4
+op_lw:	EA 3, ACC_LOAD
 	call mrd
 	jmp set_rt32
 op_lwu:	call need64
-	EA 3, ACC_LOAD, 4
+	EA 3, ACC_LOAD
 	call mrd
 	xorl %edx, %edx
 	jmp set_rt
@@ -213,8 +134,6 @@ op_ld:	call need64
 
 # ld8 / ld16 (eax = physical) -> eax
 ld8:	movl %eax, %ecx
-	call cart_narrow
-	jc 9f
 	pushl %ecx
 	call mrd
 	popl %ecx
@@ -223,13 +142,7 @@ ld8:	movl %eax, %ecx
 	shll $3, %ecx
 	shrl %cl, %eax
 	ret
-9:	testl $1, %ecx			# cartridge: a byte of the upper half
-	jnz 1f
-	shrl $8, %eax
-1:	ret
 ld16:	movl %eax, %ecx
-	call cart_narrow
-	jc 9f
 	pushl %ecx
 	call mrd
 	popl %ecx
@@ -237,32 +150,6 @@ ld16:	movl %eax, %ecx
 	xorl $2, %ecx
 	shll $3, %ecx
 	shrl %cl, %eax
-	ret
-9:	ret
-
-# cart_narrow(ecx = physical): 8/16-bit reads from the cartridge (domain 1)
-# fetch the word at ((a & ~1) + 2) & ~3 and see its upper half, so every
-# other halfword is unreachable (n64-systemtest tests/cart_memory).
-# -> CF set and eax = that upper half; CF clear for other addresses
-cart_narrow:
-	cmpl $0, xa_cached
-	jne 8f
-	cmpl $0x10000000, %ecx
-	jb 8f
-	cmpl $0x1FC00000, %ecx
-	jae 8f
-	pushl %ecx
-	movl %ecx, %eax
-	andl $~1, %eax
-	addl $2, %eax
-	andl $~3, %eax
-	call uc_charge
-	call bus_r32
-	popl %ecx
-	shrl $16, %eax
-	stc
-	ret
-8:	clc
 	ret
 # ld64(eax = physical, 8-aligned) -> edx:eax
 ld64:	pushl %eax
@@ -285,7 +172,7 @@ set_rt:	F_RT %ecx
 # ------------------------------------------------------------------ stores
 
 	.globl op_sb, op_sh, op_sw, op_sd
-op_sb:	EA 0, ACC_STORE, 7
+op_sb:	EA 0, ACC_STORE
 	movl ph, %ecx			# lane shift 8 * (3 - (a & 3))
 	andl $3, %ecx
 	xorl $3, %ecx
@@ -298,7 +185,7 @@ op_sb:	EA 0, ACC_STORE, 7
 	movl %eax, %ecx
 	movl ph, %eax
 	jmp mwr
-op_sh:	EA 1, ACC_STORE, 6
+op_sh:	EA 1, ACC_STORE
 	movl ph, %ecx
 	andl $2, %ecx
 	xorl $2, %ecx
@@ -311,7 +198,7 @@ op_sh:	EA 1, ACC_STORE, 6
 	movl %eax, %ecx
 	movl ph, %eax
 	jmp mwr
-op_sw:	EA 3, ACC_STORE, 4
+op_sw:	EA 3, ACC_STORE
 	F_RT %ecx
 	movl gpr(,%ecx,8), %edx
 	movl $-1, %ecx
@@ -319,21 +206,7 @@ op_sw:	EA 3, ACC_STORE, 4
 	jmp mwr
 op_sd:	call need64
 	EA 7, ACC_STORE
-	cmpl $0, xa_cached		# uncached RDRAM in MI repeat mode
-	jne 4f
-	cmpl $RDRAM_SIZE, ph
-	jae 4f
-	testl $0x80, mi_regs
-	jz 4f
 	F_RT %ecx
-	movl gpr+4(,%ecx,8), %edx
-	movl %edx, rp_hi
-	movl gpr(,%ecx,8), %edx
-	movl %edx, rp_lo
-	call uc_charge
-	movl ph, %eax
-	jmp rdram_repeat
-4:	F_RT %ecx
 	movl gpr+4(,%ecx,8), %edx
 	movl $-1, %ecx
 	movl ph, %eax
@@ -347,7 +220,6 @@ op_sd:	call need64
 	movl $-1, %ecx
 	movl ph, %eax
 	addl $4, %eax
-	movl $1, wb_merge		# one write-buffer entry for both words
 	jmp mwr
 2:	ret
 
@@ -356,7 +228,7 @@ op_sd:	call need64
 	.globl op_lwl, op_lwr, op_swl, op_swr, op_ldl, op_ldr, op_sdl, op_sdr
 # LWL: the bytes from the address to the end of its word go to the top of
 # rt; the result is sign-extended (bit 31 is always loaded)
-op_lwl:	EA 0, ACC_LOAD, 7
+op_lwl:	EA 0, ACC_LOAD
 	call mrd
 	movl ph, %ecx
 	andl $3, %ecx
@@ -371,7 +243,7 @@ op_lwl:	EA 0, ACC_LOAD, 7
 	jmp set_rt32
 # LWR: the bytes from the start of the word to the address go to the bottom
 # of rt; sign-extended only when all four are loaded (k = 3)
-op_lwr:	EA 0, ACC_LOAD, 7
+op_lwr:	EA 0, ACC_LOAD
 	call mrd
 	movl ph, %ecx
 	andl $3, %ecx
@@ -388,7 +260,7 @@ op_lwr:	EA 0, ACC_LOAD, 7
 	orl %esi, %eax
 	movl %eax, gpr(,%edx,8)		# high word unchanged
 	ret
-op_swl:	EA 0, ACC_STORE, 7
+op_swl:	EA 0, ACC_STORE
 	call mrd
 	movl ph, %ecx
 	andl $3, %ecx
@@ -405,7 +277,7 @@ op_swl:	EA 0, ACC_STORE, 7
 	movl ph, %eax
 	movl $-1, %ecx
 	jmp mwr
-op_swr:	EA 0, ACC_STORE, 7
+op_swr:	EA 0, ACC_STORE
 	call mrd
 	movl ph, %ecx
 	andl $3, %ecx
@@ -484,7 +356,7 @@ st_dw:	movl ph, %eax
 	.endm
 
 op_ldl:	call need64
-	EA 0, ACC_LOAD, 7
+	EA 0, ACC_LOAD
 	call ld_dw
 	movl ph, %ecx			# dw << 8k into the top; keep low 8k bits
 	andl $7, %ecx
@@ -498,7 +370,7 @@ op_ldl:	call need64
 	notl dm+4
 	jmp merge_rt
 op_ldr:	call need64
-	EA 0, ACC_LOAD, 7
+	EA 0, ACC_LOAD
 	call ld_dw
 	movl ph, %ecx			# dw >> 8(7-k); keep the top bits of rt
 	andl $7, %ecx
@@ -520,7 +392,7 @@ merge_rt:				# rt = dw | (dr & dm)
 	orl dw+4, %edx
 	jmp set_rt
 op_sdl:	call need64
-	EA 0, ACC_STORE, 7
+	EA 0, ACC_STORE
 	call ld_dw
 	movl ph, %ecx			# memory from k on = rt >> 8k
 	andl $7, %ecx
@@ -532,7 +404,7 @@ op_sdl:	call need64
 	call shr64			# dm = replaced bytes
 	jmp merge_mem
 op_sdr:	call need64
-	EA 0, ACC_STORE, 7
+	EA 0, ACC_STORE
 	call ld_dw
 	movl ph, %ecx			# memory up to k = rt << 8(7-k)
 	andl $7, %ecx
@@ -563,7 +435,7 @@ merge_mem:				# dw = (dw & ~dm) | (dr & dm)
 # ------------------------------------------------------------------ LL/SC
 
 	.globl op_ll, op_lld, op_sc, op_scd
-op_ll:	EA 3, ACC_LOAD, 4
+op_ll:	EA 3, ACC_LOAD
 	call set_lladdr
 	call mrd
 	jmp set_rt32
@@ -578,7 +450,7 @@ set_lladdr:
 	movl %edx, cop0+C0_LLADDR*4
 	movl $1, llbit
 	ret
-op_sc:	EA 3, ACC_STORE, 4
+op_sc:	EA 3, ACC_STORE
 	cmpl $0, llbit
 	je sc_fail
 	F_RT %ecx
