@@ -101,6 +101,71 @@ The HLE sources assembled again with `--defsym DOS=1`, plus every
 `core/dos/*.s` (picked up by wildcard). `_start` calls `dos_init` before
 emulation. Drivers (sound, video) live in `core/dos/`.
 
+### Sound (`core/dos/snd.s`, `sb16.s`, `gus.s`, `gusmax.s`, `dma.s`)
+
+The core writes the audio into the sound card's DMA itself: `audio_out`
+(`core/common/ai.s`, DOS core only) hands every AI buffer, converted to
+host-order s16 L,R, to `snd_play`. The ring is the loader's 64 KiB DMA
+buffer: 16384 stereo frames. Interrupts are off, so the play position is
+polled (8237 current address, GF1 voice position).
+
+- `P` counts frames the card has played, `W` frames written; `W - P` is
+  the lead (how far the newest sample is ahead of the speaker).
+- **Pacing**: before writing a buffer of `n` frames, `snd_play` waits
+  until `W + n - P <= 2n` (at least 256): one buffer playing, one
+  queued, like the AI's own two-entry FIFO. The audio clock then paces
+  emulation; a machine slower than real time never waits.
+- **Running dry** plays silence, never stale audio: the SB16 / codec
+  ring is zeroed behind the card (what `P` passed); the GUS voices stop
+  at the end of the uploaded data (no loop unless the data wraps the
+  ring; then the stale DRAM past it is zeroed) and restart there.
+- The TSC resolves whole rings missed between two polls (SB16/codec).
+
+| Card | How | Rate |
+|---|---|---|
+| Sound Blaster 16 (`sb16.s`) | DSP `B6h` 16-bit stereo auto-init over the ring; 16-bit DMA (or the 8-bit channel) | DSP `41h`, exact (1000..44100) |
+| GUS (`gus.s`) | two 16-bit voices panned hard L/R loop over two DRAM rings (00000h, 10000h); 8237 single transfers upload each buffer, asynchronously, 32-byte aligned | GF1 mixes at 617400/voices (14..32 voices, the largest count still at or above the AI rate); the voices' FC (1/512 steps) gives the AI rate (31995 -> 31986.6 Hz) |
+| GUS MAX (`gusmax.s`) | the CS4231 codec plays the ring like the SB16 (single DMA, auto-init) | nearest crystal rate (31995 -> 32000) |
+
+Card choice: `O64SND=off|gusmax|gus|sb16` in the DOS environment, else
+the first found (GUS MAX codec, GUS, SB16). `BLASTER` (A, H, D) and
+`ULTRASND` (base, DMA) give settings; else DSP resets at 220h-280h (DMA
+from mixer 81h) and GF1 DRAM probes at 210h-260h (DMA 1). `O64RATE=hz`
+makes the card play at another rate than the AI (pacing tests);
+`O64LEAD=frames` sets the lead cap to `n + frames` (default `n`). At the
+end (`O64_ATEXIT`) the card is stopped.
+
+`DUMP.BIN` (`O64_DUMP`): a 128-byte header (driver, base, DMA, rates,
+buffers, waits and TSC ticks waited, underruns, lead min/max/sum, `P`,
+`W`, TSC at start/end), then in debug cores the frames the card played,
+silence included (SB16/codec: the ring before it is zeroed; GUS: DRAM
+read back by PIO). `work/sndcmp.py`-style check: with all-zero frames
+dropped from both, the capture equals a prefix of the shim's `A` stream.
+
+Measured (86Box P54C 200, Mario Party 3, frames 1-120):
+
+| | ms/frame (release) | played = shim | rate by the TSC |
+|---|---|---|---|
+| no card | 143.1 | | |
+| SB16 220h DMA 5 | 143.4 | 28149 nonzero frames, all equal | 31994.9 Hz (31995) |
+| GUS 220h DMA 1 / 240h DMA 5 | 143.4 | 28542, all equal | 1017.4 Hz (1017, forced) |
+| GUS MAX codec | 143.4 | 28531, all equal | 32000.0 Hz (32000) |
+
+The P5 runs this game slower than real time, so every buffer finds the
+card dry (lead 0-32 frames before a write) and plays it at once. With the
+card forced to 1000 Hz (`O64RATE`, emulation now faster than the card)
+pacing holds the emulator to the audio clock: 386 / 380 ms per frame
+(SB16 / GUS) = the audio's length, no underruns, lead before a write at
+most one buffer (920 frames here).
+
+86Box's own output can be recorded through OpenAL Soft's wave backend:
+`ALSOFT_DRIVERS=wave ALSOFT_CONF=conf` with `[wave] file = out.wav` in
+`conf` (48 kHz float). Against the debug capture, 1 s windows of the SB16's
+recording correlate at 0.75-0.99 at offsets that advance in real time;
+the GUS's at up to 0.9997 (86Box mixes GF1 16-bit voices from their high
+bytes only, and falls behind real time with 32 voices, so the recording's
+clock is not the card's).
+
 ## Measuring on an emulated PC: 86Box
 
     dos/bench.sh [-m p5|ppro] [-o OUT] CORE ROM FRAMES
