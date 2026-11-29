@@ -224,16 +224,10 @@ gfx_task:
 1:
 	.endif
 	call gfx_ucode_kind		# which graphics microcode?
+	movl $f3d_tab, gfx_tab
 	cmpl $UC_S2DEX, %eax
 	jne 2f
-	.ifdef DEBUG
-	cmpl $0, uc_warned
-	jne 3f
-	movl $1, uc_warned
-	DMSG "gfx: S2DEX task (not implemented yet)\n"
-3:
-	.endif
-	jmp .Lgfx_out
+	movl $s2d_tab, gfx_tab
 2:	movl $0, dl_sp
 	movl $0, mv_sp
 	movl $1, mvp_dirty
@@ -260,7 +254,8 @@ gfx_task:
 	.endif
 	movl %eax, %ecx
 	shrl $24, %ecx
-	call *f3d_tab(,%ecx,4)
+	movl gfx_tab, %ebx
+	call *(%ebx,%ecx,4)
 	cmpl $0, dl_pc			# 0: list ended
 	jne .Lcmd
 	.ifdef DEBUG
@@ -286,13 +281,46 @@ f3d_tab:
 	.long g_unknown
 	.endr
 	.long g_noop, g_noop, g_noop, g_noop, g_texture, g_popmtx, g_geometry, g_mtx # D3-DA
-	.long g_moveword, g_movemem, g_noop, g_dl, g_enddl, g_noop, g_half1	# DB-E1
+	.long g_moveword, g_movemem, g_ucode, g_dl, g_enddl, g_noop, g_half1	# DB-E1
+	.long g_othermode_l, g_othermode_h, g_texrect, g_texrect		# E2-E5
+	.long g_rdp, g_rdp, g_rdp, g_rdp, g_rdp, g_rdp, g_rdp, g_rdp		# E6-ED
+	.long g_rdp, g_rdp, g_rdp, g_half2, g_rdp, g_rdp, g_rdp, g_rdp		# EE-F5
+	.long g_rdp, g_rdp, g_rdp, g_rdp, g_rdp, g_rdp, g_rdp, g_rdpimg	# F6-FD
+	.long g_rdpimg, g_rdpimg						# FE-FF
+
+# S2DEX2 (sprite/background microcode): its own 00-0B and DA/DC, the rest
+# (lists, RDP commands, othermode, moveword) as F3DEX2.  Only the
+# background draws are implemented so far.
+s2d_tab:
+	.long g_noop, g_unknown, g_unknown, g_noop, g_unknown, g_unknown, g_unknown, g_unknown # 00-07
+	.long g_unknown, g_bg, g_bg, g_noop						# 08-0B
+	.rept 0xD3-0x0C
+	.long g_unknown
+	.endr
+	.long g_noop, g_noop, g_noop, g_noop, g_noop, g_noop, g_noop, g_unknown	# D3-DA
+	.long g_moveword, g_unknown, g_ucode, g_dl, g_enddl, g_noop, g_half1	# DB-E1
 	.long g_othermode_l, g_othermode_h, g_texrect, g_texrect		# E2-E5
 	.long g_rdp, g_rdp, g_rdp, g_rdp, g_rdp, g_rdp, g_rdp, g_rdp		# E6-ED
 	.long g_rdp, g_rdp, g_rdp, g_half2, g_rdp, g_rdp, g_rdp, g_rdp		# EE-F5
 	.long g_rdp, g_rdp, g_rdp, g_rdp, g_rdp, g_rdp, g_rdp, g_rdpimg	# F6-FD
 	.long g_rdpimg, g_rdpimg						# FE-FF
 	.text
+
+# LOAD_UCODE: RDPHALF_1 holds the new ucode_data; w0 low 16 its size - 1
+g_ucode:
+	pushl %ebx
+	andl $0xFFFF, %eax
+	leal 1(%eax), %ebx
+	movl rdp_half1, %eax
+	call segaddr
+	call uc_scan
+	movl $f3d_tab, gfx_tab
+	cmpl $UC_S2DEX, %eax
+	jne 1f
+	movl $s2d_tab, gfx_tab
+1:	movl $1, mvp_dirty
+	popl %ebx
+	ret
 
 g_noop:
 	ret
@@ -1225,6 +1253,7 @@ n_gfxs:	.asciz "gfxA_spmem.bin"
 uc_last:	.space 4		# ucode_data of the last identified task
 uc_kind:	.space 4
 uc_warned:	.space 4
+gfx_tab:	.space 4		# command table of the running microcode
 	.text
 
 # gfx_ucode_kind() -> eax = UC_*, from the "RSP Gfx ucode XXXXX" string in
@@ -1235,19 +1264,41 @@ gfx_ucode_kind:
 	je 9f
 	movl %eax, uc_last
 	pushl %ebx
+	movl spmem+0xFDC, %ebx		# ucode_data_size
+	call uc_scan
+	movl %eax, uc_kind
+	popl %ebx
+9:	movl uc_kind, %eax
+	ret
+
+# uc_scan(eax = ucode_data address, ebx = size) -> eax = UC_*
+uc_scan:
+	pushl %ebx
 	pushl %esi
-	movl $UC_F3DEX2, uc_kind
+	pushl %edi
+	movl $UC_F3DEX2, %edi
 	andl $RDRAM_MASK, %eax
 	movl %eax, %esi
-	movl spmem+0xFDC, %ebx		# ucode_data_size
 	cmpl $0x1000, %ebx
 	jbe 1f
 	movl $0x1000, %ebx
 1:	subl $20, %ebx
 	jle 8f
-2:	movl %esi, %eax			# "ucode " then the name
+2:	movl %esi, %eax			# "ucode " then the name, or "S2D" anywhere
 	call gbyte
-	cmpb $'u', %al
+	cmpb $'S', %al
+	jne 6f
+	leal 1(%esi), %eax
+	call gbyte
+	cmpb $'2', %al
+	jne 3f
+	leal 2(%esi), %eax
+	call gbyte
+	cmpb $'D', %al
+	jne 3f
+	movl $UC_S2DEX, %edi
+	jmp 8f
+6:	cmpb $'u', %al
 	jne 3f
 	leal 1(%esi), %eax
 	call gbyte
@@ -1264,20 +1315,21 @@ gfx_ucode_kind:
 	call gbyte
 	cmpb $'2', %al
 	jne 8f
-	movl $UC_S2DEX, uc_kind
+	movl $UC_S2DEX, %edi
 	jmp 8f
 5:	leal 7(%esi), %eax
 	call gbyte
 	cmpb $'3', %al
 	jne 8f
-	movl $UC_L3DEX, uc_kind
+	movl $UC_L3DEX, %edi
 	jmp 8f
 3:	incl %esi
 	decl %ebx
 	jnz 2b
-8:	popl %esi
+8:	movl %edi, %eax
+	popl %edi
+	popl %esi
 	popl %ebx
-9:	movl uc_kind, %eax
 	ret
 
 gbyte:					# eax = guest RDRAM address -> al
@@ -1285,3 +1337,222 @@ gbyte:					# eax = guest RDRAM address -> al
 	andl $RDRAM_MASK, %eax
 	movb rdram(%eax), %al
 	ret
+
+# ------------------------------------------------------------------ S2DEX backgrounds
+
+# BG_COPY (0A) / BG_1CYC (09): w1 = uObjBg.  Fields (guest halfwords):
+# imageX u10.5, imageW u10.2, frameX s10.2, frameW u10.2, the same four for
+# Y, imagePtr, imageLoad, fmt/siz bytes, imagePal, imageFlip, and for
+# BG_1CYC scaleW/scaleH u5.10.  The image wraps at its size; the frame is
+# clipped to the scissor.  RGBA16 images only (OoT's JPEG backgrounds).
+	.bss
+bg_s:		.space 4		# struct address
+bg_iw:		.space 4		# image size in pixels
+bg_ih:		.space 4
+bg_ix:		.space 4		# image origin, 1/1024 pixel
+bg_iy:		.space 4
+bg_fx:		.space 4		# frame origin, pixels
+bg_fy:		.space 4
+bg_x0:		.space 4		# clipped frame [x0, x1) x [y0, y1)
+bg_x1:		.space 4
+bg_y0:		.space 4
+bg_y1:		.space 4
+bg_sw:		.space 4		# source step per pixel, 1/1024
+bg_sh:		.space 4
+bg_img:		.space 4
+bg_flip:	.space 4
+bg_row:		.space 4		# source row address
+	.text
+
+bg_h:					# eax = halfword index -> eax (u16)
+	leal (%eax,%eax), %eax
+	addl bg_s, %eax
+	xorl $2, %eax
+	andl $RDRAM_MASK, %eax
+	movzwl rdram(%eax), %eax
+	ret
+
+g_bg:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	pushl %ebp
+	shrl $24, %eax
+	movl %eax, %ebx			# 9 = scaled, 10 = copy
+	movl %edx, %eax
+	call segaddr
+	movl %eax, bg_s
+	leal 22(%eax), %ecx		# fmt, siz bytes at +22, +23
+	xorl $3, %ecx
+	andl $RDRAM_MASK, %ecx
+	movzbl rdram(%ecx), %ecx
+	leal 23(%eax), %edx
+	xorl $3, %edx
+	andl $RDRAM_MASK, %edx
+	movzbl rdram(%edx), %edx
+	testl %ecx, %ecx		# RGBA
+	jnz .Lbg_fmt
+	cmpl $2, %edx			# 16b
+	jne .Lbg_fmt
+	movl bg_s, %eax
+	addl $16, %eax
+	andl $RDRAM_MASK & ~3, %eax
+	movl rdram(%eax), %eax
+	call segaddr
+	movl %eax, bg_img
+	movl $13, %eax
+	call bg_h
+	andl $1, %eax			# G_BG_FLAG_FLIPS
+	movl %eax, bg_flip
+	movl $1024, bg_sw
+	movl $1024, bg_sh
+	cmpl $9, %ebx
+	jne 1f
+	movl $14, %eax
+	call bg_h
+	movl %eax, bg_sw
+	movl $15, %eax
+	call bg_h
+	movl %eax, bg_sh
+1:	xorl %eax, %eax			# imageX << 5
+	call bg_h
+	shll $5, %eax
+	movl %eax, bg_ix
+	movl $4, %eax
+	call bg_h
+	shll $5, %eax
+	movl %eax, bg_iy
+	movl $1, %eax
+	call bg_h
+	shrl $2, %eax
+	jz .Lbg_out
+	movl %eax, bg_iw
+	movl $5, %eax
+	call bg_h
+	shrl $2, %eax
+	jz .Lbg_out
+	movl %eax, bg_ih
+	movl $2, %eax			# frame x: s10.2
+	call bg_h
+	movswl %ax, %esi
+	movl $3, %eax
+	call bg_h
+	leal (%esi,%eax), %edi
+	sarl $2, %esi
+	sarl $2, %edi
+	movl %esi, bg_fx
+	cmpl sc_x0, %esi
+	jge 2f
+	movl sc_x0, %esi
+2:	cmpl sc_x1, %edi
+	jle 3f
+	movl sc_x1, %edi
+3:	movl %esi, bg_x0
+	movl %edi, bg_x1
+	movl $6, %eax
+	call bg_h
+	movswl %ax, %esi
+	movl $7, %eax
+	call bg_h
+	leal (%esi,%eax), %edi
+	sarl $2, %esi
+	sarl $2, %edi
+	movl %esi, bg_fy
+	cmpl sc_y0, %esi
+	jge 4f
+	movl sc_y0, %esi
+4:	cmpl sc_y1, %edi
+	jle 5f
+	movl sc_y1, %edi
+5:	movl %esi, bg_y0
+	movl %edi, bg_y1
+	movl bg_y0, %ebp		# ebp = screen y
+.Lbg_y:
+	cmpl bg_y1, %ebp
+	jge .Lbg_out
+	movl %ebp, %eax			# ty = (iy + (y - fy) * sh) >> 10 mod ih
+	subl bg_fy, %eax
+	imull bg_sh, %eax
+	addl bg_iy, %eax
+	shrl $10, %eax
+	xorl %edx, %edx
+	divl bg_ih
+	movl %edx, %eax
+	imull bg_iw, %eax
+	addl %eax, %eax
+	addl bg_img, %eax
+	movl %eax, bg_row
+	movl bg_x0, %ebx		# ebx = screen x
+.Lbg_x:
+	cmpl bg_x1, %ebx
+	jge .Lbg_next
+	movl %ebx, %eax			# tx
+	subl bg_fx, %eax
+	imull bg_sw, %eax
+	addl bg_ix, %eax
+	shrl $10, %eax
+	xorl %edx, %edx
+	divl bg_iw
+	cmpl $0, bg_flip
+	je 6f
+	notl %edx
+	addl bg_iw, %edx		# iw - 1 - tx
+6:	leal (%edx,%edx), %eax
+	addl bg_row, %eax
+	xorl $2, %eax
+	andl $RDRAM_MASK, %eax
+	movzwl rdram(%eax), %esi	# RGBA5551
+	movl %ebp, %eax			# destination
+	imull cimg_w, %eax
+	addl %ebx, %eax
+	cmpl $3, cimg_size
+	je 7f
+	addl %eax, %eax
+	addl cimg_addr, %eax
+	xorl $2, %eax
+	andl $RDRAM_MASK, %eax
+	movw %si, rdram(%eax)
+	jmp 8f
+7:	shll $2, %eax			# 32 bpp: expand to RGBA8888
+	addl cimg_addr, %eax
+	andl $RDRAM_MASK & ~3, %eax
+	movl %esi, %edx
+	shrl $11, %edx			# r
+	shll $27, %edx
+	movl %esi, %ecx
+	shrl $6, %ecx
+	andl $31, %ecx
+	shll $19, %ecx
+	orl %ecx, %edx
+	movl %esi, %ecx
+	shrl $1, %ecx
+	andl $31, %ecx
+	shll $11, %ecx
+	orl %ecx, %edx
+	testl $1, %esi
+	jz 9f
+	orl $0xFF, %edx
+9:	movl %edx, rdram(%eax)
+8:	incl %ebx
+	jmp .Lbg_x
+.Lbg_next:
+	incl %ebp
+	jmp .Lbg_y
+.Lbg_fmt:
+	.ifdef DEBUG
+	cmpl $0, bg_warned
+	jne .Lbg_out
+	movl $1, bg_warned
+	DMSG "gfx: background format not supported\n"
+	.endif
+.Lbg_out:
+	popl %ebp
+	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+	.ifdef DEBUG
+	.bss
+bg_warned:	.space 4
+	.text
+	.endif

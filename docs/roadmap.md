@@ -5,7 +5,7 @@ Targets, tested in parallel:
 - `papermario.n64` — Paper Mario (NMQP, PAL, v64, CIC-6103, entry
   `0x80125C00`): F3DEX2, naudio, FlashRAM.
 - `marioparty.n64` — Mario Party 3 (NMVP, PAL, v64, CIC-6102, entry
-  `0x80000400`): F3DEX2 (also ships S2DEX/L3DEX, not seen in use yet),
+  `0x80000400`): F3DEX2 (also ships S2DEX/L3DEX; S2DEX backgrounds `BG_COPY`/`BG_1CYC` are implemented, sprites are not),
   naudio, 16 Kbit EEPROM. Boots through the intro to the title.
 
 | # | Milestone | State |

@@ -1069,7 +1069,11 @@ sp_task_start:
 	je 1f
 	cmpl $2, %eax
 	je 2f
-	DMSG "sp: task type "
+	cmpl $4, %eax
+	jne 4f
+	call jpeg_task
+	jmp 3f
+4:	DMSG "sp: task type "
 	DHEX %eax
 	DNL
 	jmp 3f
