@@ -147,8 +147,35 @@ c_ctc1:	FIELD_FS %eax
 	orl $F_E, %edx
 	andl %edx, %eax
 	testl $0x3F, %eax
-	jnz exc_fpe
+	jnz 1f
 9:	ret
+1:	# The trap is taken with the next instruction already decoded: Cause.CE
+	# is its coprocessor if it is a COPz instruction, else 0 (n64-systemtest
+	# "Fire exception through CTC1 (followed by MFC1/MFC2)").
+	xorl %ecx, %ecx
+	movl pc, %eax
+	cmpl $-1, pc_hi
+	jne 2f
+	cmpl $0x80000000, %eax
+	jb 2f
+	cmpl $0xC0000000, %eax
+	jae 2f
+	andl $0x1FFFFFFC, %eax
+	call rd32
+	shrl $26, %eax
+	movl %eax, %edx
+	andl $0x3C, %edx
+	cmpl $0x10, %edx
+	jne 2f
+	andl $3, %eax
+	shll $28, %eax
+	movl %eax, %ecx
+2:	movl cop0+C0_CAUSE*4, %edx
+	andl $~0x30000000, %edx
+	orl %ecx, %edx
+	movl %edx, cop0+C0_CAUSE*4
+	movl $1, exc_keep_ce
+	jmp exc_fpe
 
 # fpu_rm -- x87 control word from FCSR.RM (nearest, zero, +inf, -inf)
 fpu_rm:	movl fcr31, %eax

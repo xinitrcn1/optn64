@@ -767,14 +767,12 @@ eq_rs_imm:
 # branch_taken: npc = cur_pc + 4 + (imm << 2); the next instruction is the
 # delay slot.  branch_skip (likely, not taken): the delay slot is skipped.
 	.globl branch_taken, branch_skip, jump_to
-branch_taken:				# cur + 4 + (imm << 2), 64-bit
-	F_IMM %eax
-	shll $2, %eax
-	cltd
-	addl $4, %eax
-	adcl $0, %edx
-	addl cur_pc, %eax
-	adcl cur_hi, %edx
+branch_taken:				# pc + (imm << 2), 64-bit: pc is the
+	F_IMM %eax			# next fetch, which in a jump's delay
+	shll $2, %eax			# slot is the jump target (n64-systemtest
+	cltd				# "Within delay slot of J")
+	addl pc, %eax
+	adcl pc_hi, %edx
 jump_to:				# npc = edx:eax
 	movl %eax, npc
 	movl %edx, npc_hi

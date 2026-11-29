@@ -42,6 +42,7 @@ ds_next:	.space 4		# the next one will be
 fcr31:		.space 4
 fcr0:		.space 4
 llbit:		.space 4
+	.globl exc_keep_ce
 exc_keep_ce:	.space 4
 c0_latch:	.space 8		# last value written to COP0 (unused regs read it)
 cyc_lo:		.space 4		# CPU cycles since power-on
@@ -552,23 +553,16 @@ random_now:
 	subl rnd_base, %eax
 	movl cop0+C0_WIRED*4, %ebx
 	movl $32, %ecx
-	subl %ebx, %ecx			# period
+	subl %ebx, %ecx			# period 32 - Wired
 	jg 1f
-	movl $64, %ecx			# Wired beyond 31
-	xorl %edx, %edx
+	addl $64, %ecx			# Wired > 31: 31..0, 63..Wired: 96 - Wired
+1:	xorl %edx, %edx
 	divl %ecx
 	movl $31, %eax
 	subl %edx, %eax
 	andl $63, %eax
 	popl %ebx
 	ret
-1:	xorl %edx, %edx
-	divl %ecx
-	movl $31, %eax
-	subl %edx, %eax
-	popl %ebx
-	ret
-
 # c0_write(eax=register, edx:ecx = value (high:low))
 	.globl c0_write
 c0_write:
@@ -618,9 +612,9 @@ c0_write:
 .Lw_wired:
 	andl $63, %ecx
 	movl %ecx, cop0+C0_WIRED*4
-	movl icount, %eax		# Random restarts at 31
-	incl %eax			# (it moves on with this instruction)
-	movl %eax, rnd_base
+	movl icount, %eax		# Random restarts at 31 once the write
+	addl $2, %eax			# lands, two pipeline stages later
+	movl %eax, rnd_base		# (n64-systemtest "Random (decrement)")
 	ret
 
 # COP0 instructions.  In user/supervisor mode they need Status.CU0.
