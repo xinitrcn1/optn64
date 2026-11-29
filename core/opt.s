@@ -1629,3 +1629,415 @@ load_helper:	.long 0, th_mem_r32, th_mem_r16, th_mem_r16, th_mem_r8, th_mem_r8
 store_helper:	.long th_mem_w32, th_mem_w16, th_mem_w8
 store_align:	.long 3, 1, 0
 	.text
+
+# ------------------------------------------------------------------ cold code
+# Paths that almost never run (slice-end yields) go to a separate area, so
+# the hot path of a block can fall straight into the next block.
+
+	.set COLD_SIZE,		0x00400000
+	.section .jit, "awx", @nobits
+	.balign 64
+jitc:		.space COLD_SIZE
+	.globl jitc_end
+jitc_end:
+	.bss
+	.globl cold_ptr
+cold_ptr:	.space 4
+main_save:	.space 4
+host_save:	.space 4
+	.text
+
+# opt_cold_reset -- empty the cold area (code cache flush)
+	.globl opt_cold_reset
+opt_cold_reset:
+	movl $jitc, cold_ptr
+	ret
+
+# cold_on / cold_off -- emit into the cold area (not counted as fast path)
+cold_on:
+	cmpl $0, cold_ptr
+	jne 1f
+	movl $jitc, cold_ptr
+1:	movl jit_ptr, %eax
+	movl %eax, main_save
+	movl cold_ptr, %eax
+	movl %eax, jit_ptr
+	movl c_host, %eax
+	movl %eax, host_save
+	movl $1, in_stub
+	ret
+cold_off:
+	movl jit_ptr, %eax
+	movl %eax, cold_ptr
+	movl main_save, %eax
+	movl %eax, jit_ptr
+	movl host_save, %eax
+	movl %eax, c_host
+	movl $0, in_stub
+	ret
+
+# exit_pc(eax=guest pc) -- leave compiled code for the dispatcher at pc
+# (the register cache is written back already)
+exit_pc:
+	movl %eax, fv+K_ARG0*4
+	movl $tpl_X_PCEXIT, %eax
+	jmp emit_tpl
+
+# ------------------------------------------------------------------ edges
+
+# prof_begin -- profile builds: incl of a record counter, patched by
+# prof_end(eax = host instructions still to come on this path)
+	.bss
+prof_pos:	.space 4
+	.text
+prof_begin:
+	.ifdef PROFILE
+	pushl in_stub
+	movl $1, in_stub
+	movl $0xFF, xo			# incl abs (address patched later)
+	movl $0, xr
+	movl $0, xa
+	call E_RA
+	popl in_stub
+	movl jit_ptr, %eax
+	subl $4, %eax
+	movl %eax, prof_pos
+	.endif
+	ret
+prof_end:
+	.ifdef PROFILE
+	pushl c_host
+	addl %eax, c_host
+	movl c_n, %eax
+	movl %eax, fv+K_CYC*4
+	call prof_new
+	popl c_host
+	movl prof_pos, %edx
+	movl %eax, (%edx)
+	.endif
+	ret
+
+# charge -- subl $c_n, cyc_left
+charge:
+	movl $5, xr
+	movl $cyc_left, xa
+	movl c_n, %eax
+	movl %eax, xi
+	jmp E_AI
+
+# jmp_label(eax=leader index) -- jmp to a unit label (fixed up at the end)
+jmp_label:
+	pushl %eax
+	call jmp32
+	jmp 1f
+# jcc_label(eax=cc, edx=leader index)
+jcc_label:
+	pushl %edx
+	call jcc32
+1:	movl $-4, (%eax)		# rel32 = target - P - 4 after fixup
+	pushl %edi
+	movl %eax, %edi
+	movl 4(%esp), %eax
+	call fixup_add
+	popl %edi
+	addl $4, %esp
+	ret
+
+# opt_goto(eax=leader index, edx=its vaddr) -- internal edge after the
+# block's last instruction: charge, yield at the slice end, else jump
+	.globl opt_goto
+opt_goto:
+	pushl %ebx
+	pushl %esi
+	movl %eax, %ebx
+	movl %edx, %esi
+	call opt_flush
+	movl cur, %eax			# next block: fall through
+	incl %eax
+	cmpl %eax, %ebx
+	jne 1f
+	call prof_begin
+	call charge
+	movl $0xE, %eax			# jle cold
+	call jcc32
+	pushl %eax
+	xorl %eax, %eax
+	call prof_end
+	call cold_on
+	movl (%esp), %eax
+	call patch_here
+	movl %esi, %eax
+	call exit_pc
+	call cold_off
+	addl $4, %esp
+	jmp 9f
+1:	call prof_begin
+	call charge
+	movl $0xF, %eax
+	movl %ebx, %edx
+	call jcc_label
+	xorl %eax, %eax
+	call prof_end
+	movl $1, in_stub		# slice over: inline exit (never falls on)
+	pushl c_host
+	movl %esi, %eax
+	call exit_pc
+	popl c_host
+	movl $0, in_stub
+9:	popl %esi
+	popl %ebx
+	ret
+
+# ------------------------------------------------------------------ branches
+
+# insn_dest(eax=insn) -> eax = GPR it may write (0: none); conservative
+	.globl insn_dest
+insn_dest:
+	movl %eax, %edx
+	shrl $26, %edx
+	jz 1f
+	cmpl $1, %edx			# REGIMM: link forms
+	je 2f
+	cmpl $3, %edx
+	je 2f
+	movl %edx, %ecx
+	subl $0x02, %ecx		# j, beq.. (2..7), likely (0x14..0x17)
+	cmpl $6, %ecx
+	jb 3f
+	cmpl $0x14, %edx
+	jb 4f
+	cmpl $0x17, %edx
+	jbe 3f
+	cmpl $0x28, %edx		# stores except sc
+	jb 4f
+	cmpl $0x2F, %edx
+	jbe 3f
+	cmpl $0x39, %edx
+	je 3f
+	cmpl $0x3D, %edx
+	je 3f
+	cmpl $0x3F, %edx
+	je 3f
+4:	shrl $16, %eax			# rt
+	andl $31, %eax
+	ret
+1:	shrl $11, %eax			# rd
+	andl $31, %eax
+	ret
+2:	movl $31, %eax
+	ret
+3:	xorl %eax, %eax
+	ret
+
+	.bss
+	.globl br_cc, br_a, br_b
+br_cc:		.space 4		# x86 condition code of "taken"
+br_a:		.space 4		# operands: guest registers (b = 0 for zero-compares)
+br_b:		.space 4
+	.text
+
+# br_kind_of(eax=insn) -> eax = x86 cc of the taken condition, 0 if not a
+# plain compare branch (beq bne blez bgtz bltz bgez and their likely forms);
+# br_a / br_b set
+	.globl br_kind_of
+br_kind_of:
+	movl %eax, %edx
+	shrl $21, %edx
+	andl $31, %edx
+	movl %edx, br_a
+	movl %eax, %edx
+	shrl $16, %edx
+	andl $31, %edx
+	movl %edx, br_b
+	movl %eax, %ecx
+	shrl $26, %ecx
+	cmpl $1, %ecx
+	je 1f
+	andl $~0x10, %ecx		# likely forms 0x14..0x17 -> 0x04..0x07
+	subl $4, %ecx
+	cmpl $4, %ecx
+	jae 9f
+	cmpl $2, %ecx
+	jb 2f
+	movl $0, br_b			# blez / bgtz: against zero
+2:	movl br_cc_pri(,%ecx,4), %eax
+	ret
+1:	cmpl $3, %edx			# REGIMM rt 0..3: bltz bgez bltzl bgezl
+	ja 9f
+	andl $1, %edx
+	movl $0, br_b
+	movl br_cc_rim(,%edx,4), %eax
+	ret
+9:	xorl %eax, %eax
+	ret
+	.section .rodata
+br_cc_pri:	.long 0x4, 0x5, 0xE, 0xF	# je jne jle jg
+br_cc_rim:	.long 0xC, 0xD			# jl jge
+	.text
+
+# br_cmp -- emit the compare of br_a with br_b (cache flushed) and leave the
+# x86 condition in br_cc (the swap keeps beq/bne valid); eax = 0, or 1
+# (nothing emitted) if both are constants
+br_cmp:
+	pushl %ebx
+	movl br_a, %eax
+	call g_src
+	movl %ecx, o_akind
+	movl %edx, o_aval
+	movl br_b, %eax
+	call g_src
+	movl %ecx, o_bkind
+	movl %edx, o_bval
+	cmpl $1, o_akind
+	jne 3f
+	cmpl $1, %ecx
+	jne 2f
+	movl $1, %eax			# both constant: the caller decides
+	popl %ebx
+	ret
+2:	movl o_aval, %eax		# a constant only (beq/bne): swap
+	xchgl %eax, o_bval
+	movl %eax, o_aval
+	movl o_akind, %eax
+	xchgl %eax, o_bkind
+	movl %eax, o_akind
+3:	cmpl $0, o_akind		# a in memory, b not an immediate: a -> %eax
+	je 4f
+	cmpl $1, o_bkind
+	je 4f
+	movl $EAX, %eax
+	movl o_akind, %ecx
+	movl o_aval, %edx
+	call mov_desc
+	movl $0, o_akind
+	movl $EAX, o_aval
+4:	cmpl $1, o_bkind
+	jne 5f
+	movl $7, xr			# cmp a, $imm (83/81 /7)
+	movl o_bval, %eax
+	movl %eax, xi
+	movl o_aval, %eax
+	cmpl $0, o_akind
+	jne 6f
+	movl %eax, xm
+	call E_RI
+	jmp 8f
+6:	movl %eax, xa
+	call E_AI
+	jmp 8f
+5:	movl o_aval, %eax		# a register: cmp r(a), r/m(b)
+	movl %eax, xr
+	movl o_bval, %eax
+	cmpl $0, o_bkind
+	jne 7f
+	movl %eax, xm
+	movl $0x3B, xo
+	call E_RR
+	jmp 8f
+7:	movl %eax, xa
+	movl $0x3B, xo
+	call E_RA
+8:	xorl %eax, %eax
+	popl %ebx
+	ret
+
+
+# opt_brcode(eax = leader index of "taken", edx = of "not taken", ecx =
+# taken pc, ebx = not-taken pc) -- after the delay slot of a plain compare
+# branch (br_a, br_b, br_cc set; cache flushed; operands not both constant):
+# charge once, yield to the dispatcher at the slice end (cold), else compare
+# and jump; falls into the next block when that is the not-taken one
+	.globl opt_brcode
+	.bss
+ob_t:	.space 4
+ob_n:	.space 4
+ob_tpc:	.space 4
+ob_npc:	.space 4
+	.text
+opt_brcode:
+	movl %eax, ob_t
+	movl %edx, ob_n
+	movl %ecx, ob_tpc
+	movl %ebx, ob_npc
+	call prof_begin
+	call charge
+	movl $0xE, %eax			# jle cold: compare there and exit
+	call jcc32
+	pushl %eax
+	call cold_on
+	movl (%esp), %eax
+	call patch_here
+	call br_cmp
+	movl br_cc, %eax
+	call jcc32
+	pushl %eax
+	movl ob_npc, %eax
+	call exit_pc
+	popl %eax
+	call patch_here
+	movl ob_tpc, %eax
+	call exit_pc
+	call cold_off
+	addl $4, %esp
+	call br_cmp			# hot: compare, jump
+	movl br_cc, %eax
+	movl ob_t, %edx
+	call jcc_label
+	movl cur, %eax
+	incl %eax
+	cmpl ob_n, %eax
+	je 1f
+	movl ob_n, %eax
+	call jmp_label
+1:	xorl %eax, %eax
+	jmp prof_end
+
+# opt_brl_test -- branch likely: compare and jump to the returned rel32
+# (eax, patch with patch_here) when NOT taken
+	.globl opt_brl_test
+opt_brl_test:
+	call br_cmp
+	movl br_cc, %eax
+	xorl $1, %eax
+	jmp jcc32
+	.globl patch_here
+
+# opt_entry(eax=block vaddr, edx=body) -> eax = entry for blk_tab: in the
+# cold area, the header word (vaddr, checked by every lookup) and a jmp to
+# the body.  Profile builds count it as one host instruction, no guest ones.
+	.globl opt_entry
+opt_entry:
+	pushl %ebx
+	pushl %esi
+	movl %edx, %esi
+	movl %eax, %ebx
+	call cold_on
+	movl %ebx, %eax			# header
+	call od
+	movl jit_ptr, %ebx		# entry
+	.ifdef PROFILE
+	pushl c_n
+	pushl c_host
+	pushl c_blk
+	movl $0, c_n
+	movl $0, c_host
+	movl $0, c_blk
+	call prof_begin
+	movl $1, %eax
+	call prof_end
+	popl c_blk
+	popl c_host
+	popl c_n
+	.endif
+	call jmp32
+	pushl %eax
+	movl %esi, %edx			# rel32 to the body
+	subl %eax, %edx
+	subl $4, %edx
+	popl %eax
+	movl %edx, (%eax)
+	call cold_off
+	movl %ebx, %eax
+	popl %esi
+	popl %ebx
+	ret

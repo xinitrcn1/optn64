@@ -255,6 +255,7 @@ timer_fire:
 	.globl cpu_run
 cpu_run:
 	movl $jit, jit_ptr
+	call opt_cold_reset
 	call timer_resched
 	call reschedule
 	movl %esp, disp_esp
@@ -933,6 +934,7 @@ jit_flush:
 	jb 1b
 	call unit_reset
 	movl $jit, jit_ptr
+	call opt_cold_reset
 	popl %edi
 	ret
 
@@ -1130,6 +1132,7 @@ plog_n:		.space 4
 plog:		.space PLOG_MAX*4
 	.text
 # prof_new() -> eax = &count of a new record (keeps every other register)
+	.globl prof_new
 prof_new:
 	pushl %ecx
 	pushl %edx

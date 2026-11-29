@@ -38,6 +38,7 @@ nlead:		.space 4
 work:		.space MAXL*4
 nwork:		.space 4
 lbl_code:	.space MAXLBL*4		# code address per leader / label
+ent_code:	.space MAXL*4		# entry stub per leader (blk_tab)
 nlbl:		.space 4
 bend:		.space MAXL*4		# vaddr after each block's last insn
 fx_p:		.space MAXFX*4
@@ -53,6 +54,7 @@ nunits:		.space 4
 win_lo:		.space 4
 win_hi:		.space 4
 ninsn:		.space 4
+	.globl cur
 cur:		.space 4		# leader index being compiled
 br_pc:		.space 4
 br_tgt:		.space 4
@@ -346,7 +348,10 @@ emit_block:
 	call emit_tpl
 	addl $8, %esi
 	jmp .Leb_done
-6:	call emit_cur			# the branch itself (bflag / link / btarget)
+6:	call try_fbranch		# compare branches and j: fused edges
+	testl %eax, %eax
+	jnz 12f
+	call emit_cur			# the branch itself (bflag / link / btarget)
 	cmpl $OK_BRL, br_kind		# likely: not taken skips the delay slot
 	jne 7f
 	call new_label
@@ -407,6 +412,132 @@ emit_block:
 	popl %ebx
 	ret
 
+
+# ------------------------------------------------------------------ fused branches
+
+# try_fbranch(esi=branch pc, br_kind/br_tgt set, cache flushed) -> eax = 1
+# if the branch, its delay slot and both edges were emitted (opt.s): plain
+# compare branches (and likely forms) and j, with every target in the unit.
+# The condition is tested by one cmp/jcc on the cached operands instead of
+# bflag, and the block is charged once.
+try_fbranch:
+	pushl %ebx
+	pushl %edi
+	leal 4(%esi), %eax		# delay slot taken by a fused epilogue
+	cmpl fuse_skip, %eax
+	je .Lfb_no
+	movl br_tgt, %eax		# taken target inside the unit
+	call lead_find
+	testl %eax, %eax
+	js .Lfb_no
+	movl %eax, %ebx
+	cmpl $OK_J, br_kind
+	je .Lfb_j
+	movl c_insn, %eax
+	call br_kind_of
+	testl %eax, %eax
+	jz .Lfb_no
+	movl %eax, br_cc
+	leal 8(%esi), %eax		# not-taken target inside the unit
+	call lead_find
+	testl %eax, %eax
+	js .Lfb_no
+	movl %eax, %edi
+	cmpl $0, br_a			# both $zero: decided now
+	jne 1f
+	cmpl $0, br_b
+	jne 1f
+	movl br_cc, %eax		# je jge jle: taken; jne jl jg: never
+	cmpl $4, %eax
+	je .Lfb_always
+	cmpl $0xD, %eax
+	je .Lfb_always
+	cmpl $0xE, %eax
+	je .Lfb_always
+	cmpl $OK_BRL, br_kind
+	je .Lfb_never_l
+	jmp .Lfb_never
+1:	cmpl $OK_BRL, br_kind
+	je .Lfb_likely
+	movl 4(%esi), %eax		# delay slot must leave the operands alone
+	call insn_dest
+	testl %eax, %eax
+	jz 2f
+	cmpl br_a, %eax
+	je .Lfb_no
+	cmpl br_b, %eax
+	je .Lfb_no
+2:	incl c_n			# the branch
+	call fb_delay
+	call opt_flush
+	movl %ebx, %eax
+	movl %edi, %edx
+	movl br_tgt, %ecx
+	pushl %ebx
+	leal 8(%esi), %ebx
+	call opt_brcode
+	popl %ebx
+	jmp .Lfb_yes
+.Lfb_likely:
+	incl c_n
+	call opt_brl_test		# not taken: skip the delay slot
+	pushl %eax
+	pushl c_host
+	call fb_delay
+	movl %ebx, %eax
+	movl br_tgt, %edx
+	call opt_goto
+	popl c_host
+	popl %eax
+	call patch_here
+	movl %edi, %eax
+	leal 8(%esi), %edx
+	call opt_goto
+	jmp .Lfb_yes
+.Lfb_never_l:				# bnel $0,$0: delay slot never runs
+	addl $2, c_n
+	jmp 3f
+.Lfb_never:
+	incl c_n
+	call fb_delay
+3:	movl %edi, %eax
+	leal 8(%esi), %edx
+	call opt_goto
+	jmp .Lfb_yes
+.Lfb_j:
+	movl c_insn, %eax		# j only (jal leaves the unit)
+	shrl $26, %eax
+	cmpl $2, %eax
+	jne .Lfb_no
+.Lfb_always:
+	incl c_n
+	call fb_delay
+	movl %ebx, %eax
+	movl br_tgt, %edx
+	call opt_goto
+.Lfb_yes:
+	movl $1, %eax
+	popl %edi
+	popl %ebx
+	ret
+.Lfb_no:
+	xorl %eax, %eax
+	popl %edi
+	popl %ebx
+	ret
+
+# fb_delay -- the delay slot of the branch at esi
+fb_delay:
+	leal 1(%esi), %eax		# EPC = branch | 1
+	movl %eax, c_epc
+	leal 4(%esi), %eax
+	call decode_at
+	movl c_op, %ecx
+	cmpb $OK_NORMAL, 8(%ecx)
+	jne 1f
+	jmp emit_insn
+1:	incl c_n			# branch in a delay slot: a nop
+	ret
 
 # ------------------------------------------------------------------ fusion
 # try_fuse(esi=pc, not a delay slot) -> eax = instructions consumed (0: none)
@@ -1167,11 +1298,7 @@ unit_compile:
 	xorl %ebx, %ebx
 5:	cmpl nlead, %ebx
 	jae 6f
-	movl jit_ptr, %eax		# header: the block's vaddr
-	movl lead(,%ebx,4), %edx
-	movl %edx, (%eax)
-	addl $4, %eax
-	movl %eax, jit_ptr
+	movl jit_ptr, %eax		# blocks are contiguous: one falls into the next
 	movl %eax, lbl_code(,%ebx,4)
 	movl %ebx, %eax
 	call emit_block
@@ -1188,14 +1315,23 @@ unit_compile:
 	movl %eax, (%edi)
 	incl %ebx
 	jmp 7b
-8:	xorl %ebx, %ebx			# entries, write tracking, registry
+8:	xorl %ebx, %ebx			# entry stubs (cold): header word, jmp body
+15:	cmpl nlead, %ebx
+	jae 16f
+	movl lead(,%ebx,4), %eax
+	movl lbl_code(,%ebx,4), %edx
+	call opt_entry
+	movl %eax, ent_code(,%ebx,4)
+	incl %ebx
+	jmp 15b
+16:	xorl %ebx, %ebx			# entries, write tracking, registry
 	movl $0xFFFFFFFF, %esi		# lo
 	xorl %edi, %edi			# hi
 9:	cmpl nlead, %ebx
 	jae 10f
 	movl lead(,%ebx,4), %eax
 	subl $KSEG0, %eax
-	movl lbl_code(,%ebx,4), %edx
+	movl ent_code(,%ebx,4), %edx
 	movl %edx, blk_tab(%eax)
 	cmpl %esi, %eax
 	jae 11f
@@ -1279,6 +1415,8 @@ unit_entry:
 	jne 1f
 	movl jit_ptr, %eax
 	cmpl $jit_end - JIT_RESERVE, %eax
+	jae 1f
+	cmpl $jitc_end - JIT_RESERVE, cold_ptr
 	jb 2f
 1:	movl $0, jit_full
 	call jit_flush
@@ -1292,6 +1430,8 @@ unit_entry:
 	js 4f
 	movl jit_ptr, %eax		# keep room; never flush ahead of time
 	cmpl $jit_end - JIT_RESERVE, %eax
+	jae 4f
+	cmpl $jitc_end - JIT_RESERVE, cold_ptr
 	jae 4f
 	decl naot
 	movl naot, %ecx
