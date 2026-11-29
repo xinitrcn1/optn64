@@ -17,14 +17,15 @@
 	# 93.75 MHz CPU clock / 50 or 60 fields.  The clock counts instructions.
 	.set CPU_HZ,		93750000
 	.set VI_CLOCK_PAL,	49656530
-	.set SP_TASK_CYC,	20000		# RSP task latency seen by the game
+	.set SP_TASK_CYC,	10000		# RSP task latency seen by the game (ticks)
 	# Cartridge DMA time: with the usual domain 1 timings (LAT 0x40, PWD
-	# 0x12, RLS 3, PGS 7) the PI moves about 5 MB/s, ~18 CPU cycles a byte.
+	# 0x12, RLS 3, PGS 7) the PI moves about 5 MB/s, ~18 CPU cycles a byte
+	# (PI_CYC_* are in ticks of CPI cycles).
 	# Games rely on it: OoT's pause reloads gameplay_keep over memory the
 	# previous frame's display list still reads, which is safe only because
 	# the RSP runs that list long before the 350 KB transfer lands.
-	.set PI_CYC_BYTE,	18
-	.set PI_CYC_SETUP,	2000
+	.set PI_CYC_BYTE,	18 / CPI
+	.set PI_CYC_SETUP,	2000 / CPI
 
 	.set EV_VI, 0
 	.set EV_AI, 2
@@ -487,9 +488,9 @@ ai_start:
 	shrl $2, %eax			# stereo s16 frames
 	movl ai_regs+4*4, %ecx		# DACRATE
 	andl $0x3FFF, %ecx
-	incl %ecx			# frames * CPU_HZ * (dacrate+1) / VI_CLOCK
+	incl %ecx			# frames * TICK_HZ * (dacrate+1) / VI_CLOCK
 	imull %ecx, %eax
-	movl $CPU_HZ/1000, %ecx
+	movl $TICK_HZ/1000, %ecx
 	mull %ecx
 	movl $VI_CLOCK_PAL/1000, %ecx
 	cmpl %ecx, %edx
@@ -1202,7 +1203,7 @@ rcp_init:
 	movl $0x40, ri_regs+4		# RI_CONFIG
 	movl $0x00063634, ri_regs+4*4	# RI_REFRESH
 	movl $0x80, dp_regs+3*4
-	movl $CPU_HZ, %eax
+	movl $TICK_HZ, %eax
 	xorl %edx, %edx
 	divl vi_hz
 	movl %eax, field_cyc

@@ -81,7 +81,7 @@ slice_start:	.space 4
 slice:		.space 4
 time_hi:	.space 4		# wraps of now, for Count
 last_now:	.space 4
-count_off:	.space 4		# Count = now/2 + count_off
+count_off:	.space 4		# Count = now + count_off (a tick is a Count tick)
 	.globl ev_time, ev_on
 ev_time:	.space EV_N*4
 ev_on:		.space EV_N*4
@@ -222,11 +222,6 @@ ev_handler:
 # count_now() -> eax = COP0 Count
 count_now:
 	call time_now
-	movl time_hi, %edx
-	cmpl last_now, %eax
-	jae 1f
-	incl %edx
-1:	shrdl $1, %edx, %eax
 	addl count_off, %eax
 	ret
 
@@ -238,9 +233,9 @@ timer_resched:
 	cmpl $0x20000000, %edx
 	jbe 1f
 	movl $0x20000000, %edx		# far away: re-check later
-1:	addl %edx, %edx			# Count runs at half the clock
+1:	testl %edx, %edx		# ticks are Count ticks
 	jnz 2f
-	movl $0x40000000, %edx		# just matched: next match is a wrap away
+	movl $0x20000000, %edx		# just matched: next match is a wrap away
 2:	movl $EV_TIMER, %eax
 	jmp ev_schedule
 

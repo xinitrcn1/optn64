@@ -73,6 +73,7 @@ static void usage(void)
 	    "              [--dl-at N] [--gfx-at N] [--ctl]\n"
 	    "  --ctl reads commands on stdin between frames (emulation waits):\n"
 	    "    run N | hold HEX | tap HEX N | mash HEX LEN GAP COUNT | src FILE |\n"
+	    "    poke ADDR HEXBYTES |\n"
 	    "    shot FILE.ppm | state | dl | gfx | quit\n"
 	    "              game.n64\n"
 	    "  --press holds controller word bits (layout.def BTN_* << 16) for LEN\n"
@@ -161,6 +162,16 @@ static bool ctl_wait(uint32_t frame)
 		} else if (!strcmp(cmd, "gfx")) {
 			send_msg(MSG_DBGREQ, &(uint32_t){ 3 }, 4);
 			printf("graphics capture requested\n");
+		} else if (!strcmp(cmd, "poke") && sscanf(line, "%*s %lx", &word) == 1) {
+			/* poke ADDR HEXBYTES: write guest bytes at ADDR (KSEG0 or physical) */
+			char hex[1024] = "";
+			sscanf(line, "%*s %*s %1023s", hex);
+			for (size_t k = 0; hex[k] && hex[k + 1]; k += 2) {
+				char b[3] = { hex[k], hex[k + 1], 0 };
+				uint32_t req[3] = { 4, (uint32_t)word + (uint32_t)(k / 2),
+						    (uint32_t)strtoul(b, nullptr, 16) };
+				send_msg(MSG_DBGREQ, req, sizeof req);
+			}
 		} else if (cmd[0] == '#') {
 			continue;
 		} else if (!strcmp(cmd, "mash")) {

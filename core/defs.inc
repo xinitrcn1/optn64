@@ -14,6 +14,15 @@
 # Debug-only diagnostics to fd 2.  In release builds these expand to nothing.
 # DMSG "text"     -- write text, all registers and flags preserved
 # DHEX reg/mem    -- write a 32-bit value as 8 hex digits, preserved
+# Time: the scheduler counts ticks of CPI CPU cycles, and every guest
+# instruction costs one tick.  A VR4300 running game code averages well
+# over one cycle per instruction (cache misses, RDRAM latency, multiply and
+# divide stalls); charging 1 made game code finish too early relative to
+# the RSP, DMA and VI (OoT's pause raced its own display list).  With
+# CPI = 2 a tick is also exactly one COP0 Count tick.
+	.set CPI,		2
+	.set TICK_HZ,		93750000 / CPI
+
 	.macro DMSG s
 	.ifdef DEBUG
 	.pushsection .rodata.dbg, "a"

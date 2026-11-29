@@ -176,7 +176,18 @@ wait_input:
 	.ifdef DEBUG
 	cmpl $MSG_DBGREQ, %eax
 	jne 5f
-	cmpl $4, %edx
+	cmpl $12, %edx			# {4, guest address, byte}: poke RDRAM
+	jne 10f
+	movl $dbg_what, %edx
+	movl $12, %ecx
+	call read_full
+	movl dbg_what+4, %eax
+	xorl $3, %eax
+	andl $0x007FFFFF, %eax
+	movb dbg_what+8, %cl
+	movb %cl, rdram(%eax)
+	jmp 1b
+10:	cmpl $4, %edx
 	jne 5f
 	movl $dbg_what, %edx
 	movl $4, %ecx
@@ -215,7 +226,7 @@ wait_input:
 	.ifdef DEBUG
 	.bss
 dbg_req:	.space 4
-dbg_what:	.space 4
+dbg_what:	.space 12
 dbg_hdr:	.space MSG_HDR + 16
 	.text
 # dbg_blob(eax=name zstr, edx=data, ecx=len) -- MSG_DBGDUMP to the shim
