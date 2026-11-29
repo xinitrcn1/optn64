@@ -876,6 +876,8 @@ em_tgt:	.space 8
 em_dry:	.space 4
 em_wet:	.space 4
 em_gain: .space 16
+em_gl:	.space 4			# volumes em_gain is for (none: 0x10000)
+em_gr:	.space 4
 	.text
 # EMIX base, gain -- buf[base + k] = clamp(buf + (src * gain) >> 15)
 # (esi = src, ebp = k)
@@ -894,6 +896,13 @@ em_gain: .space 16
 .macro EMGAINS
 	movswl em_val+2, %ebx		# l_vol = value0 >> 16
 	movswl em_val+6, %edi		# r_vol
+	cmpl em_gl, %ebx		# the same volumes as the last gains
+	jne .Lemg0\@
+	cmpl em_gr, %edi
+	je .Lemg2\@
+.Lemg0\@:
+	movl %ebx, em_gl
+	movl %edi, em_gr
 	xorl %eax, %eax			# gains: l*dry r*dry l*wet r*wet, each
 	movl %eax, em_gain		# clamp((x + 0x4000) >> 15); 0 when dry
 	movl %eax, em_gain+4		# or wet is 0
@@ -940,6 +949,7 @@ em_gain: .space 16
 	.endm
 
 a_envmix:
+	movl $0x10000, em_gl		# (no volume is this: gains recomputed)
 	movswl au_w0, %eax
 	movl %eax, au_vol+4
 	movl au_w1, %eax
