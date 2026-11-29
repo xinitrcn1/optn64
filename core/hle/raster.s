@@ -592,7 +592,14 @@ wrap:
 	.set TP_DEC,	68	# decoder (eax = s, ecx = row, esi = tp) -> eax
 	.set TP_ULSI,	72	# origin, texels (copy mode)
 	.set TP_ULTI,	76
-	.set TP_SZ,	80
+	.set TP_CKS,	80	# 3-point filter: s0, t0 of the texels below
+	.set TP_CKT,	84
+	.set TP_C00,	88	# their colours
+	.set TP_C10,	92
+	.set TP_C01,	96
+	.set TP_C11,	100
+	.set TP_C11V,	104	# c11 decoded
+	.set TP_SZ,	108
 
 	.bss
 	.balign 4
@@ -603,7 +610,6 @@ ts_ft:	.space 4
 ts_x0:	.space 4
 ts_x1:	.space 4
 ts_r0:	.space 4
-ts_c:	.space 12
 ts_wp:	.space 4			# weights of P, Q
 ts_wq:	.space 4
 ts_tmp:	.space 4
@@ -669,6 +675,8 @@ tp_prep:
 	movl T_ULT(%esi), %eax
 	shrl $2, %eax
 	movl %eax, TP_ULTI(%edi)
+	movl $0x7FFFFFFF, TP_CKS(%edi)	# (no s0 is this: none cached)
+	movl $0, TP_C11V(%edi)
 	movzbl T_CMS(%esi), %eax
 	movzbl T_MASKS(%esi), %edx
 	movl T_CLAMPS(%esi), %ecx
@@ -880,11 +888,26 @@ ts_run:
 	andl $31, %ecx
 	movl %ecx, ts_ft
 	sarl $16, %eax
+	sarl $16, %edx
+	cmpl TP_CKS(%esi), %eax		# the same texels as the last sample (a
+	jne .Lbil_miss			# magnified texture): only the weights
+	cmpl TP_CKT(%esi), %edx		# change
+	jne .Lbil_miss
+	addl %ecx, %ebx
+	cmpl $32, %ebx
+	jb .Lbil_sel
+	cmpl $0, TP_C11V(%esi)		# (c11 not decoded yet)
+	jne .Lbil_sel
+	jmp .Lbil_dec
+.Lbil_miss:
+	movl %eax, TP_CKS(%esi)
+	movl %edx, TP_CKT(%esi)
+.Lbil_dec:
+	movl $0, TP_C11V(%esi)
 	leal 1(%eax), %ebx
 	TPWRAP %eax, TP_SLO, TP_SHI, TP_SMIR, TP_SAND
 	TPWRAP %ebx, TP_SLO, TP_SHI, TP_SMIR, TP_SAND
 	movl %eax, %ebp			# ebp = s0, ebx = s1 (wrapped)
-	sarl $16, %edx
 	leal 1(%edx), %edi
 	TPWRAP %edx, TP_TLO, TP_THI, TP_TMIR, TP_TAND
 	TPWRAP %edi, TP_TLO, TP_THI, TP_TMIR, TP_TAND
@@ -899,17 +922,28 @@ ts_run:
 	xorl %ebp, %eax
 	movl ts_r0, %ecx
 	call *TP_DEC(%esi)
-	movl %eax, ts_c
+	movl %eax, TP_C00(%esi)
 	movl ts_x0, %eax		# c10
 	xorl %ebx, %eax
 	movl ts_r0, %ecx
 	call *TP_DEC(%esi)
-	movl %eax, ts_c+4
+	movl %eax, TP_C10(%esi)
 	movl ts_x1, %eax		# c01
 	xorl %ebp, %eax
 	movl %edi, %ecx
 	call *TP_DEC(%esi)
-	movl %eax, ts_c+8
+	movl %eax, TP_C01(%esi)
+	movl ts_fs, %eax
+	addl ts_ft, %eax
+	cmpl $32, %eax
+	jb .Lbil_sel
+	movl ts_x1, %eax		# c11 (upper triangle)
+	xorl %ebx, %eax
+	movl %edi, %ecx
+	call *TP_DEC(%esi)
+	movl %eax, TP_C11(%esi)
+	movl $1, TP_C11V(%esi)
+.Lbil_sel:
 	pushl %esi
 	movl ts_fs, %ebp
 	movl ts_ft, %ecx
@@ -918,9 +952,9 @@ ts_run:
 	jae .Lupper
 	movl %ebp, ts_wp		# c00 + (c10 - c00)*fs + (c01 - c00)*ft
 	movl %ecx, ts_wq
-	movl ts_c, %ebx
-	movl ts_c+4, %ecx
-	movl ts_c+8, %edx
+	movl TP_C00(%esi), %ebx
+	movl TP_C10(%esi), %ecx
+	movl TP_C01(%esi), %edx
 	jmp .Lmix
 .Lupper:				# c11 + (c01 - c11)*(32-fs) + (c10 - c11)*(32-ft)
 	negl %ebp
@@ -929,13 +963,9 @@ ts_run:
 	negl %ecx
 	addl $32, %ecx
 	movl %ecx, ts_wq
-	movl ts_x1, %eax		# c11
-	xorl %ebx, %eax
-	movl %edi, %ecx
-	call *TP_DEC(%esi)
-	movl %eax, %ebx
-	movl ts_c+8, %ecx
-	movl ts_c+4, %edx
+	movl TP_C11(%esi), %ebx
+	movl TP_C01(%esi), %ecx
+	movl TP_C10(%esi), %edx
 .Lmix:	# per channel: base + ((P - base)*wp + (Q - base)*wq) >> 5; base %ebx,
 	# P %ecx, Q %edx; the result gathers in %ebp from the top
 	TSCH
