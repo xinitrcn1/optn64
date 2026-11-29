@@ -577,8 +577,8 @@ hook_kind:	.space 4		# 0 none, 1 return at once
 blk_hook:	.space 4		# the hook of the block being compiled
 unit_epc:	.space 4		# the unit's entry
 hp_cache:	.space 4
+	.macro T_MARK n			# (compile phase timers: DEBUG + PHASES)
 	.ifdef DEBUG
-	.macro T_MARK n
 	.ifdef PHASES
 	pushl %eax
 	pushl %edx
@@ -590,7 +590,9 @@ hp_cache:	.space 4
 	popl %edx
 	popl %eax
 	.endif
+	.endif
 	.endm
+	.ifdef DEBUG
 	.globl st_ph
 st_ph:		.space 8*4
 ph_t0:		.space 4
