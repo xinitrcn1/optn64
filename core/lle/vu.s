@@ -1302,45 +1302,52 @@ s_hv:	movl $4, %ecx			# element bytes, shifted right by 7
 	jb 1b
 	ret
 
-l_fv:	movl $4, %ecx			# fourths into a temporary, then bytes
-	call ls_decode			# e .. e+7 of it into vt
+# LFV (n64-systemtest's measured form): temp element n = byte at
+# (addr & ~7) + ((addr & 7) + off[n]) & 15, << 7, with offsets
+# +e, 4-e, 8-e, 12-e, 8-e, 12-e, -e, 4-e; then bytes e .. e + min(8, 16-e)
+# of the temporary go to vt
+	.section .rodata
+lfv_off:	.byte 0, 4, 8, 12, 8, 12, 0, 4
+lfv_sgn:	.byte 1, 0, 0, 0, 0, 0, 0, 0	# 1: + e, 0: - e
+	.text
+l_fv:	movl $4, %ecx
+	call ls_decode
 	movl ls_addr, %edi
 	movl %edi, %ebp
-	andl $7, %ebp
-	subl ls_e, %ebp
+	andl $7, %ebp			# misalignment
 	andl $~7, %edi
 	xorl %esi, %esi
-1:	leal (%ebp,%esi,4), %eax
-	andl $15, %eax
+1:	movzbl lfv_off(%esi), %eax
+	addl %ebp, %eax
+	cmpb $0, lfv_sgn(%esi)
+	je 2f
+	addl ls_e, %eax
+	jmp 3f
+2:	subl ls_e, %eax
+3:	andl $15, %eax
 	addl %edi, %eax
 	call dmem_r8
 	shll $7, %eax
 	movw %ax, tmpv(,%esi,2)
-	leal 8(%ebp,%esi,4), %eax
-	andl $15, %eax
-	addl %edi, %eax
-	call dmem_r8
-	shll $7, %eax
-	movw %ax, tmpv+8(,%esi,2)
 	incl %esi
-	cmpl $4, %esi
+	cmpl $8, %esi
 	jb 1b
 	movl ls_e, %esi
 	leal 8(%esi), %edi
 	cmpl $16, %edi
-	jbe 2f
+	jbe 4f
 	movl $16, %edi
-2:	cmpl %edi, %esi
-	jae 3f
+4:	cmpl %edi, %esi
+	jae 5f
 	movl %esi, %eax
 	xorl $1, %eax
-	movb tmpv(%eax), %dl
+	movb tmpv(%eax), %cl		# (vb_addr uses edx)
 	movl %esi, %eax
 	call vb_addr
-	movb %dl, (%eax)
+	movb %cl, (%eax)
 	incl %esi
-	jmp 2b
-3:	ret
+	jmp 4b
+5:	ret
 
 	.section .rodata
 	.balign 4
@@ -1376,26 +1383,8 @@ s_fv:	movl $4, %ecx
 	jb 1b
 	ret
 
-l_wv:	movl $4, %ecx			# bytes 16 - e .. e + 15 (mod 16), one per
-	call ls_decode			# consecutive DMEM byte of the block
-	movl ls_addr, %edi
-	movl $16, %esi
-	subl ls_e, %esi
-	movl ls_e, %ebp
-	addl $16, %ebp
-1:	cmpl %ebp, %esi
-	jae 2f
-	movl %esi, %eax
-	call vb_addr
-	pushl %eax
-	movl %edi, %eax
-	call dmem_r8
-	popl %edx
-	movb %al, (%edx)
-	incl %esi
-	incl %edi
-	jmp 1b
-2:	ret
+l_wv:	ret				# LWV does nothing on hardware
+
 s_wv:	movl $4, %ecx			# bytes e .. e+15 to the block, wrapping
 	call ls_decode			# from addr & 7
 	movl ls_addr, %edi
