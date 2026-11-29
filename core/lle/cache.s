@@ -360,17 +360,17 @@ i_hit:	testl $1, ic_flags(,%edx,4)
 	jmp .Lc_done
 3:	orl $1, dc_flags(,%esi,4)
 	jmp .Lc_done
-.Ld_cde:				# the line becomes paddr's, valid and dirty
-	movl dc_tag(,%esi,4), %eax	# (a line already holding it is left
-	movl %edi, %ecx			#  alone; another dirty one is written
-	shrl $12, %ecx			#  back first)
-	cmpl %ecx, %eax
+.Ld_cde:				# Create Dirty Exclusive, as measured: a
+	movl dc_tag(,%esi,4), %eax	# line already holding paddr is left
+	movl %edi, %ecx			# alone; otherwise a dirty victim is
+	shrl $12, %ecx			# written back and the line takes paddr,
+	cmpl %ecx, %eax			# valid but (sic) not dirty
 	jne 1f
 	testl $1, dc_flags(,%esi,4)
 	jnz .Lc_done
 1:	call dc_writeback
 	movl %ecx, dc_tag(,%esi,4)
-	movl $3, dc_flags(,%esi,4)
+	movl $1, dc_flags(,%esi,4)
 	jmp .Lc_done
 .Ld_hinv:
 	call d_hit

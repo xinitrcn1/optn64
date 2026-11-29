@@ -127,9 +127,8 @@ xlat:
 	jae .Ladderr
 	jmp .Ltlb
 
-.Ladderr:				# AdEL / AdES: BadVAddr, Context, XContext
-	call set_badvaddr
-	call set_context
+.Ladderr:				# AdEL / AdES: BadVAddr, Context,
+	call tlb_fault_regs		# XContext and EntryHi as for TLB faults
 	movl $EXC_ADEL, %eax
 	cmpl $ACC_STORE, xa_acc
 	jne 1f
