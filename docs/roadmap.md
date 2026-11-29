@@ -12,6 +12,7 @@ Target: `papermario.n64` (NMQP, PAL, v64 byte order, CIC-6103, entry
 | M4 | VI scan-out of the RDRAM colour image | done (integer, 16/32 bpp) |
 | M5 | RSP HLE task dispatch; F3DEX2 + RDP command subset, software rasterizer | done — intro logos and prologue render |
 | M6 | Paper Mario title screen | done — prologue, title, file select |
+| M2b | Function units, chained exits, $sp/$fp in host registers, lazy high words, specialised templates | done |
 | M7 | libultra signature matching and native replacements (UltraHLE-style) | |
 | M8 | Audio HLE → SDL3 audio stream | done — naudio ABI, 32 kHz stereo |
 | M8b | Optional SSE template variants selected by CPUID | |
@@ -19,4 +20,6 @@ Target: `papermario.n64` (NMQP, PAL, v64 byte order, CIC-6103, entry
 
 ## Speed
 
-Debug build, headless, i5-9400: ~112 VI fields/s in game (PAL needs 50).
+Debug build, headless, i5-9400: 13,000 fields from boot into Peach's castle
+(prologue, file select, house, castle) in 108 s, ~120 fields/s (PAL needs
+50); ~500 dispatcher entries per field.

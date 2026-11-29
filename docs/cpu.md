@@ -4,94 +4,143 @@
 
 Generated and hand-written code runs on a **Pentium Pro (i686)**: integer
 ops, CMOV, x87 with FCOMI/FUCOMI. Every core file is assembled with
-`as --32 -march=i686`, so any MMX/SSE instruction is a build error. SSE
-paths may be added later as optional variants chosen at run time.
+`as --32 -march=i686`, so any MMX/SSE instruction is a build error.
 
-## Guest state (`core/cpu.s`)
+## Memory layout and registers
 
-The core is static and not position-independent. Guest registers sit at
-absolute addresses: `gpr` (32 × 8 bytes, low word first), `r_hi`, `r_lo`,
-`fpr` (32 × 8), `fcr31`, `cop0` (32 × 4), `pc`. Generated code addresses
-them directly, so no register is reserved.
+`core/core.ld` links RDRAM at host `0x80000000` and SP memory at
+`0xA4000000`, the same addresses as their KSEG0 / KSEG1 guest views. Guest
+memory is word-native (see [architecture.md](architecture.md)), so an
+aligned guest word at a KSEG0 address is the host dword at that address.
 
-## Translation
+While compiled code runs:
 
-`cpu_run` is the dispatcher. It translates `pc` through `vtlb_r`, looks
-the RDRAM physical address up in `blk_tab` (one entry per word; a block
-records its virtual address in the word before its code), compiles on a
-miss, and `call`s the block. A block runs until:
+| Guest | Host |
+|---|---|
+| `$sp` (r29) | `%esp` |
+| `$fp` (r30) | `%ebp` |
+| other GPRs, HI/LO, FPRs, COP0 | memory (`gpr`, `r_hi`, `fpr`, `cop0`) |
 
-- a branch or jump plus its delay slot,
-- a block-ending op (MTC0, TLB writes, ERET, SYSCALL...),
-- the end of its 4 KiB page, or 128 instructions.
+Because `$sp` is a valid host pointer, loads and stores with base `$sp` are
+single host moves with no page-table lookup (byte/halfword offsets are
+`imm^3` / `imm^2`, valid because `$sp` is 8-aligned). The stack never holds
+code, so these stores skip write tracking.
 
-The block subtracts its length from `cyc_left`, sets `pc` and returns.
-`beq r0,r0,.` with a nop delay slot compiles to an idle exit that ends
-the time slice.
+Core helpers (slow paths, COP0, unaligned accesses...) are reached through
+generated **thunks**: a thunk pops its return address, spills `$sp`/`$fp`
+to `gpr[]`, runs the helper on the host stack (`host_sp`), and reloads the
+two registers. Helpers and exceptions therefore always see the guest
+registers in `gpr[]`, and nothing but one transient return address is ever
+written below the guest stack pointer. `enter_code` loads `$sp`/`$fp`; the
+`EXIT` sequence spills them and returns to the dispatcher.
 
-Per-instruction x86 comes from `tools/mips.spec` through
-`tools/genrec.py`, using copy-and-patch (Xu & Kjolstad, OOPSLA 2021).
-Each template is AT&T assembly whose operands are undefined *hole*
-symbols:
+Consequences for a host port: interrupts or signals delivered on the user
+stack while guest code runs would land below guest `$sp` in RDRAM (the core
+installs no signal handlers), and linear memory must exist at the two fixed
+addresses.
+
+## Lazy high words
+
+The VR4300 has 64-bit GPRs, but Paper Mario's code is 32-bit (o32, 32-bit
+GPR ABI). 32-bit operations write only the low word. 64-bit producers
+(`ld`, `dsll`, `daddu`, `mfhi`, `lwu`...) write the low word, the high word
+and a **tag** equal to the low word. A 64-bit consumer uses the stored high
+word only while the tag still equals the low word, else the sign extension
+of the low word (`GETHI`, branch-free with `cmove`). Comparisons, branches
+and 32-bit ops read the low word only, which is exact for sign-extended
+values; the only inexact case is a 32-bit consumer of a genuinely 64-bit
+value. Hand-written helpers call `gpr_canon` before reading a high word.
+
+## Templates
+
+Per-instruction x86 comes from `tools/mips.spec` through `tools/genrec.py`,
+using copy-and-patch (Xu & Kjolstad, OOPSLA 2021). Templates are AT&T
+assembly whose operands are undefined *hole* symbols:
 
 | Hole | Value patched in |
 |---|---|
-| `RS RT RD` (`+4` for the high word) | `&gpr[n]` |
+| `RS RT RD` | low word of GPR n: memory, or `%esp`/`%ebp` by variant |
+| `RSH RTH RDH`, `RST RTT RDT` | stored high word, tag |
 | `FS FT FD` / `FSD FTD FDD` | FPR address, 32/64-bit view, per Status.FR |
-| `SIMM SIMMHI UIMM SA LUI LUIHI` | immediates |
-| `PC LINK TARGET EPC INSN CYC ARG0` | addresses and counts |
+| `SIMM SIMMHI SIMMB SIMMH UIMM SA LUI` | immediates |
+| `PC LINK TARGET EPC INSN CYC ARG0 ARG1` | addresses and counts |
+| `J0 J1` | PC-relative jump targets inside a unit |
 
 GNU as emits a relocation for every hole. The generator turns those into
-patch entries `{offset, kind, size}`. Relocations against core symbols
-stay link-time constants, and `call helper` becomes a run-time rel32
-patch. At run time, `emit_tpl` copies the bytes and adds `fv[kind]` to
-each hole. Ops the spec marks `hop` are a template calling a helper with
-`eax = insn`, `edx = epc`.
+patch entries `{offset, kind, size}`; relocations against core symbols stay
+link-time constants; `call helper` becomes a call to the helper's thunk.
 
-Writes whose destination is `r0` are not emitted. Delay slots are emitted
-inline. `EPC` for a delay-slot instruction is the branch address | 1,
-which `cpu_exception` turns into `Cause.BD`.
+The generator builds, for every template that names `RS`/`RT`/`RD`, up to
+27 variants (each field bound to memory, `%esp` or `%ebp`). `alt` templates
+specialise ops by operand pattern (`rs=rt`, `rt=0`, `rs=sp`, ...):
+`addiu $sp,$sp,-32` is `addl $-32,%esp`, `addiu rt,rt,imm` is one
+read-modify-write `addl`, `lw rt,off($sp)` is `movl off(%esp)` plus the
+store to `rt`, moves and `li` are one or two moves. `select_tpl` picks the
+first matching alternate, then the variant for the instruction's binding.
 
-## Memory
+## Function units
 
-See [architecture.md](architecture.md#memory-representation) for the
-word-native layout. `vtlb_r`/`vtlb_w` (one entry per 4 KiB virtual page)
-hold `host_page - guest_page`. Templates do one table load and one test
-before the access. A zero entry takes the slow path (`mem_r*`/`mem_w*`
-in `core/mem.s`), which translates through KSEG0/1 or the 32-entry TLB
-and dispatches to RDRAM, SP memory, ROM, PIF RAM or the RCP registers.
-TLB pages are installed into the tables lazily and dropped on any TLB or
-ASID change.
+`cpu_run` is the dispatcher. On a miss at a KSEG0 RDRAM address it calls
+`unit_entry` (`core/unit.s`):
 
-## Self-modifying code
+1. **Discovery.** A worklist walk from the entry collects block leaders:
+   branch targets and fall-throughs, return points after `jal`/`jalr`, the
+   instruction after MTC0-like ops, and `j` targets inside a ±64 KiB window.
+   `jal` targets go to an ahead-of-time queue.
+2. **Emission.** Leaders are emitted in address order. Each block is
+   preceded by a header word (its address) and registered in `blk_tab`, so
+   the dispatcher, returns (`jr $ra`) and other units can enter anywhere.
+   Edges: `U_GOTO` (direct jump inside the unit), `U_FAR` (constant target
+   outside: inline `blk_tab` lookup, then `jmp`), `U_JR` (register target,
+   inline lookup), `U_IFNOT` (conditional split, delay slots inline; likely
+   branches skip the slot when not taken). Each edge charges the block's
+   instruction count to `cyc_left` and yields to the dispatcher only when
+   the slice is over. Jumps to blocks emitted later are fixed up at the end.
+3. **Ahead of time.** Up to 64 queued call targets are compiled right
+   after the unit, so a freshly DMA'd overlay is compiled as a whole the
+   first time it is entered.
 
-When a block is compiled, its RDRAM page is marked in `page_code` and the
-page's `vtlb_w` entries are cleared. The first store to the page then
-takes the slow path, which forgets the page's blocks (`code_invalidate`)
-and restores fast writes. PI, SI and SP DMA into RDRAM invalidate their
-range directly. Old code stays in the cache until it fills (16 MiB), so a
-block that overwrites its own page still returns safely.
+Only cold misses, slice ends, MTC0/TLB/ERET/SYSCALL (which may change
+interrupt state) and code outside RDRAM return to the dispatcher; Paper
+Mario takes about 500 dispatcher entries per frame in game. Code outside
+KSEG0 RDRAM (TLB-mapped) is compiled one block at a time (`rec_block`).
 
-## Time
+`beq $0,$0,.` with a nop delay slot compiles to an idle exit that ends the
+time slice.
 
-The clock counts guest instructions (1 instruction = 1 cycle at
-93.75 MHz). `Count` runs at half of it. Events (VI field, Count=Compare,
-AI buffer end, RSP task end) shorten the current slice. The dispatcher
-runs due events when `cyc_left` reaches zero, and checks interrupts when
-`irq_check` is set.
+## Overlays and self-modifying code
+
+Compiled code is tracked per 256-byte line of RDRAM (`line_code`), pages
+with such lines have no `vtlb_w` entry. A store into such a page takes the
+slow path; if the line holds code, every unit overlapping the line is
+killed (its `blk_tab` entries cleared), the line is unmarked, and the page
+is made fast-write again once none of its lines hold code. PI, SI, SP and
+audio DMA into RDRAM do the same for their range. Killed code stays in the
+cache until it fills (16 MiB), so a unit that overwrites its own code still
+returns safely.
+
+## Time and interrupts
+
+The clock counts guest instructions (1 instruction = 1 cycle at 93.75 MHz).
+`Count` runs at half of it. Events (VI field, Count=Compare, AI buffer end,
+RSP task end) shorten the current slice. Raising an MI interrupt cuts the
+slice to zero (`slice_cut`, time unchanged), so chained code yields at its
+next edge and the dispatcher takes the interrupt.
 
 ## FPU (x87)
 
 The x87 control word keeps 53-bit precision, with rounding mirroring
-`FCR31.RM` (`fpu_cw`, updated by CTC1). Single-precision ops are computed
-at double precision and rounded again on store. For + − × ÷ √ that double
-rounding is innocuous (Figueroa, SIGNUM 1995). ROUND/TRUNC/CEIL/FLOOR
-load a fixed control word around `fistp`. ABS/NEG/MOV are integer bit
-operations. Compares use `fucomip`, whose flags match the MIPS
-unordered/equal/less predicates.
+`FCR31.RM` (`fpu_cw`, updated by CTC1). Single-precision ops are computed at
+double precision and rounded again on store; for + − × ÷ √ that double
+rounding is innocuous (Figueroa, SIGNUM 1995). ROUND/TRUNC/CEIL/FLOOR load a
+fixed control word around `fistp`. ABS/NEG/MOV are integer bit operations.
+Compares use `fucomip`. Before a block's first COP1-class instruction a
+check of `Status.CU1` raises Coprocessor Unusable, which libultra uses to
+save FPU state lazily per thread.
 
 ## Not modelled
 
-ADD/ADDI/SUB/DADD overflow traps, LL/SC link bit, address-error
-exceptions, cache instructions (write tracking covers them), and
-trap instructions (logged in debug builds and otherwise ignored).
+ADD/ADDI/SUB/DADD overflow traps, LL/SC link bit, address-error exceptions,
+cache instructions (write tracking covers them), trap instructions
+(logged in debug builds and otherwise ignored), and 32-bit consumers of
+genuinely 64-bit register values.
