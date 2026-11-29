@@ -73,16 +73,26 @@ sp_reg_w:
 	cmpl $7, %eax
 	je 3f
 	ret
+# The address registers are double-buffered: writes go to a pending copy;
+# reads show the current transfer's addresses until a length write starts
+# a DMA from the pending ones (krom RSPTest DMAAlignment-SP: "if only
+# RDRAM/SPMEM is written to, the values aren't visible when read"; a
+# second length write repeats the transfer from the same addresses)
 1:	andl $0x1FF8, %edx		# MEM_ADDR: bank + 8-aligned offset
-	movl %edx, sp_regs
+	movl %edx, sp_pmem
 	ret
 2:	andl $0x00FFFFF8, %edx		# DRAM_ADDR: 24 bits, 8-aligned
-	movl %edx, sp_regs+4
+	movl %edx, sp_pdram
 	ret
 3:	movl $0, sp_regs+7*4		# SEMAPHORE: any write releases
 	ret
 
 # CPU-side access at physical 0x04040000..0x040FFFFF
+	.bss
+	.globl sp_pmem, sp_pdram
+sp_pmem:	.space 4
+sp_pdram:	.space 4
+	.text
 	.globl sp_io_r, sp_io_w
 sp_io_r:
 	movl %eax, %edx
@@ -131,6 +141,10 @@ dm_skip:	.space 4
 # dma_params(edx = length register) -> dm_len/rows/skip; esi = bank,
 # edi = SP offset, ebp = RDRAM address
 dma_params:
+	movl sp_pmem, %eax		# the transfer starts from the pending
+	movl %eax, sp_regs		# addresses
+	movl sp_pdram, %eax
+	movl %eax, sp_regs+4
 	movl %edx, %eax
 	andl $0xFFF, %eax
 	orl $7, %eax
@@ -183,9 +197,11 @@ sp_dma_read:
 	addl $4, %ebp
 	subl $4, %ecx
 	jnz 2b
+	decl dm_rows			# skip between rows, not after the
+	jz 4f				# last (krom DMAAlignment-SP)
 	addl dm_skip, %ebp
-	decl dm_rows
-	jnz 1b
+	jmp 1b
+4:
 	popl %edx
 	call dma_done
 	popl %ebp
@@ -215,9 +231,11 @@ sp_dma_write:
 	addl $4, %ebp
 	subl $4, %ecx
 	jnz 2b
+	decl dm_rows			# skip between rows, not after the
+	jz 4f				# last (krom DMAAlignment-SP)
 	addl dm_skip, %ebp
-	decl dm_rows
-	jnz 1b
+	jmp 1b
+4:
 	popl %edx
 	call dma_done
 	popl %ebp

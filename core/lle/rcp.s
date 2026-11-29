@@ -237,6 +237,13 @@ vi_r:
 
 vi_w:
 	REGIX
+	.ifdef VIDBG
+	DMSG "viw|"
+	DHEX %eax
+	DMSG "|"
+	DHEX %edx
+	DNL
+	.endif
 	cmpl $4, %eax			# V_CURRENT write: acknowledge
 	je 1f
 	cmpl $14, %eax
