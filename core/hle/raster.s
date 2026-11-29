@@ -57,7 +57,6 @@ pp_zsrc:	.space 4		# &pix_z or &prim_z
 pp_zbias:	.space 4		# 0 or DECAL_BIAS
 pp_astg:	.space 4		# alpha compare or alpha coverage stage
 pp_nbl:		.space 4		# blends: 0, 1 (pp_bx) or 2 (and cycle 1's)
-pp_post:	.space 4		# pp_astg | pp_memrd | pp_nbl
 pp_fbr:		.space 4		# fb_read16 / 32
 pp_fbw:		.space 4		# fb_write16 / 32
 	.globl pp_tile
@@ -362,9 +361,6 @@ pp_setup:
 	movl pp_force, %eax		# 2-cycle: 1 + FORCE_BL, else FORCE_BL
 	addl pp_two, %eax
 	movl %eax, pp_nbl
-	orl pp_astg, %eax		# any stage after the combiner
-	orl pp_memrd, %eax
-	movl %eax, pp_post
 	movl $0, pp_cvgmix
 	movl $fb_read16, pp_fbr
 	movl $fb_write16, pp_fbw
@@ -1861,11 +1857,7 @@ pp_pixel:
 	je 6f
 	movl $pp_cx+CX_SZ, %esi
 	call cc_run
-6:	cmpl $0, pp_post		# no alpha stage, memory read or blend:
-	jne 7f				# COMB as it is
-	movl px+S_COMB*4, %eax
-	jmp 13f
-7:	cmpl $0, pp_astg		# alpha compare / alpha as coverage
+6:	cmpl $0, pp_astg		# alpha compare / alpha as coverage
 	jne .Lpp_alpha
 8:	cmpl $0, pp_memrd
 	je 9f
