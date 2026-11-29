@@ -139,77 +139,108 @@ count:
 	popl %eax
 1:	ret
 
-# e_op -- opcode xo (one byte, or 0x0F xx)
-e_op:
-	cmpl $0, in_stub		# (count, inline)
-	jne 2f
+# The encoder writes each instruction with whole stores at jit_ptr (held
+# in %edx inside a primitive, advanced once).  Stores may write a few bytes
+# past the instruction: they are overwritten by the next one (the code
+# areas keep slack at their ends).
+	.macro CNT			# one host instruction (not in a stub)
+	cmpl $0, in_stub
+	jne .Lcnt\@
 	incl c_host
-	movl o_cat, %eax
-	incl c_cat(,%eax,4)
-2:	movl xo, %eax
-	cmpl $0xFF, %eax
-	jbe 1f
-	shrl $8, %eax
-	OB
+	movl o_cat, %edx
+	incl c_cat(,%edx,4)
+.Lcnt\@:
+	.endm
+
+# OPB -- %eax = opcode bytes in memory order, %ecx = their count (1, 2)
+	.macro OPB
 	movl xo, %eax
-1:	OB
+	movl $1, %ecx
+	cmpl $0xFF, %eax
+	jbe .Lopb\@
+	xchgb %al, %ah			# 0F xx: high byte first
+	movl $2, %ecx
+.Lopb\@:
+	.endm
+
+# e_op -- opcode xo (one byte, or two, high first)
+e_op:
+	CNT
+	OPB
+	movl jit_ptr, %edx
+	movl %eax, (%edx)
+	addl %ecx, jit_ptr
 	ret
 
 # E_RR: xo, ModRM(11, xr, xm)
 E_RR:
-	call e_op
+	CNT
+	OPB
+	movl jit_ptr, %edx
+	movl %eax, (%edx)
+	addl %ecx, %edx
 	movl xr, %eax
 	shll $3, %eax
 	orl xm, %eax
 	orl $0xC0, %eax
-	OB
+	movb %al, (%edx)
+	incl %edx
+	movl %edx, jit_ptr
 	ret
 
 # E_RA: xo, ModRM(00, xr, 101), disp32 xa
 E_RA:
-	call e_op
+	CNT
+	OPB
+	movl jit_ptr, %edx
+	movl %eax, (%edx)
+	addl %ecx, %edx
 	movl xr, %eax
 	shll $3, %eax
 	orl $5, %eax
-	OB
+	movb %al, (%edx)
 	movl xa, %eax
-	OD
+	movl %eax, 1(%edx)
+	addl $5, %edx
+	movl %edx, jit_ptr
 	ret
 
 # E_RM: xo, ModRM(xr, [xm + xa]) with the short forms (SIB for %esp)
 E_RM:
-	call e_op
+	CNT
+	OPB
 	pushl %ebx
+	movl jit_ptr, %edx
+	movl %eax, (%edx)
+	addl %ecx, %edx
+	movl xr, %eax			# ModRM without mod
+	shll $3, %eax
+	orl xm, %eax
 	movl xa, %ecx
-	xorl %ebx, %ebx			# mod
 	testl %ecx, %ecx
 	jnz 1f
 	cmpl $EBP, xm
-	jne 3f
-1:	movl $1, %ebx
-	leal 128(%ecx), %eax
-	cmpl $256, %eax
-	jb 3f
-	movl $2, %ebx
-3:	movl %ebx, %eax
-	shll $6, %eax
-	movl xr, %edx
-	shll $3, %edx
-	orl %edx, %eax
-	orl xm, %eax
-	OB
+	je 1f
+	xorl %ebx, %ebx			# mod 00: no displacement
+	jmp 3f
+1:	leal 128(%ecx), %ebx
+	cmpl $256, %ebx
+	jae 2f
+	orl $0x40, %eax			# mod 01: disp8
+	movl $1, %ebx
+	jmp 3f
+2:	orl $0x80, %eax			# mod 10: disp32
+	movl $4, %ebx
+3:	movb %al, (%edx)
+	incl %edx
 	cmpl $ESP, xm
 	jne 4f
-	movl $0x24, %eax
-	OB
-4:	movl xa, %eax
-	cmpl $1, %ebx
-	jb 5f
-	ja 6f
-	OB
-	jmp 5f
-6:	call od
-5:	popl %ebx
+	movb $0x24, (%edx)		# SIB for %esp
+	incl %edx
+4:	movl %ecx, (%edx)		# the displacement (its bytes, if any)
+	addl %ebx, %edx
+	movl %edx, jit_ptr
+	popl %ebx
 	ret
 
 # E_RI: ALU /xr on register xm with immediate xi (83 ib or 81 id)
