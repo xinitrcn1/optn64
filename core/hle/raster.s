@@ -49,6 +49,7 @@ pp_force:	.space 4
 pp_bl:		.space 8*4		# P A M B for cycle 0, then cycle 1
 pp_memrd:	.space 4
 pp_cvgmix:	.space 4		# this pixel blends by its alpha coverage
+pp_shd:		.space 4		# shade read per pixel
 	.globl pp_tile
 pp_tile:	.space 4		# tile number for TEXEL0
 pp_t0:		.space 4		# tile pointers
@@ -314,6 +315,27 @@ pp_setup:
 	movl $pp_bl+16, %esi
 	movl $pp_bx+BX_SZ, %edi
 	call bx_build
+	# shade needed per pixel: a combiner input or the blender's A
+	movl $8, %ecx
+	cmpl $0, pp_two
+	je 2f
+	movl $16, %ecx
+2:	xorl %edx, %edx
+	cmpl $2, pp_bl+4
+	je 4f
+	cmpl $2, pp_bl+20
+	je 4f
+3:	movl pp_cc-4(,%ecx,4), %edx
+	cmpl $px+S_SHADE*4, %edx
+	je 4f
+	cmpl $px+S_SHADEA*4, %edx
+	je 4f
+	decl %ecx
+	jnz 3b
+	xorl %edx, %edx
+	jmp 5f
+4:	movl $1, %edx
+5:	movl %edx, pp_shd
 
 	movl pp_tile, %eax		# tile pointers
 	shll $6, %eax
@@ -2020,8 +2042,7 @@ span_tex:	.space 4		# texture coordinates needed
 span_sq:	.space 4		# floats at the current chunk start
 span_tq:	.space 4
 span_q:		.space 4
-span_s:		.space 4		# fixed 16.16
-span_t:		.space 4
+
 span_ds:	.space 4
 span_dt:	.space 4
 span_n:		.space 4		# pixels left in the chunk
@@ -2314,6 +2335,35 @@ ceil_half:
 	faddp
 	.endm
 
+# SPAN_Z -- pix_z = depth, clamped to 0..0xFFFF
+	.macro SPAN_Z
+	movl span_fix, %eax
+	sarl $8, %eax
+	js .Lszlo\@
+	cmpl $0xFFFF, %eax
+	ja .Lszhi\@
+.Lszb\@:
+	movl %eax, pix_z
+	.pushsection .text, 1
+.Lszlo\@:
+	xorl %eax, %eax
+	jmp .Lszb\@
+.Lszhi\@:
+	movl $0xFFFF, %eax
+	jmp .Lszb\@
+	.popsection
+	.endm
+
+# SPAN_ST -- s, t, chunk count and pixel address to the next pixel
+	.macro SPAN_ST
+	movl span_ds, %eax
+	addl %eax, pix_s
+	movl span_dt, %eax
+	addl %eax, pix_t
+	decl span_n
+	PIX_NEXT
+	.endm
+
 # span -- pixels [tri_x, tri_xe) of row tri_y
 span:
 	pushl %ebx
@@ -2344,66 +2394,75 @@ span:
 	fstps span_tq
 	ATTR_AT A_Q
 	fstps span_q
-	call persp_point		# span_s/t at the first pixel
+	call persp_point		# pix_s/t at the first pixel
 1:	fstp %st(0)
 	fstp %st(0)
 	movl tri_y, %edx
 	movl tri_x, %eax
 	call pix_at
-	movl $0, span_n
-.Lspx:
-	movl tri_x, %eax
-	cmpl tri_xe, %eax
-	jge .Lspan_end
+	movl tri_xe, %ebx		# ebx = pixels left
+	subl tri_x, %ebx
+	movl $0, span_n			# (no texture: never a chunk)
 	cmpl $0, span_tex
-	je 2f
+	jne 1f
+	movl $0x7FFFFFFF, span_n
+1:	cmpl $0, pp_shd
+	je .Lspx_flat
+.Lspx:
 	cmpl $0, span_n
-	jne 2f
-	call persp_chunk		# next 8 pixels: s/t steps
-2:	movl span_fix, %eax		# depth
-	sarl $8, %eax
-	jns 3f
-	xorl %eax, %eax
-3:	cmpl $0xFFFF, %eax
-	jbe 4f
-	movl $0xFFFF, %eax
-4:	movl %eax, pix_z
-	xorl %ebx, %ebx			# shade bytes, clamped
-5:	movl span_fix+4(,%ebx,4), %eax
+	je .Lsp_chunk
+.Lsp_chb:
+	SPAN_Z
+	.irp i, 0, 1, 2, 3		# shade bytes, clamped
+	movl span_fix+4+\i*4, %eax
 	sarl $16, %eax
-	jns 6f
-	xorl %eax, %eax
-6:	cmpl $255, %eax
-	jbe 7f
-	movl $255, %eax
-7:	movb %al, px+S_SHADE*4(%ebx)
-	incl %ebx
-	cmpl $4, %ebx
-	jb 5b
-	movl span_s, %eax
-	movl %eax, pix_s
-	movl span_t, %eax
-	movl %eax, pix_t
+	js .Lsp_lo\i
+	cmpl $255, %eax
+	ja .Lsp_hi\i
+.Lsp_b\i:
+	movb %al, px+S_SHADE*4+\i
+	.endr
 	call pp_pixel
-	xorl %ebx, %ebx			# step
-8:	movl span_step(,%ebx,4), %eax
-	addl %eax, span_fix(,%ebx,4)
-	incl %ebx
-	cmpl $5, %ebx
-	jb 8b
-	movl span_ds, %eax
-	addl %eax, span_s
-	movl span_dt, %eax
-	addl %eax, span_t
-	decl span_n
-	incl tri_x
-	PIX_NEXT			# next pixel
-	jmp .Lspx
-.Lspan_end:
+	.irp i, 0, 1, 2, 3, 4		# step
+	movl span_step+\i*4, %eax
+	addl %eax, span_fix+\i*4
+	.endr
+	SPAN_ST
+	decl %ebx
+	jnz .Lspx
+	popl %ebx
+	ret
+	.pushsection .text, 1
+	.irp i, 0, 1, 2, 3
+.Lsp_lo\i:
+	xorl %eax, %eax
+	jmp .Lsp_b\i
+.Lsp_hi\i:
+	movl $255, %eax
+	jmp .Lsp_b\i
+	.endr
+.Lsp_chunk:
+	call persp_chunk		# next 8 pixels: s/t steps
+	jmp .Lsp_chb
+.Lspf_chunk:
+	call persp_chunk
+	jmp .Lspf_chb
+	.popsection
+.Lspx_flat:				# the combiner and blender read no shade
+	cmpl $0, span_n
+	je .Lspf_chunk
+.Lspf_chb:
+	SPAN_Z
+	call pp_pixel
+	movl span_step, %eax
+	addl %eax, span_fix
+	SPAN_ST
+	decl %ebx
+	jnz .Lspx_flat
 	popl %ebx
 	ret
 
-# persp_point -- span_s/t = (sq/q, tq/q) * 65536 from span_sq/tq/q
+# persp_point -- pix_s/t = (sq/q, tq/q) * 65536 from span_sq/tq/q
 persp_point:
 	flds span_q
 	fld %st(0)
@@ -2419,24 +2478,41 @@ persp_point:
 	flds span_sq
 	fmul %st(1), %st
 	fmuls f_65536
-	fistpl span_s
+	fistpl pix_s
 	fmuls span_tq
 	fmuls f_65536
-	fistpl span_t
+	fistpl pix_t
 	ret
+
+# DIVN -- eax /= span_n, truncating as idiv; a full chunk (8) by shifts
+	.macro DIVN
+	cmpl $8, span_n
+	jne .Ldv\@
+	movl %eax, %edx
+	sarl $31, %edx
+	andl $7, %edx
+	addl %edx, %eax
+	sarl $3, %eax
+.Ldvb\@:
+	.pushsection .text, 1
+.Ldv\@:
+	cltd
+	idivl span_n
+	jmp .Ldvb\@
+	.popsection
+	.endm
 
 # persp_chunk -- advance the float accumulators by up to 8 pixels and
 # derive linear steps from the current s/t to the s/t at the chunk end.
-persp_chunk:
-	movl tri_xe, %eax
-	subl tri_x, %eax
+persp_chunk:				# (ebx = pixels left in the span)
+	movl %ebx, %eax
 	cmpl $8, %eax
 	jbe 1f
 	movl $8, %eax
 1:	movl %eax, span_n
 	movl %eax, tri_f
-	pushl span_s
-	pushl span_t
+	pushl pix_s
+	pushl pix_t
 	fildl tri_f			# n
 	flds tri_ddx+A_SQ*4
 	fmul %st(1), %st
@@ -2454,20 +2530,18 @@ persp_chunk:
 	call persp_point		# s/t at the chunk end
 	popl %edx			# t start
 	popl %eax			# s start
-	movl span_s, %ecx
+	movl pix_s, %ecx
 	subl %eax, %ecx
-	movl %eax, span_s
+	movl %eax, pix_s
 	pushl %edx
 	movl %ecx, %eax
-	cltd
-	idivl span_n
+	DIVN
 	movl %eax, span_ds
 	popl %edx
-	movl span_t, %eax
+	movl pix_t, %eax
 	subl %edx, %eax
-	movl %edx, span_t
-	cltd
-	idivl span_n
+	movl %edx, pix_t
+	DIVN
 	movl %eax, span_dt
 	ret
 
