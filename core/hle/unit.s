@@ -763,8 +763,12 @@ hle_emit:
 	movl hle_fn(,%eax,4), %eax
 	call opt_hle_call		# -> eax = rel32 of its "declined" jz
 	pushl %eax
-	cmpl $4, hook_kind
-	jae 2f
+	cmpl $4, hook_kind		# dispatch, yield, exception: exit at pc
+	je 2f
+	cmpl $5, hook_kind
+	je 2f
+	cmpl $7, hook_kind
+	je 2f
 	movl $31, %eax			# a leaf routine: return
 	xorl %edx, %edx
 	call opt_jr
@@ -822,11 +826,19 @@ hle_match:
 	jmp 11f
 10:	movl unit_epc, %eax
 	.ifdef NO_HYIELD
-	jmp 12f
+	jmp 13f
 	.endif
 	call match_yield
-	jc 12f
+	jc 13f
 	movl $5, hook_kind
+	jmp 11f
+13:	movl unit_epc, %eax		# __osException's entry
+	.ifdef NO_HEXC
+	jmp 12f
+	.endif
+	call match_exc
+	jc 12f
+	movl $7, hook_kind
 11:
 	.ifdef DEBUG
 	incl st_hle

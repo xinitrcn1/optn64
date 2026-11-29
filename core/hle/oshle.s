@@ -44,11 +44,11 @@ hle_sigs:
 	.long 0x23390001, 0x1000fff2, 0x216b0012
 	.long 0
 	.globl hle_fn
-hle_fn:	.long 0, 0, hle_bzero, hle_bcopy, os_dispatch, os_yield, hle_yay0	# by kind
+hle_fn:	.long 0, 0, hle_bzero, hle_bcopy, os_dispatch, os_yield, hle_yay0, os_exc	# by kind
 	.globl hle_cyc
-hle_cyc:	.long 8, 8, 8, 8, 100, 170, 8	# cycles charged per kind
+hle_cyc:	.long 8, 8, 8, 8, 100, 170, 8, 110	# cycles charged per kind
 	.globl hle_host
-hle_host:	.long 0, 0, 40, 60, 500, 700, 40	# host instructions a call costs
+hle_host:	.long 0, 0, 40, 60, 500, 700, 40, 450	# host instructions a call costs
 					# (estimates; for the profile ratio)
 	.text
 
@@ -931,3 +931,271 @@ y0_compare:
 	popl %esi
 9:	ret
 	.endif
+
+# ------------------------------------------------------------------ exceptions
+# libultra's __osException entry, natively: from its first instruction up
+# to "mfc0 t0, Cause" (where the cause is handled; the guest code goes on
+# from there).  The save area S gets at, Status, t0..t2 and fp = 0 as in the
+# guest; the running thread gets at / Status / t0..t2 copied from S, every
+# other saved GPR (64-bit), lo, hi, Status and RCP mask merged with
+# __OSGlobalIntMask, EPC, and fpcsr + even FPRs if it uses the FPU.  Status
+# loses EXL / IE through op_mtc0.  k0 = the thread, k1 = merged Status and
+# at / t2..t4 are left as the guest leaves them (the cause handling reads
+# k0, k1 and its own t0).  Matched by shape: the SDK variants in the corpus
+# share the opening; one with a debugger check (MP3) does not match.
+	.bss
+e_S:	.space 4		# save area (__osThreadSave)
+e_T:	.space 4		# &__osRunningThread
+e_M:	.space 4		# &__OSGlobalIntMask
+e_RES:	.space 4		# resume: the "mfc0 t0, Cause"
+m_S:	.space 4		# (match in progress)
+m_X:	.space 4
+m_E:	.space 4
+	.section .rodata
+exc_words:	.long 0xff410020, 0x401b6000, 0xaf5b0118, 0x2401fffc, 0x0361d824
+	.long 0x409b6000, 0xff480058, 0xff490060, 0xff4a0068, 0xaf400018, 0x40086800
+	# the GPRs saved directly into the thread (at and t0..t2 come from S)
+exc_regs:	.long 2, 3, 4, 5, 6, 7, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20
+	.long 21, 22, 23, 24, 25, 28, 29, 30, 31, 0
+	.text
+
+# match_exc(eax=entry) -> CF clear and e_* set if __osException
+	.globl match_exc
+match_exc:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	movl %eax, %esi
+	call kseg0_ok
+	jc 9f
+	movl (%esi), %eax		# lui k0, S ; addiu k0, k0, S
+	shrl $16, %eax
+	cmpl $0x3C1A, %eax
+	jne 9f
+	movl 4(%esi), %eax
+	shrl $16, %eax
+	cmpl $0x275A, %eax
+	jne 9f
+	movl (%esi), %edx
+	movl 4(%esi), %ecx
+	call pair
+	movl %eax, m_S
+	xorl %ebx, %ebx			# the fixed opening
+1:	movl exc_words(,%ebx,4), %eax
+	cmpl 8(%esi,%ebx,4), %eax
+	jne 9f
+	incl %ebx
+	cmpl $11, %ebx
+	jb 1b
+	movl 52(%esi), %eax		# addu / or t0, k0, zero
+	andl $0xFFFFFFF0, %eax
+	cmpl $0x03404020, %eax
+	jne 9f
+	movl 56(%esi), %eax		# lui k0, T ; lw k0, T(k0)
+	shrl $16, %eax
+	cmpl $0x3C1A, %eax
+	jne 9f
+	movl 60(%esi), %eax
+	shrl $16, %eax
+	cmpl $0x8F5A, %eax
+	jne 9f
+	movl 56(%esi), %edx
+	movl 60(%esi), %ecx
+	call pair
+	movl %eax, m_X			# (T)
+	movl $16, %ebx			# the mask pointer: lui/addiu t0, lw t0, 0(t0)
+2:	cmpl $0x8D080000, (%esi,%ebx,4)
+	je 3f
+	incl %ebx
+	cmpl $120, %ebx
+	jb 2b
+	jmp 9f
+3:	decl %ebx
+	movl $0x2508, %edx
+	movl $0x3C08, %ecx
+	call find_pair
+	jc 9f
+	movl %eax, m_E			# (M)
+	movl $16, %ebx			# resume: mfc0 t0, Cause ; sw t0, 0x120(k0)
+4:	cmpl $0x40086800, (%esi,%ebx,4)
+	jne 5f
+	cmpl $0xAF480120, 4(%esi,%ebx,4)
+	je 6f
+5:	incl %ebx
+	cmpl $160, %ebx
+	jb 4b
+	jmp 9f
+6:	leal (%esi,%ebx,4), %eax
+	movl %eax, e_RES
+	movl m_S, %eax			# commit
+	movl %eax, e_S
+	movl m_X, %eax
+	movl %eax, e_T
+	movl m_E, %eax
+	movl %eax, e_M
+	clc
+	jmp 10f
+9:	stc
+10:	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+
+# sd64(esi=guest register, edi=host address of the doubleword) -- the
+# register's 64-bit value (high = tag == low ? stored high : sign)
+sd64:
+	movl gpr(,%esi,8), %eax
+	movl %eax, 4(%edi)
+	movl %eax, %edx
+	sarl $31, %edx
+	cmpl gpr_tag(,%esi,4), %eax
+	jne 1f
+	movl gpr+4(,%esi,8), %edx
+1:	movl %edx, (%edi)
+	ret
+
+# os_exc -- the native __osException entry (eax = 1; pc = resume)
+	.globl os_exc
+os_exc:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	movl e_S, %eax			# plain RDRAM pointers only
+	call kseg0_ok
+	jc 99f
+	movl e_T, %eax
+	call kseg0_ok
+	jc 99f
+	movl e_M, %eax
+	call kseg0_ok
+	jc 99f
+	movl e_T, %eax
+	movl (%eax), %ebx		# ebx = running thread
+	movl %ebx, %eax
+	call kseg0_ok
+	jc 99f
+	movl e_S, %edi			# S: at, Status, t0..t2, fp = 0
+	movl $1, %esi
+	addl $0x20, %edi
+	call sd64
+	movl e_S, %edi
+	movl cop0+12*4, %eax
+	movl %eax, 0x118(%edi)
+	movl $8, %esi
+	addl $0x58, %edi
+	call sd64
+	movl $9, %esi
+	addl $8, %edi
+	call sd64
+	movl $10, %esi
+	addl $8, %edi
+	call sd64
+	movl e_S, %edi
+	movl $0, 0x18(%edi)
+	movl cop0+12*4, %eax		# Status & ~3 (k1), at = -4
+	andl $~3, %eax
+	movl %eax, gpr+27*8
+	movl $-4, gpr+1*8
+	movl $0x409B6000, %eax		# mtc0 k1, Status
+	xorl %edx, %edx
+	call op_mtc0
+	movl e_S, %esi			# thread: at, Status / pc, t0..t2 from S
+	movl 0x20(%esi), %eax
+	movl %eax, 0x20(%ebx)
+	movl 0x24(%esi), %eax
+	movl %eax, 0x24(%ebx)
+	movl 0x118(%esi), %eax
+	movl %eax, 0x118(%ebx)
+	movl 0x11C(%esi), %eax
+	movl %eax, 0x11C(%ebx)
+	movl $0x58, %ecx
+1:	movl (%esi,%ecx), %eax
+	movl %eax, (%ebx,%ecx)
+	addl $4, %ecx
+	cmpl $0x70, %ecx
+	jb 1b
+	movl $exc_regs, %edi		# the other GPRs
+	pushl %edi
+2:	movl (%esp), %eax
+	movl (%eax), %esi
+	testl %esi, %esi
+	jz 3f
+	addl $4, (%esp)
+	movl ctx_off(,%esi,4), %edi
+	addl %ebx, %edi
+	call sd64
+	jmp 2b
+3:	addl $4, %esp
+	movl r_lo, %eax			# lo, hi
+	movl %eax, 0x10C(%ebx)
+	movl r_lo+4, %eax
+	movl %eax, 0x108(%ebx)
+	movl r_hi, %eax
+	movl %eax, 0x114(%ebx)
+	movl r_hi+4, %eax
+	movl %eax, 0x110(%ebx)
+	movl C_SR(%ebx), %eax		# Status merge (k1, at, t2..t4 as the guest)
+	movl %eax, gpr+27*8
+	movl %eax, %ecx
+	andl $0xFF00, %ecx		# t1 = im
+	jz 4f
+	movl e_M, %edx
+	movl (%edx), %edx		# mask
+	pushl %edx
+	notl %edx
+	andl $0xFF00, %edx		# t2 = ~mask & 0xff00
+	movl %edx, gpr+10*8
+	orl %ecx, %edx			# t4 = im | t2
+	movl %edx, gpr+12*8
+	movl %eax, %esi
+	andl $0xFFFF00FF, %esi
+	orl %esi, %edx			# t3 = new Status in the context
+	movl %edx, gpr+11*8
+	movl %edx, C_SR(%ebx)
+	popl %edx
+	andl $0xFF00, %edx
+	andl %edx, %ecx			# k1 = (sr & 0xffff00ff) | (im & mask)
+	orl %ecx, %esi
+	movl %esi, gpr+27*8
+	movl $0xFFFF00FF, gpr+1*8
+4:	movl mi_regs+12, %ecx		# RCP mask
+	testl %ecx, %ecx
+	jz 5f
+	movl e_M, %edx
+	movl (%edx), %edx
+	shrl $16, %edx
+	notl %edx
+	andl $0x3F, %edx
+	movl C_RCP(%ebx), %eax
+	movl %eax, gpr+12*8		# (t4 = the saved rcp)
+	andl %eax, %edx
+	orl %edx, %ecx
+	movl %ecx, C_RCP(%ebx)
+	movl $-1, gpr+1*8
+5:	movl cop0+14*4, %eax		# EPC
+	movl %eax, C_PC(%ebx)
+	cmpl $0, 0x18(%ebx)		# FPU: fpcsr and the even FPRs
+	je 7f
+	movl fcr31, %eax
+	movl %eax, C_FPCSR(%ebx)
+	xorl %esi, %esi
+6:	movl %esi, %eax
+	movl $1, %edx
+	call fpr_addr
+	movl 4(%eax), %edx
+	movl %edx, C_FP(%ebx,%esi,4)
+	movl (%eax), %edx
+	movl %edx, C_FP+4(%ebx,%esi,4)
+	addl $2, %esi
+	cmpl $32, %esi
+	jb 6b
+7:	movl %ebx, gpr+26*8		# k0 = the thread
+	movl e_RES, %eax		# on with the cause handling
+	movl %eax, pc
+	movl $1, %eax
+	jmp 98f
+99:	xorl %eax, %eax
+98:	popl %edi
+	popl %esi
+	popl %ebx
+	ret
