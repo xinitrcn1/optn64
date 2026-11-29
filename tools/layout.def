@@ -19,7 +19,7 @@ const MSG_AUDIO     0x41            # 'A' payload: s16 stereo frames
 const MSG_RATE      0x53            # 'S' payload: u32 audio rate Hz, u32 VI rate Hz
 const MSG_QUIT      0x51            # 'Q' payload: u32 exit code
 # debug builds only
-const MSG_DBGREQ    0x64            # 'd' shim -> core: send a state dump
+const MSG_DBGREQ    0x64            # 'd' shim -> core: u32 what (1 state dump, 2 trace next gfx task)
 const MSG_DBGDUMP   0x44            # 'D' core -> shim: char name[16] + bytes
 
 const ROM_MAX       0x04000000      # 64 MiB

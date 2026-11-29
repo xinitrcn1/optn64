@@ -151,7 +151,17 @@ wait_input:
 	.ifdef DEBUG
 	cmpl $MSG_DBGREQ, %eax
 	jne 5f
-	movl $1, dbg_req
+	cmpl $4, %edx
+	jne 5f
+	movl $dbg_what, %edx
+	movl $4, %ecx
+	call read_full
+	cmpl $2, dbg_what
+	jne 6f
+	movl $2, gfx_trace		# next two graphics tasks log their commands
+	jmp 1b
+6:	movl $1, dbg_req
+	jmp 1b
 5:
 	.endif
 	movl %edx, %eax
@@ -176,6 +186,7 @@ wait_input:
 	.ifdef DEBUG
 	.bss
 dbg_req:	.space 4
+dbg_what:	.space 4
 dbg_hdr:	.space MSG_HDR + 16
 	.text
 # dbg_blob(eax=name zstr, edx=data, ecx=len) -- MSG_DBGDUMP to the shim

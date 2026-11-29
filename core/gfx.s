@@ -57,6 +57,8 @@ poly_n:		.space 4
 nclip:		.space 4
 fscratch:	.space 16
 	.ifdef DEBUG
+	.globl gfx_trace
+gfx_trace:	.space 4
 gfx_unk:	.space 256		# unknown opcodes already reported
 	.endif
 
@@ -214,11 +216,30 @@ gfx_task:
 	leal 4(%esi), %edx
 	RD32 %edx, %edx			# w1
 	addl $8, dl_pc
+	.ifdef DEBUG
+	cmpl $0, gfx_trace
+	je 1f
+	DMSG "dl "
+	DHEX %esi
+	DMSG " "
+	DHEX %eax
+	DMSG " "
+	DHEX %edx
+	DNL
+1:
+	.endif
 	movl %eax, %ecx
 	shrl $24, %ecx
 	call *f3d_tab(,%ecx,4)
 	cmpl $0, dl_pc			# 0: list ended
 	jne .Lcmd
+	.ifdef DEBUG
+	cmpl $0, gfx_trace
+	je 1f
+	decl gfx_trace
+	DMSG "dl end of task\n"
+1:
+	.endif
 	fldcw fpu_cw			# leave the guest's rounding mode
 	popl %ebp
 	popl %edi

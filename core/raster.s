@@ -36,6 +36,7 @@ pp_cvgsel:	.space 4
 pp_force:	.space 4
 pp_bl:		.space 8*4		# P A M B for cycle 0, then cycle 1
 pp_memrd:	.space 4
+pp_cvgmix:	.space 4		# this pixel blends by its alpha coverage
 	.globl pp_tile
 pp_tile:	.space 4		# tile number for TEXEL0
 pp_t0:		.space 4		# tile pointers
@@ -96,6 +97,8 @@ exp5:	andl $31, %eax			# 5 -> 8 bits
 # ------------------------------------------------------------------ setup
 
 	.section .rodata
+	.balign 4
+bl_cvgmix:	.long 0, 0, 1, 0	# P=IN A=IN_A M=MEM B=1-A
 cc_a_map: .byte S_COMB,S_T0,S_T1,S_PRIM,S_SHADE,S_ENV,S_ONE,S_NOISE
 	  .byte S_ZERO,S_ZERO,S_ZERO,S_ZERO,S_ZERO,S_ZERO,S_ZERO,S_ZERO
 cc_b_map: .byte S_COMB,S_T0,S_T1,S_PRIM,S_SHADE,S_ENV,S_KEYC,S_K4
@@ -222,7 +225,7 @@ pp_setup:
 	testl $OML_ACMP, %eax
 	setnz %cl
 	movl %ecx, pp_acmp
-	testl $OML_CVGSEL, %eax
+	testl $OML_CVGSEL|OML_CVGXA, %eax	# coverage from alpha
 	setnz %cl
 	movl %ecx, pp_cvgsel
 	testl $OML_FORCEBL, %eax
@@ -850,12 +853,18 @@ pp_pixel:
 	jb .Lreject_esi
 	testl %eax, %eax
 	jz .Lreject_esi
-7:	cmpl $0, pp_cvgsel
-	je 8f
-	cmpl $0, pp_force
+7:	movl $0, pp_cvgmix
+	cmpl $0, pp_cvgsel		# alpha-derived coverage without FORCE_BL:
+	je 8f				# no coverage -> nothing written, partial
+	cmpl $0, pp_force		# coverage -> edge blend with memory
 	jne 8f
-	cmpl $0x80, %eax
+	cmpl $8, %eax
 	jb .Lreject_esi
+	cmpl $248, %eax
+	jae 8f
+	movl $1, pp_cvgmix
+	call fb_read
+	movl %eax, mem_c
 8:	cmpl $0, pp_memrd
 	je 9f
 	call fb_read
@@ -874,7 +883,11 @@ pp_pixel:
 	je 11f
 	movl $pp_bl, %esi
 	call blend
-11:	popl %esi
+11:	cmpl $0, pp_cvgmix
+	je 13f
+	movl $bl_cvgmix, %esi		# IN * a + MEM * (1 - a)
+	call blend
+13:	popl %esi
 	call fb_write
 	cmpl $0, pp_zupd
 	je .Lreject

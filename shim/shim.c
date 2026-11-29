@@ -43,6 +43,7 @@ static struct {
 	bool nopace;     /* do not throttle to the VI rate */
 	long state_at[16]; /* request a state dump after these frames */
 	int nstate;
+	long dl_at;      /* log the display list of the task after this frame */
 	struct { uint32_t at, word, len; } press[32];
 	int npress;
 } dbg = { .every = 1 };
@@ -61,6 +62,7 @@ static void usage(void)
 	fprintf(stderr,
 	    "usage: optn64 [--headless] [--frames N] [--dump DIR] [--every N]\n"
 	    "              [--nopace] [--press FRAME:HEXWORD[:LEN]]... [--state-at N]\n"
+	    "              [--dl-at N]\n"
 	    "              game.n64\n"
 	    "  --press holds controller word bits (layout.def BTN_* << 16) for LEN\n"
 	    "  frames (default 5) starting at FRAME\n");
@@ -260,6 +262,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "--frames") && i + 1 < argc) dbg.frames = atol(argv[++i]);
 		else if (!strcmp(a, "--dump") && i + 1 < argc) dbg.dump = argv[++i];
 		else if (!strcmp(a, "--every") && i + 1 < argc) dbg.every = atol(argv[++i]);
+		else if (!strcmp(a, "--dl-at") && i + 1 < argc) dbg.dl_at = atol(argv[++i]);
 		else if (!strcmp(a, "--state-at") && i + 1 < argc && dbg.nstate < 16)
 			dbg.state_at[dbg.nstate++] = atol(argv[++i]);
 		else if (!strcmp(a, "--press") && i + 1 < argc && dbg.npress < 32) {
@@ -418,7 +421,9 @@ int main(int argc, char **argv)
 		in = scripted(frame, in);
 		for (int k = 0; k < dbg.nstate; k++)
 			if (frame == (uint32_t)dbg.state_at[k])
-				send_msg(MSG_DBGREQ, nullptr, 0);
+				send_msg(MSG_DBGREQ, &(uint32_t){ 1 }, 4);
+		if (dbg.dl_at && frame == (uint32_t)dbg.dl_at)
+			send_msg(MSG_DBGREQ, &(uint32_t){ 2 }, 4);
 #endif
 		if (!send_msg(MSG_INPUT, &in, 4))
 			break;
