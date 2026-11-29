@@ -537,7 +537,9 @@ wrap:
 	.set TP_XS,	60	# odd rows: s ^ XS (TMEM's 32-bit word swap)
 	.set TP_PAL,	64	# palette << 4
 	.set TP_DEC,	68	# decoder (eax = s, ecx = row, esi = tp) -> eax
-	.set TP_SZ,	72
+	.set TP_ULSI,	72	# origin, texels (copy mode)
+	.set TP_ULTI,	76
+	.set TP_SZ,	80
 
 	.bss
 	.balign 4
@@ -607,6 +609,12 @@ tp_prep:
 	movl T_ULT(%esi), %eax
 	shll $14, %eax
 	movl %eax, TP_ULT(%edi)
+	movl T_ULS(%esi), %eax
+	shrl $2, %eax
+	movl %eax, TP_ULSI(%edi)
+	movl T_ULT(%esi), %eax
+	shrl $2, %eax
+	movl %eax, TP_ULTI(%edi)
 	movzbl T_CMS(%esi), %eax
 	movzbl T_MASKS(%esi), %edx
 	movl T_CLAMPS(%esi), %ecx
@@ -735,6 +743,13 @@ tp_wrap:
 	andl TP_XS(%esi), \out
 	.endm
 
+# ts_texel(esi=&tp, eax=s, edx=t texels, absolute) -> eax: one texel (copy
+# mode, as texel_wrapped did)
+ts_texel:
+	subl TP_ULSI(%esi), %eax
+	subl TP_ULTI(%esi), %edx
+	jmp .Lts_pt
+
 # ts_run(esi=&tp, eax=s, edx=t 16.16) -> eax = R,G,B,A (ecx, edx clobbered)
 ts_run:
 	cmpl $0, TP_SH(%esi)
@@ -746,6 +761,7 @@ ts_run:
 	jne .Lts_bil
 	sarl $16, %eax
 	sarl $16, %edx
+.Lts_pt:
 	TPWRAP %eax, TP_SLO, TP_SHI, TP_SMIR, TP_SAND
 	TPWRAP %edx, TP_TLO, TP_THI, TP_TMIR, TP_TAND
 	TPODD %edx, %ecx
@@ -1811,25 +1827,25 @@ raster_fillrect:
 3:	incl %ebp
 	jmp 1b
 
-clear_zrect:
-	pushl %ebx
+clear_zrect:				# one multiply per row, rep stosw
+	pushl %edi
 	pushl %ebp
 	movl rc_y0, %ebp
 1:	cmpl rc_y1, %ebp
 	jge 3f
-	movl rc_x0, %ebx
-2:	cmpl rc_x1, %ebx
-	jge 4f
+	movl rc_x1, %ecx
+	subl rc_x0, %ecx
+	jle 4f
 	movl %ebp, %eax
 	imull cimg_w, %eax
-	addl %ebx, %eax
-	movw $0xFFFF, zbuf(,%eax,2)
-	incl %ebx
-	jmp 2b
+	addl rc_x0, %eax
+	leal zbuf(,%eax,2), %edi
+	movl $0xFFFF, %eax
+	rep stosw
 4:	incl %ebp
 	jmp 1b
 3:	popl %ebp
-	popl %ebx
+	popl %edi
 	ret
 
 # raster_texrect([esp+4]=uly, ulx, lry, lrx (10.2), tile, flip)
@@ -1841,6 +1857,8 @@ tr_dt:	.space 4
 tr_x0:	.space 4			# unclipped origin, pixels
 tr_y0:	.space 4
 tr_flip: .space 4
+tr_sx:	.space 4			# s, t step per pixel along x
+tr_tx:	.space 4
 	.text
 	.globl raster_texrect
 raster_texrect:
@@ -1902,17 +1920,29 @@ raster_texrect:
 	movl %eax, pix_z
 	call tp_prep_all
 	movl rc_y0, %ebp
+	movl tr_ds, %eax		# s / t steps along x
+	xorl %edx, %edx
+	cmpl $0, tr_flip
+	je 1f
+	movl tr_dt, %edx
+	xorl %eax, %eax
+1:	movl %eax, tr_sx
+	movl %edx, tr_tx
+	cmpl $2, pp_cycle
+	jne .Ltr_row
+	movl pp_t0, %ecx		# copy mode: TEXEL0's tile, no combiner
+	movl $tp0, %edi
+	call tp_prep
 .Ltr_row:
 	cmpl rc_y1, %ebp
 	jge .Ltr_done
-	movl rc_x0, %ebx
-	movl %ebx, %eax
+	movl rc_x1, %edi		# pixels in the row
+	movl rc_x0, %eax
+	subl %eax, %edi
+	jle .Ltr_next
 	movl %ebp, %edx
 	call pix_at
-.Ltr_pix:
-	cmpl rc_x1, %ebx
-	jge .Ltr_next
-	movl %ebx, %eax			# along x / along y offsets
+	movl rc_x0, %eax		# along x / along y offsets
 	subl tr_x0, %eax
 	movl %ebp, %edx
 	subl tr_y0, %edx
@@ -1926,44 +1956,45 @@ raster_texrect:
 	addl tr_t, %edx
 	movl %edx, pix_t
 	cmpl $2, pp_cycle
-	jne 4f
-	movl pp_t0, %ecx		# copy: texel straight to memory
-	movl pix_s, %eax
+	je .Ltr_copy
+.Ltr_pix:
+	call pp_pixel
+	PIX_NEXT
+	movl tr_sx, %eax
+	addl %eax, pix_s
+	movl tr_tx, %eax
+	addl %eax, pix_t
+	decl %edi
+	jnz .Ltr_pix
+.Ltr_next:
+	incl %ebp
+	jmp .Ltr_row
+.Ltr_copy:				# copy: texel straight to memory
+	movl $tp0, %esi
+1:	movl pix_s, %eax
 	sarl $16, %eax
 	movl pix_t, %edx
 	sarl $16, %edx
-	call texel_wrapped
+	call ts_texel
 	cmpl $0, pp_acmp
 	je 5f
 	testl $0xFF000000, %eax
 	jz 6f
 5:	call fb_write
-	jmp 6f
-4:	call pp_pixel
 6:	PIX_NEXT
-	incl %ebx
-	jmp .Ltr_pix
-.Ltr_next:
-	incl %ebp
-	jmp .Ltr_row
+	movl tr_sx, %eax
+	addl %eax, pix_s
+	movl tr_tx, %eax
+	addl %eax, pix_t
+	decl %edi
+	jnz 1b
+	jmp .Ltr_next
 .Ltr_done:
 	popl %ebp
 	popl %edi
 	popl %esi
 	popl %ebx
 	ret
-
-# texel_wrapped(ecx=tile, eax=s, edx=t texel ints, absolute) -> colour
-texel_wrapped:
-	pushl %ebx
-	movl T_ULS(%ecx), %ebx
-	shrl $2, %ebx
-	subl %ebx, %eax
-	movl T_ULT(%ecx), %ebx
-	shrl $2, %ebx
-	subl %ebx, %edx
-	popl %ebx
-	jmp texel
 
 # ------------------------------------------------------------------ triangles
 
