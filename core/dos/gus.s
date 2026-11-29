@@ -13,11 +13,14 @@
 # the voices' frequency control (1/512 steps) brings them to the AI rate.
 #
 # The voices stop at the end of the uploaded data (end address = data end,
-# no loop) unless the data wraps around the ring, when they loop: a card that
-# runs dry stops (silence, no stale audio) and the play position (snd.s P)
-# stays at the end of the data; the next buffer restarts the voices there.
-# When the data wraps, the stale DRAM past its end is zeroed, as far as the
-# card can get before the next poll (twice the last poll gap).
+# no loop): a card that runs dry stops (silence, no stale audio) and the play
+# position (snd.s P) stays at the end of the data; the next buffer restarts
+# the voices there.  When the data wraps around the ring, the voices loop
+# only if the data ahead outlasts two recent poll gaps (a poll will move the
+# end before they get there), else they stop at the ring's end and the next
+# poll restarts them at 0 (a machine slower than real time polls less often
+# than the ring lasts).  When looping, the stale DRAM past the data is also
+# zeroed, as far as two poll gaps (hiccups).
 #
 # Settings: ULTRASND=base,playDMA,... else (or if nothing is there) DRAM
 # probes at 210h..260h, DMA 1.
@@ -714,15 +717,22 @@ gus_voices:
 1:	movl %esi, %eax
 	subl %edi, %eax
 	jle 9f				# nothing to play (or played past U)
+	movl %eax, %ecx			# U - P: frames of data ahead
 	movl %edi, %eax
 	andl $~RMASK, %eax
 	leal -1(%esi), %edx
 	andl $~RMASK, %edx
-	movl $V_LOOP, %esi
-	movl $RING, %ecx
 	cmpl %eax, %edx
-	jne 2f
-	movl gus_U, %ecx		# (U again)
+	je 10f
+	movl gus_gap, %eax		# wraps: loop only if a poll comes first
+	addl %eax, %eax			# (U - P > 2 poll gaps), else stop at the
+	movl $V_LOOP, %esi		# ring's end and go on from 0 next poll
+	cmpl %eax, %ecx
+	movl $RING, %ecx
+	ja 2f
+	movl $V_PLAY, %esi
+	jmp 2f
+10:	movl gus_U, %ecx		# (U again)
 	cmpl snd_W, %ecx
 	jbe 3f
 	movl snd_W, %ecx
