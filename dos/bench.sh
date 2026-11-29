@@ -1,0 +1,82 @@
+#!/bin/sh
+# dos/bench.sh [-m p5|ppro] [-o OUT] CORE ROM FRAMES -- run the core under
+# FreeDOS in 86Box (O64.COM loader) and summarise the per-frame rdtsc times.
+#   p5:   Intel TC430HX, Pentium P54C 200 MHz (the HLE target class)
+#   ppro: Intel AP440FX, Pentium Pro 200 MHz
+# Memory: $MEM KiB (default 262144; the target is 65536).  Needs 86Box with
+# dos/86box.patch (screenshot / key commands) at $BOX, ROMs at $ROMS.
+set -e
+cd "$(dirname "$0")/.."
+m=p5; out=work/dos
+while getopts m:o: o; do case $o in m) m=$OPTARG;; o) out=$OPTARG;; esac; done
+shift $((OPTIND - 1))
+core=$1; rom=$2; frames=$3
+MEM=${MEM:-262144}
+dos/mkdisks.sh $out "$core" "$rom" $frames
+mkdir -p $out/vm
+case $m in
+p5)	machine=tc430hx; family=pentium_p54c; speed=200000000; multi=3 ;;
+ppro)	machine=ap440fx; family=pentiumpro; speed=200000000; multi=3 ;;
+esac
+abs=$(cd $out && pwd)
+cat > $out/vm/86box.cfg <<CFG
+[General]
+confirm_exit = 0
+confirm_reset = 0
+confirm_save = 0
+vid_renderer = qt_software
+
+[Machine]
+machine = $machine
+cpu_family = $family
+cpu_speed = $speed
+cpu_multi = $multi
+cpu_use_dynarec = 1
+fpu_type = internal
+mem_size = $MEM
+time_sync = disabled
+
+[Video]
+gfxcard = internal
+
+[Storage controllers]
+hdc = internal
+
+[Hard disks]
+hdd_01_parameters = 63, 16, 65, 0, ide
+hdd_01_fn = $abs/boot.img
+hdd_01_ide_channel = 0:0
+hdd_02_parameters = 63, 16, 1040, 0, ide
+hdd_02_fn = $abs/data.img
+hdd_02_ide_channel = 0:1
+CFG
+rm -rf $out/vm/screenshots
+# ESC skips the BIOS's "NVRAM checksum" prompt on a fresh VM
+python3 dos/run86.py $out/vm --timeout ${TIMEOUT:-3600} --shots ${SHOTS:-0} --key 6:01 --key 12:01 --done $out/data.img:LOG.TXT || true
+export MTOOLS_SKIP_CHECK=1
+for f in RESULT.TXT TIMES.BIN FRAME.RAW LOG.TXT; do
+	mcopy -o -i $out/data.img@@1048576 ::/$f $out/$f 2>/dev/null || rm -f $out/$f
+done
+python3 - $out <<'PY'
+import struct, sys, os
+d = sys.argv[1]
+r = {}
+for l in open(os.path.join(d, 'RESULT.TXT'), errors='replace'):
+    if '=' in l:
+        k, v = l.strip().split('=', 1); r[k] = int(v, 16)
+hz = (r['cal1'] - r['cal0']) / (18 * 65536 / 1193182)
+t = open(os.path.join(d, 'TIMES.BIN'), 'rb').read()
+ts = struct.unpack('<%dQ' % (len(t) // 8), t)
+reasons = {1: 'done', 2: 'quit', 3: 'exception', 4: 'syscall', 5: 'exit'}
+print('reason %s  code %d  frames %d  cpu %.1f MHz' % (reasons.get(r['reason'], '?'), r['code'], r['frames'], hz / 1e6))
+if r['reason'] == 3:
+    print('exception %d err %x eip %08x cr2 %08x' % (r['vec'], r['err'], r['eip'], r['cr2']))
+if len(ts) > 1:
+    n = len(ts) - 1
+    span = ts[-1] - ts[0]
+    print('frames 1..%d: %.1f ms/frame  (%.1f fps)' % (len(ts), span / n / hz * 1e3, n * hz / span))
+    h = len(ts) // 2
+    if len(ts) - h > 1:
+        s2 = ts[-1] - ts[h]
+        print('second half: %.1f ms/frame' % (s2 / (len(ts) - 1 - h) / hz * 1e3))
+PY

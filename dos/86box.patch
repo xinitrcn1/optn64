@@ -1,0 +1,91 @@
+diff --git a/src/char/char_modem.c b/src/char/char_modem.c
+index 1fc37c8..9f0da03 100644
+--- a/src/char/char_modem.c
++++ b/src/char/char_modem.c
+@@ -78,6 +78,11 @@
+ #include <86box/sound.h>
+ #include <86box/modem/modem_voice.h>
+ #include <time.h>
++#ifndef _WIN32
++#include <sys/socket.h>
++#include <netinet/in.h>
++#include <arpa/inet.h>
++#endif
+ #include <86box/modem/modem_common.h>
+ #include <86box/modem/modem_profile.h>
+ #include <86box/modem/modem_pnp.h>
+diff --git a/src/network/net_modem.c b/src/network/net_modem.c
+index f1468d1..636432f 100644
+--- a/src/network/net_modem.c
++++ b/src/network/net_modem.c
+@@ -78,6 +78,11 @@
+ #include <86box/sound.h>
+ #include <86box/modem/modem_voice.h>
+ #include <time.h>
++#ifndef _WIN32
++#include <sys/socket.h>
++#include <netinet/in.h>
++#include <arpa/inet.h>
++#endif
+ #include <86box/modem/modem_common.h>
+ #include <86box/modem/modem_profile.h>
+ #include <86box/modem/modem_pnp.h>
+diff --git a/src/qt/qt_main.cpp b/src/qt/qt_main.cpp
+index 6d4fd7c..9f53e24 100644
+--- a/src/qt/qt_main.cpp
++++ b/src/qt/qt_main.cpp
+@@ -62,6 +62,8 @@ extern "C" {
+ #include <86box/ui.h>
+ #include <86box/runctl.h>
+ #include <86box/video.h>
++#include <86box/device.h>
++#include <86box/keyboard.h>
+ #include <86box/version.h>
+ #include <86box/renderdefs.h>
+ }
+@@ -774,6 +776,17 @@ main(int argc, char *argv[])
+             emit main_window->close();
+         });
+         QObject::connect(&socket, &UnixManagerSocket::ctrlaltdel, []() { pc_send_cad(); });
++        QObject::connect(&socket, &UnixManagerSocket::screenshot, []() {
++            startblit();
++            for (auto &monitor : monitors)
++                ++monitor.mon_screenshots;
++            endblit();
++            device_force_redraw();
++        });
++        QObject::connect(&socket, &UnixManagerSocket::key, [](unsigned code) {
++            keyboard_input(1, code);
++            QTimer::singleShot(120, [code]() { keyboard_input(0, code); });
++        });
+         main_window->installEventFilter(&socket);
+         socket.connectToServer(qgetenv("86BOX_MANAGER_SOCKET"));
+     }
+diff --git a/src/qt/qt_unixmanagerfilter.cpp b/src/qt/qt_unixmanagerfilter.cpp
+index 9e46d2c..641239b 100644
+--- a/src/qt/qt_unixmanagerfilter.cpp
++++ b/src/qt/qt_unixmanagerfilter.cpp
+@@ -42,6 +42,10 @@ UnixManagerSocket::readyToRead()
+                 emit force_shutdown();
+             } else if (line == "shutdown") {
+                 emit request_shutdown();
++            } else if (line == "screenshot") {
++                emit screenshot();
++            } else if (line.startsWith("key ")) {
++                emit key(line.mid(4).toUInt(nullptr, 16));
+             }
+         }
+     }
+diff --git a/src/qt/qt_unixmanagerfilter.hpp b/src/qt/qt_unixmanagerfilter.hpp
+index 6129b1d..956aad3 100644
+--- a/src/qt/qt_unixmanagerfilter.hpp
++++ b/src/qt/qt_unixmanagerfilter.hpp
+@@ -36,6 +36,8 @@ signals:
+     void resetVM();
+     void request_shutdown();
+     void force_shutdown();
++    void screenshot();
++    void key(unsigned code);
+     void dialogstatus(bool open);
+ 
+ protected:
