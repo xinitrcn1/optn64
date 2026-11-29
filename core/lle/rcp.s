@@ -17,6 +17,8 @@
 	# 93.75 MHz CPU clock / 50 or 60 fields.  The clock counts instructions.
 	.set CPU_HZ,		93750000
 	.set VI_CLOCK_PAL,	49656530
+	.set VI_CLOCK_NTSC,	48681812
+	.set VI_CLOCK_MPAL,	48628316
 	# Cartridge DMA time: with the usual domain 1 timings (LAT 0x40, PWD
 	# 0x12, RLS 3, PGS 7) the PI moves about 5 MB/s, ~18 CPU cycles a byte
 	# (PI_CYC_* are in ticks of CPI cycles).
@@ -477,10 +479,20 @@ ai_r:
 	jae io_r_none
 	movl ai_regs(,%eax,4), %eax
 	ret
-1:	cmpl $0, ai_busy		# AI_LEN: remaining bytes (approximate)
-	je io_r_none
-	movl ai_regs+4, %eax
-	shrl $1, %eax
+1:	cmpl $0, ai_busy		# AI_LEN: the bytes of the playing buffer
+	je io_r_none			# not played yet, in whole frames of 8
+	call time_now
+	subl ai_t0, %eax
+	cmpl ai_dur, %eax
+	jae 4f
+	mull ai_len			# len * elapsed / duration played
+	divl ai_dur
+	movl ai_len, %edx
+	subl %eax, %edx
+	movl %edx, %eax
+	andl $~7, %eax
+	ret
+4:	xorl %eax, %eax
 	ret
 2:	xorl %eax, %eax			# AI_STATUS
 	cmpl $0, ai_busy
@@ -522,6 +534,7 @@ ai_w:
 
 # ai_start(eax=dram addr, edx=len) -- play a buffer: schedule its end
 ai_start:
+	movl %edx, ai_len
 	pushl %edx
 	call audio_out			# hands samples to the shim (audio.s)
 	popl %eax
@@ -532,15 +545,30 @@ ai_start:
 	imull %ecx, %eax
 	movl $TICK_HZ/1000, %ecx
 	mull %ecx
-	movl $VI_CLOCK_PAL/1000, %ecx
-	cmpl %ecx, %edx
+	movl $VI_CLOCK_PAL/1000, %ecx	# (the VI clock of the console's region)
+	cmpl $1, tv_type
+	jne 3f
+	movl $VI_CLOCK_NTSC/1000, %ecx
+3:	cmpl $2, tv_type
+	jne 4f
+	movl $VI_CLOCK_MPAL/1000, %ecx
+4:	cmpl %ecx, %edx
 	jae 1f
 	divl %ecx
 	jmp 2f
 1:	movl field_cyc, %eax
-2:	movl %eax, %edx
+2:	movl %eax, ai_dur
+	pushl %eax
+	call time_now
+	movl %eax, ai_t0
+	popl %edx
 	movl $EV_AI, %eax
 	jmp ev_schedule
+	.bss
+ai_t0:	.space 4
+ai_dur:	.space 4
+ai_len:	.space 4
+	.text
 
 	.globl ai_done
 ai_done:
