@@ -1,8 +1,9 @@
 #!/bin/sh
-# dos/bench.sh [-m p5|ppro] [-o OUT] CORE ROM FRAMES -- run the core under
+# dos/bench.sh [-m p5|ppro|486] [-o OUT] CORE ROM FRAMES -- run the core under
 # FreeDOS in 86Box (O64.COM loader) and summarise the per-frame rdtsc times.
 #   p5:   Intel TC430HX, Pentium P54C 200 MHz (the HLE target class)
 #   ppro: Intel AP440FX, Pentium Pro 200 MHz
+#   486:  Intel Classic/PCI (i420TX), i486DX2-66 (no TSC), 16 MiB by default
 # Memory: $MEM KiB (default 262144; the target is 65536).  Hardware:
 # $CFG_VIDEO (lines added to [Video], e.g. "voodoo = 1"), $CFG_SOUND (lines
 # of a [Sound] section, e.g. "sndcard = sb16"), $CFG_EXTRA (raw sections
@@ -15,13 +16,14 @@ m=p5; out=work/dos
 while getopts m:o: o; do case $o in m) m=$OPTARG;; o) out=$OPTARG;; esac; done
 shift $((OPTIND - 1))
 core=$1; rom=$2; frames=$3
-MEM=${MEM:-262144}
 dos/mkdisks.sh $out "$core" "$rom" $frames
 mkdir -p $out/vm
 case $m in
 p5)	machine=tc430hx; family=pentium_p54c; speed=200000000; multi=3 ;;
 ppro)	machine=ap440fx; family=pentiumpro; speed=200000000; multi=3 ;;
+486)	machine=alfredo; family=i486dx2; speed=66666666; multi=2; MEM=${MEM:-16384} ;;
 esac
+MEM=${MEM:-262144}
 abs=$(cd $out && pwd)
 cat > $out/vm/86box.cfg <<CFG
 [General]

@@ -5,17 +5,31 @@ its own DPMI32-style loader, `dos/O64.COM`.
 
 | Core | Host | Target machine | Baseline |
 |---|---|---|---|
-| HLE (`optn64-core`, `optn64-core-dos`) | FreeBSD/32, DOS | Pentium (P5), 64 MiB | `-march=i586`: no CMOV, FCOMI/FUCOMI, MMX or SSE |
+| HLE (`optn64-core`, `optn64-core-dos`) | FreeBSD/32, DOS | i486DX (or SX + 487), 16 MiB | `-march=i486+387`: no TSC, CPUID, CMOV, FCOMI/FUCOMI, MMX or SSE unless checked at run time |
 | LLE (`optn64-core-lle`) | FreeBSD/32 | Core 2 Duo, 512 MiB, with drivers | `-march=i686` |
 
-Only the HLE core is meant for DOS and the Pentium. The Makefile assembles
-`core/common` and `core/hle` with `AS_hle` (`as --32 -march=i586`), so a
-P6-only instruction in the HLE core fails to assemble. Code the compiler
-*emits* is not checked by the assembler, so take care there (see below).
+Only the HLE core is meant for DOS and the small machines (speed is still
+a Pentium's business: 16 MiB and a 486 are what it *runs* on). The
+Makefile assembles `core/common`, `core/hle` and `core/dos` with `AS_hle`
+(`as --32 -march=i486+387`), so a Pentium-only instruction there fails to
+assemble. Code the compiler *emits* is not checked by the assembler, so
+take care there (it emits nothing past the 486).
+
+On the 486:
+
+- `cpu_detect` (`_start`) sets `cpu_tsc` from CPUID, if EFLAGS.ID toggles
+  (early 486s have no CPUID). TSC reads are the `RDTSC` macro (the bytes)
+  behind it: the debug compile-time stats. `TSCPROF` and `PHASES` need a
+  TSC.
+- The DOS core's clock is `dos_clock` (`core/dos/dos.s`): the TSC, or the
+  loader's IRQ0 tick count plus PIT channel 0 (1193182 Hz).
+- The loader uses 4 KiB pages only (no PSE), never touches CR4, and runs
+  IRQ0 for the clock when there is no TSC.
 
 ## Downgrades for the Pentium baseline
 
-These were P6 (Pentium Pro) code until the HLE target became the Pentium:
+These were P6 (Pentium Pro) code until the HLE target became the Pentium
+(and then the 486, which needed no further changes to emitted code):
 
 | Where | Was | Now | Cost |
 |---|---|---|---|
@@ -44,29 +58,46 @@ Also to keep in mind on a P5:
 
     O64 CORE ROM FRAMES
 
-`dos/o64.asm` (nasm, `-f bin`) runs the unmodified i386 ELF core, normally
-`optn64-core-dos`. It needs FreeDOS with HIMEMX and **no** EMM386/JEMM (the
-CPU must be in real mode, not V86).
+`dos/o64.asm` (nasm, `-f bin`) runs the i386 ELF core, normally
+`optn64-core-dos`, from an i486 with an FPU and 16 MiB up. It needs FreeDOS
+with HIMEMX and **no** EMM386/JEMM (the CPU must be in real mode, not
+V86).
 
-1. Real mode: XMS 3 (HIMEMX) allocates and locks the largest block (its
-   physical address); unreal mode fills it.
-2. Page tables with 4 MiB pages (PSE) give the core its link-time layout:
-   `0x00400000` code/data/JIT, `0x7FFF0000` RDRAM, `0xA4000000` SP memory;
-   the loader adds `0xC0000000` (the `R` message: header + ROM),
-   `0xD0000000` (frame capture, fd 2 log, per-frame times), `0xE0000000`
-   (the core's stack), `0xF0000000+` (`O64_MAPPHYS` windows). 0–4 MiB is
-   identity-mapped (the loader, the DMA buffer, BIOS data).
-3. The TSC is calibrated against 18 BIOS ticks.
-4. 32-bit protected mode, paging on, interrupts off (PIC masked), ring 0,
-   and a jump to the ELF entry.
+1. Real mode: CPU check (a 486: EFLAGS.AC toggles; an FPU; CPUID and the
+   TSC if there), XMS 3 (HIMEMX) allocates and locks the largest block.
+2. Demand paging with 4 KiB pages. The page directory maps itself at
+   PD[1023] (page tables at `0xFFC00000`), the low 4 MiB are identity
+   (the loader, the DMA buffer, BIOS data; user-readable). A region table
+   (newest first) says what a page gets on its first touch: zeros, a
+   32-bit pattern (`O64_REGION`), or file contents: the core's ELF
+   segments, and the ROM (`O64_MAPROM`), word-native with its byte order
+   converted per page. File pages are read in 32 KiB clusters by dropping
+   to real mode for DOS (`rm_call`: BIOS interrupts and the PIC's real
+   mapping back meanwhile) and returning. Frames come from the XMS block,
+   a free list (`O64_DISCARD`), or by evicting ROM pages (FIFO with a
+   second chance on the Accessed bit); a page that cannot get a frame
+   ends the run (`reason` 6).
+3. The core's layout: `0x00400000` code/data/JIT, `0x7FFF0000` RDRAM,
+   `0xA4000000` SP memory; the loader adds `0xD0000000` (frame capture,
+   fd 2 log, per-frame times), `0xE0000000` (the core's stack),
+   `0xF0000000+` (`O64_MAPPHYS` windows, 4 KiB uncached pages).
+4. The clock: the TSC (calibrated against 18 BIOS ticks), or the PIT
+   (IRQ0 ticks x 65536 + channel 0; the master PIC moved to 0x20 in
+   protected mode, ticks spent in real mode added from the BIOS count).
+5. 32-bit protected mode, paging on; the core runs flat in **ring 3** with
+   IOPL 3 (port I/O, `cli`/`sti` for drivers). Every interrupt and
+   exception switches to the loader's stack (TSS), so a page fault on the
+   core's stack, or below a guest `$sp` the recompiled code pushes under,
+   is an ordinary page-in. Interrupts are off unless the clock needs IRQ0.
 
 The core's three OS calls (`core/common/plat.s`, FreeBSD `int $0x80`) are
 served by the loader in place of the shim (docs/ipc.md):
 
-- `read(3)`: the `R` message (ROM), then one `I` message (controller word
-  0) per request.
+- `read(3)`: the `R` header, the ROM streamed from the file (a core that
+  takes it with `O64_MAPROM` skips that), then one `I` message (controller
+  word 0) per request.
 - `write(3)`: the message stream is parsed; every `F` header is
-  timestamped (`rdtsc`), frame FRAMES' payload is kept, then the run ends.
+  timestamped, frame FRAMES' payload is kept, then the run ends.
   `write(2)` (debug cores) goes to a log.
 - `exit`: ends the run.
 
@@ -76,24 +107,35 @@ Private calls for drivers (`core/dos/dos.inc`, `o64_call` in `dos.s`):
 |---|---|---|
 | `O64_MAPPHYS` 0x6F360001 | phys, len | virtual address of the range, uncached (PCD/PWT) 4 MiB pages |
 | `O64_DMABUF` 0x6F360002 | – | 64 KiB buffer, 64 KiB aligned, below 1 MiB, physical = virtual (ISA DMA, 8/16 bit); 0 if none |
-| `O64_TSCHZ` 0x6F360003 | – | TSC rate in Hz |
+| `O64_TSCHZ` 0x6F360003 | – | TSC rate in Hz (0: no TSC) |
+| `O64_CLOCK` 0x6F360004 | – | address of the u64 IRQ0 tick count (no TSC: PIT, 65536 units per tick) |
+| `O64_MAPROM` 0x6F360005 | virt, max | ROM size; the ROM file is paged in at `virt`, word-native (z64 / v64 converted), its pages evictable; the `R` payload is skipped |
+| `O64_REGION` 0x6F360006 | virt, len, pattern | 0; pages there read as the 32-bit pattern until written (present ones are dropped first) |
+| `O64_DISCARD` 0x6F360007 | virt, len | 0; whole pages in the range are dropped and their frames freed: the next touch gets the region's contents again (zeros, pattern, file) |
+| `O64_MEMINFO` 0x6F360008 | – | 4 KiB frames free or evictable |
 | `O64_ATEXIT` 0x6F360010 | fn | 0; `fn` (flat, near `ret`, core segments, on the bottom of the core's stack) is called once when the run ends, before the loader leaves protected mode: drivers stop their DMA |
 | `O64_DUMP` 0x6F360011 | virt, lenp | 0; at the end the loader writes `DUMP.BIN` = `[virt, virt + *lenp)` (debug captures) |
 | `O64_ENV` 0x6F360012 | – | linear (= virtual) address of the DOS environment block (`NAME=value` strings, NUL each, an empty one last): `BLASTER`, `ULTRASND`, ... |
 
-Port I/O is direct (ring 0). IRQs stay masked while the core runs, so
-drivers poll (DMA counters, status ports).
+Port I/O is direct (ring 3, IOPL 3). Device IRQs stay masked while the
+core runs, so drivers poll (DMA counters, status ports).
 
 On exit (frame captured, `Q`, `exit`, or a CPU exception) the loader goes
 back to real mode and writes `RESULT.TXT` (stdout: reason, frame count,
-TSC calibration and start/end, exception vector/error/EIP/CR2),
-`TIMES.BIN` (u64 TSC per frame), `FRAME.RAW` (`F` payload: u16 w, u16 h,
+clock calibration and start/end, exception vector/error/EIP/CR2, paging
+counters: pages used, faults, file pages, zero pages, evictions; `tsc`),
+`TIMES.BIN` (u64 clock per frame), `FRAME.RAW` (`F` payload: u16 w, u16 h,
 XRGB8888), `LOG.TXT` and `DUMP.BIN` (`O64_DUMP`, if set).
 
-Memory today: the core's `.bss` holds a 64 MiB ROM buffer and 48 MiB of
-JIT/cold code, and the loader keeps its own ROM copy, so a run needs about
-180 MiB. Fitting the 64 MiB target (demand paging, ROM pages from disk,
-smaller code caches) is the next step.
+Memory: only touched pages take frames. The DOS core (`dos_early`, before
+the ROM and the boot code) sizes itself to `O64_MEMINFO`: below 24 MiB the
+game is told 4 MiB of RDRAM (`osMemSize`; the Expansion Pak half is never
+touched); of what remains after RDRAM and ~3 MiB of tables, half goes to
+the code caches (3/4 main, 1/4 cold; `jit_lim_*` / `cold_lim_res`, from
+512 KiB up to the full 16 + 16 MiB) and the rest is left to the ROM's
+page cache. The software TLB tables are pattern regions (`VSLOW`), and a
+code-cache flush discards `blk_tab` and the used cache pages instead of
+clearing them.
 
 ## The DOS core: `optn64-core-dos`
 

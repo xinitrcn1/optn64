@@ -3,8 +3,8 @@
 A Nintendo 64 emulator in i386 assembly (AT&T syntax, three OS calls, no
 libc), with two cores:
 
-- **HLE** — the dynarec core for slow machines: Pentium (P5) baseline,
-  target a Pentium with 64 MiB.
+- **HLE** — the dynarec core for slow machines: runs on an i486DX (or SX
+  with a 487) with 16 MiB; speed target a Pentium.
 - **LLE** — the accurate core: i686 baseline, target a Core 2 Duo with
   512 MiB.
 

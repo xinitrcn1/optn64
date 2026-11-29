@@ -8,7 +8,7 @@ d=$1; core=$2; rom=$3; frames=$4
 mkdir -p $d
 FREEDOS_ZIP=${FREEDOS_ZIP:-$HOME/mb/FD14-LiteUSB.zip}
 export MTOOLS_SKIP_CHECK=1
-nasm -f bin -o $d/O64.COM dos/o64.asm
+nasm -f bin ${NASMFLAGS:-} -o $d/O64.COM dos/o64.asm
 if [ ! -f $d/boot.img ]; then
 	unzip -o -q -d $d "$FREEDOS_ZIP" FD14LITE.img
 	mv $d/FD14LITE.img $d/boot.img
