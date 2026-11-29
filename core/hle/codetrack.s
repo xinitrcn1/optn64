@@ -20,6 +20,14 @@ u_hi:		.space MAXU*4
 nunits:		.space 4
 jit_full:	.space 4		# registry full: flush at the next compile
 line_code:	.space RDRAM_SIZE/256	# 1: compiled code in this line
+	.ifdef HLE
+	.set MAXD, 4096			# code inlined into units (unit.s try_inline)
+	.balign 4
+d_lo:		.space MAXD*4		# phys range the inlined code came from
+d_hi:		.space MAXD*4
+d_u:		.space MAXD*4		# registry index of the unit holding it
+ndeps:		.space 4
+	.endif
 
 	.text
 
@@ -60,6 +68,32 @@ unit_register:
 1:	movl $1, jit_full		# registry full: flush at the next miss
 	ret
 
+	.ifdef HLE
+# unit_dep(eax=phys lo, edx=phys hi) -- the unit registered last holds code
+# inlined from [lo, hi): a write there kills it too (the range is marked)
+	.globl unit_dep
+unit_dep:
+	cmpl $0, jit_full		# (the unit may not be registered)
+	jne 9f
+	pushl %eax
+	pushl %edx
+	call mark_lines
+	popl %edx
+	popl %eax
+	movl ndeps, %ecx
+	cmpl $MAXD, %ecx
+	jae 1f
+	movl %eax, d_lo(,%ecx,4)
+	movl %edx, d_hi(,%ecx,4)
+	movl nunits, %eax
+	decl %eax
+	movl %eax, d_u(,%ecx,4)
+	incl ndeps
+9:	ret
+1:	movl $1, jit_full
+	ret
+	.endif
+
 # ------------------------------------------------------------------ invalidation
 
 # code_write(eax=phys) -- a store reached a protected RDRAM page
@@ -96,20 +130,36 @@ inval_line:
 	jae 2f
 	cmpl %ebp, %edx
 	jbe 2f
-	.ifdef HLE
-	call kill_stubs			# linked jumps into it now forward
-	.endif
-	leal blk_tab(%eax), %edi	# forget its entry points
-	movl %edx, %ecx
-	subl %eax, %ecx
-	shrl $2, %ecx
-	xorl %eax, %eax
-	rep stosl
-	movl $0, u_lo(,%ebx,4)
-	movl $0, u_hi(,%ebx,4)
+	call kill_unit
 2:	incl %ebx
 	jmp 1b
-3:	movl %ebp, %eax
+3:
+	.ifdef HLE
+	xorl %esi, %esi			# units holding code inlined from it
+5:	cmpl ndeps, %esi
+	jae 3f
+	movl d_lo(,%esi,4), %eax
+	movl d_hi(,%esi,4), %edx
+	cmpl %eax, %edx
+	je 6f
+	leal 256(%ebp), %ecx
+	cmpl %ecx, %eax
+	jae 6f
+	cmpl %ebp, %edx
+	jbe 6f
+	movl $0, d_lo(,%esi,4)		# (once)
+	movl $0, d_hi(,%esi,4)
+	movl d_u(,%esi,4), %ebx
+	movl u_lo(,%ebx,4), %eax
+	movl u_hi(,%ebx,4), %edx
+	cmpl %eax, %edx
+	je 6f
+	call kill_unit
+6:	incl %esi
+	jmp 5b
+3:
+	.endif
+	movl %ebp, %eax
 	shrl $8, %eax
 	movb $0, line_code(%eax)
 	andl $~15, %eax			# page clean again: fast stores
@@ -125,6 +175,21 @@ inval_line:
 	popl %edi
 	popl %esi
 	popl %ebx
+	ret
+
+# kill_unit(ebx=registry index, eax/edx=its range) -- forget its entry points
+kill_unit:
+	.ifdef HLE
+	call kill_stubs			# linked jumps into it now forward
+	.endif
+	leal blk_tab(%eax), %edi
+	movl %edx, %ecx
+	subl %eax, %ecx
+	shrl $2, %ecx
+	xorl %eax, %eax
+	rep stosl
+	movl $0, u_lo(,%ebx,4)
+	movl $0, u_hi(,%ebx,4)
 	ret
 
 # code_range_written(eax=dram start, ecx=length) -- DMA into RDRAM
@@ -160,6 +225,9 @@ code_range_written:
 unit_reset:
 	pushl %edi
 	movl $0, nunits
+	.ifdef HLE
+	movl $0, ndeps
+	.endif
 	movl $line_code, %edi
 	movl $RDRAM_SIZE/256/4, %ecx
 	xorl %eax, %eax

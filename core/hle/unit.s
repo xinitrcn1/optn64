@@ -475,7 +475,13 @@ emit_block:
 	call emit_tpl
 	addl $8, %esi
 	jmp .Leb_done
-6:	call try_fbranch		# compare branches and j: fused edges
+6:
+	.ifndef NO_INLINE
+	call try_inline			# jal to a tiny library routine: in place
+	testl %eax, %eax
+	jnz 12f
+	.endif
+	call try_fbranch		# compare branches and j: fused edges
 	testl %eax, %eax
 	jnz 12f
 	call emit_tpl_insn		# the branch itself (bflag / link / btarget)
@@ -893,6 +899,333 @@ hle_match:
 	.endif
 12:	popl %edi
 	popl %esi
+	ret
+
+# ------------------------------------------------------------------ inline calls
+# A jal whose target is one of a few tiny library routines (sqrtf, a
+# "return a global" getter, IDO's 64-bit shift helpers, libultra's sins /
+# coss) is compiled in place (opt.s opt_inl_*): link, delay slot, write-back,
+# the routine's work, its guest instructions added to the block's count,
+# then the edge to the return point.  The unit depends on the routine's
+# words (codetrack.s unit_dep): writing them kills it like its own code.
+# FPU work checks Status.CU1 first and else makes the ordinary call (the
+# routine raises Coprocessor Unusable itself).
+
+	.bss
+inl_kind:	.space 4
+inl_cyc:	.space 4		# guest instructions of the routine
+inl_par:	.space 4		# the snippet's patched value
+inl_ng:		.space 4		# ranges the routine's words span (2 at most)
+inl_ga:		.space 2*4
+inl_gw:		.space 2*4		# (ends)
+	.set INLD, 64
+inl_nd:		.space 4		# the unit's: guest lo, hi
+inl_dl:		.space INLD*4
+inl_dh:		.space INLD*4
+	.text
+
+	.data
+	.balign 4
+	# IDO 64-bit shift helpers: word 6 is the shift (dsrlv / dsrav / dsllv)
+inl_shx:	.long 0xafa40000, 0xafa50004, 0xafa60008, 0xafa7000c, 0xdfaf0008
+	.long 0xdfae0000, 0x01ee1016, 0x0002183c, 0x0003183f, 0x03e00008
+	.long 0x0002103f
+	# libultra sins (OoT's build), masked (rmask): the table is at the
+	# second lui / lh pair (words 16, 18), the first (10, 13) is it + 0x7fe
+inl_sins:	.long 0x308effff, 0x000e7902, 0x31f8ffff, 0x33190400, 0xafa40000
+	.long 0x13200008, 0x03001025, 0x330803ff, 0x00084840, 0x00095023
+	.long 0x3c030000, 0x006a1821, 0x10000006, 0x84630000, 0x304b03ff
+	.long 0x000b6040, 0x3c030000, 0x006c1821, 0x84630000, 0x304d0800
+	.long 0x11a00005, 0x00601025, 0x00031023, 0x00027400, 0x03e00008
+	.long 0x000e1403, 0x03e00008, 0x00000000
+	# coss: sins (a0 + 0x4000) through a frame (exact words; 6 is the jal)
+inl_coss:	.long 0x27bdffe8, 0xafa40018, 0x00802825, 0x24a44000, 0xafbf0014
+	.long 0x308effff, 0x0c000000, 0x01c02025, 0x8fbf0014, 0x27bd0018
+	.long 0x03e00008, 0x00000000
+	.text
+
+# inl_range(eax=guest address, edx=bytes) -- the routine's words there
+inl_range:
+	movl inl_ng, %ecx
+	movl %eax, inl_ga(,%ecx,4)
+	addl %edx, %eax
+	movl %eax, inl_gw(,%ecx,4)
+	incl inl_ng
+	ret
+
+# inl_words(esi=guest code, edi=table, ecx=words, edx=1: masked) -> ZF set
+# if they match
+inl_words:
+	pushl %ebx
+	xorl %ebx, %ebx
+1:	movl (%esi,%ebx,4), %eax
+	testl %edx, %edx
+	jz 2f
+	pushl %ecx
+	call rmask
+	popl %ecx
+2:	cmpl (%edi,%ebx,4), %eax
+	jne 9f
+	incl %ebx
+	cmpl %ecx, %ebx
+	jb 1b
+	xorl %eax, %eax			# ZF
+9:	popl %ebx
+	ret
+
+# inl_sins_at(esi=guest code) -> CF clear and inl_par = table if libultra's
+# sins is there (table 4-aligned in RDRAM); adds its range
+inl_sins_at:
+	pushl %edi
+	movl $inl_sins, %edi
+	movl $28, %ecx
+	movl $1, %edx
+	call inl_words
+	jne 9f
+	cmpl $0xafa40000, 4*4(%esi)	# (sw a0, 0(sp) exactly)
+	jne 9f
+	movl 16*4(%esi), %edx		# table = hi(16) + sext(lo(18))
+	movl 18*4(%esi), %ecx
+	shll $16, %edx
+	movswl %cx, %ecx
+	addl %ecx, %edx
+	movl 10*4(%esi), %eax		# the other pair: table + 0x7fe
+	movl 13*4(%esi), %ecx
+	shll $16, %eax
+	movswl %cx, %ecx
+	addl %ecx, %eax
+	subl $0x7FE, %eax
+	cmpl %edx, %eax
+	jne 9f
+	testl $3, %edx
+	jnz 9f
+	leal -0x80000000(%edx), %eax
+	cmpl $RDRAM_SIZE-0x800, %eax
+	jae 9f
+	movl %edx, inl_par
+	movl %esi, %eax
+	movl $28*4, %edx
+	call inl_range
+	clc
+	popl %edi
+	ret
+9:	stc
+	popl %edi
+	ret
+
+# inl_match(eax=target) -> eax = kind (0: none); inl_cyc, inl_par, ranges
+inl_match:
+	pushl %esi
+	pushl %edi
+	movl $0, inl_ng
+	movl %eax, %esi
+	testl $3, %esi
+	jnz 8f
+	leal -KSEG0(%esi), %eax
+	cmpl $RDRAM_SIZE-0x100, %eax
+	jae 8f
+	movl (%esi), %eax
+	cmpl $0x03E00008, %eax		# sqrtf: jr ra ; sqrt.s f0, f12
+	jne 2f
+	cmpl $0x46006004, 4(%esi)
+	jne 8f
+	movl $2, inl_cyc
+	movl %esi, %eax
+	movl $8, %edx
+	call inl_range
+	movl $1, %eax
+	jmp 9f
+2:	shrl $16, %eax			# lui v0, hi ; jr ra ; lw v0, lo(v0)
+	cmpl $0x3C02, %eax
+	jne 3f
+	cmpl $0x03E00008, 4(%esi)
+	jne 8f
+	movl 8(%esi), %eax
+	shrl $16, %eax
+	cmpl $0x8C42, %eax
+	jne 8f
+	movl (%esi), %edx
+	movl 8(%esi), %ecx
+	shll $16, %edx
+	movswl %cx, %ecx
+	addl %ecx, %edx
+	testl $3, %edx			# an aligned RDRAM word
+	jnz 8f
+	leal -KSEG0(%edx), %eax
+	cmpl $RDRAM_SIZE-4, %eax
+	ja 8f
+	movl %edx, inl_par
+	movl $3, inl_cyc
+	movl %esi, %eax
+	movl $12, %edx
+	call inl_range
+	movl $2, %eax
+	jmp 9f
+3:	cmpl $0xafa40000, (%esi)	# IDO 64-bit shifts
+	jne 4f
+	movl 6*4(%esi), %eax
+	pushl %eax
+	movl %eax, %ecx
+	andl $~3, %ecx
+	cmpl $0x01ee1014, %ecx
+	jne 31f
+	movl (%esp), %ecx
+	movl %ecx, inl_shx+6*4		# (compare word 6 as found)
+	movl $inl_shx, %edi
+	movl $11, %ecx
+	xorl %edx, %edx
+	call inl_words
+	popl %eax
+	jne 8f
+	andl $3, %eax			# 2 dsrlv, 3 dsrav, 0 dsllv
+	movl $5, %ecx
+	cmpl $0, %eax
+	je 32f
+	movl $3, %ecx
+	cmpl $2, %eax
+	je 32f
+	movl $4, %ecx
+	cmpl $3, %eax
+	je 32f
+	jmp 8f
+31:	popl %eax
+	jmp 8f
+32:	pushl %ecx
+	movl $11, inl_cyc
+	movl %esi, %eax
+	movl $11*4, %edx
+	call inl_range
+	popl %eax
+	jmp 9f
+4:	movl %esi, %eax			# libultra sins
+	call inl_sins_at
+	jc 5f
+	movl $17, inl_cyc
+	movl $6, %eax
+	jmp 9f
+5:	movl $inl_coss, %edi		# coss: its frame, then sins
+	movl $6, %ecx
+	xorl %edx, %edx
+	call inl_words
+	jne 8f
+	addl $7*4, %esi
+	addl $7*4, %edi
+	movl $5, %ecx
+	call inl_words
+	leal -7*4(%esi), %esi
+	jne 8f
+	movl 6*4(%esi), %eax
+	shrl $26, %eax
+	cmpl $3, %eax
+	jne 8f
+	movl 6*4(%esi), %eax		# jal target
+	andl $0x03FFFFFF, %eax
+	shll $2, %eax
+	movl %esi, %edx
+	andl $0xF0000000, %edx
+	orl %edx, %eax
+	leal -KSEG0(%eax), %edx
+	cmpl $RDRAM_SIZE-0x100, %edx
+	jae 8f
+	pushl %esi
+	movl %eax, %esi
+	call inl_sins_at
+	popl %esi
+	jc 8f
+	movl %esi, %eax
+	movl $12*4, %edx
+	call inl_range
+	movl $29, inl_cyc
+	movl $7, %eax
+	jmp 9f
+8:	xorl %eax, %eax
+	movl $0, inl_ng
+9:	popl %edi
+	popl %esi
+	ret
+
+# try_inline -- at a branch (c_insn, br_tgt, esi = its pc): a jal to an
+# inlined routine is compiled here, both exits included -> eax = 1; else 0
+try_inline:
+	movl c_insn, %eax
+	shrl $26, %eax
+	cmpl $3, %eax			# jal
+	jne 8f
+	leal 4(%esi), %eax		# slot done by a fused epilogue: no
+	cmpl fuse_skip, %eax
+	je 8f
+	movl inl_nd, %eax		# room for its ranges
+	cmpl $INLD-2, %eax
+	ja 8f
+	movl br_tgt, %eax
+	call inl_match
+	testl %eax, %eax
+	jz 8f
+	movl %eax, inl_kind
+	movl inl_nd, %ecx		# the unit depends on them
+	xorl %edx, %edx
+7:	movl inl_ga(,%edx,4), %eax
+	movl %eax, inl_dl(,%ecx,4)
+	movl inl_gw(,%edx,4), %eax
+	movl %eax, inl_dh(,%ecx,4)
+	incl %ecx
+	incl %edx
+	cmpl inl_ng, %edx
+	jb 7b
+	movl %ecx, inl_nd
+	.ifdef INLDEBUG
+	DMSG "inline "
+	DHEX inl_kind
+	DMSG " at "
+	DHEX %esi
+	DMSG " -> "
+	DHEX br_tgt
+	DNL
+	.endif
+	call emit_tpl_insn		# the jal: link
+	leal 1(%esi), %eax		# its delay slot (EPC = branch | 1)
+	movl %eax, c_epc
+	leal 4(%esi), %eax
+	call decode_at
+	movl c_op, %ecx
+	cmpb $OK_NORMAL, 8(%ecx)
+	jne 1f
+	call emit_insn
+	jmp 2f
+1:	incl c_n			# (a branch there: a nop, as emit_block)
+2:	call opt_flush
+	cmpl $1, inl_kind		# FPU work: CU1 checked
+	jne 5f
+	call opt_inl_cu1
+5:	HPUSH				# both exits share the path so far
+	pushl c_n
+	movl inl_kind, %eax
+	movl inl_par, %edx
+	call opt_inl_body
+	movl inl_cyc, %eax
+	addl %eax, c_n
+	cmpl $2, inl_kind		# results in GPRs: v0 (v1)
+	jb 6f
+	movl $2, %eax
+	call opt_inl_def
+	cmpl $6, inl_kind
+	jae 6f
+	cmpl $3, inl_kind
+	jb 6f
+	movl $3, %eax
+	call opt_inl_def
+6:	leal 8(%esi), %eax		# to the return point
+	call emit_to
+	popl c_n
+	HPOP
+	call opt_inl_slow		# CU1 clear: the ordinary call
+	testl %eax, %eax
+	jz 3f
+	movl br_tgt, %eax
+	call emit_to
+3:	movl $1, %eax
+	ret
+8:	xorl %eax, %eax
 	ret
 
 # ------------------------------------------------------------------ liveness
@@ -2331,6 +2664,7 @@ unit_compile:
 	movl %eax, nlbl
 	movl $0, nfx
 	movl $0, nfb
+	movl $0, inl_nd
 	xorl %ebx, %ebx
 5:	cmpl nlead, %ebx
 	jae 6f
@@ -2402,6 +2736,17 @@ unit_compile:
 10:	movl %esi, %eax
 	movl %edi, %edx
 	call unit_register
+	xorl %ebx, %ebx			# code inlined into it
+13:	cmpl inl_nd, %ebx
+	jae 14f
+	movl inl_dl(,%ebx,4), %eax
+	movl inl_dh(,%ebx,4), %edx
+	subl $KSEG0, %eax
+	subl $KSEG0, %edx
+	call unit_dep
+	incl %ebx
+	jmp 13b
+14:	movl $0, inl_nd
 	call lmap_clear
 	popl %edi
 	popl %esi

@@ -4529,6 +4529,211 @@ opt_hle_switch:
 	addl $4, %esp
 	ret
 
+# ------------------------------------------------------------------ inline calls
+# A jal to a tiny library routine (unit.s try_inline) becomes the routine's
+# work in place, after the link, the delay slot and the write-back (FPU
+# work: Status.CU1 checked, else the ordinary call); the body reads its arguments from gpr[] / fpr[] and
+# leaves in gpr[] / fpr[] / guest memory exactly what the guest routine's
+# instructions would leave (the templates' high-word and tag conventions
+# included), temporaries aside.  Bodies are copied from the snippets below
+# (one patched imm32 each at most) and use only %eax %ecx %edx (free after
+# opt_flush: %ecx is never a home).
+	.section .rodata
+	.balign 4
+	# per kind: start, end, host instructions (taken path), patched imm32
+	# offset or -1
+sn_tab:	.long 0, 0, 0, -1
+	.long sn_sqrt, sn_get, 3, -1		# 1 sqrtf
+	.long sn_get, sn_ushr, 2, SN_GET_A	# 2 lui v0 ; jr ra ; lw v0
+	.long sn_ushr, sn_sshr, 20, -1		# 3 __ull_rshift
+	.long sn_sshr, sn_shl, 20, -1		# 4 __ll_rshift
+	.long sn_shl, sn_sins, 20, -1		# 5 __ll_lshift
+	.long sn_sins, sn_coss, 14, SN_SINS_T	# 6 sins
+	.long sn_coss, sn_end, 19, SN_COSS_T	# 7 coss
+	# sqrtf: jr ra ; sqrt.s f0, f12 (the SQRT.S template: blocks run at
+	# single precision)
+sn_sqrt:
+	flds fpr+12*8
+	fsqrt
+	fstps fpr
+	# lui v0, hi ; jr ra ; lw v0, lo(v0): the low word only, as LW's
+sn_get:
+	movl 0x7FFFFFFC, %eax
+	.set SN_GET_A, . - 4 - sn_get
+	movl %eax, gpr+2*8
+	# IDO's 64-bit helpers (a0:a1 op a2:a3): the four argument stores, the
+	# 64-bit shift (count a3 & 63, as DSRLV / DSRAV / DSLLV), then v1 by
+	# dsll32 + dsra32 = {lo, lo, tag 0}, v0 by dsra32 = {hi, hi, tag lo}
+	.macro SHX op
+	movl gpr+4*8, %edx
+	movl %edx, (%esp)
+	movl gpr+5*8, %eax
+	movl %eax, 4(%esp)
+	movl gpr+6*8, %ecx
+	movl %ecx, 8(%esp)
+	movl gpr+7*8, %ecx
+	movl %ecx, 12(%esp)
+	.if \op == 0
+	shrdl %cl, %edx, %eax
+	shrl %cl, %edx
+	testb $32, %cl
+	jz 1f
+	movl %edx, %eax
+	xorl %edx, %edx
+	.elseif \op == 1
+	shrdl %cl, %edx, %eax
+	sarl %cl, %edx
+	testb $32, %cl
+	jz 1f
+	movl %edx, %eax
+	sarl $31, %edx
+	.else
+	shldl %cl, %eax, %edx
+	shll %cl, %eax
+	testb $32, %cl
+	jz 1f
+	movl %eax, %edx
+	xorl %eax, %eax
+	.endif
+1:	movl %edx, gpr+2*8
+	movl %edx, gpr+2*8+4
+	movl %eax, gpr_tag+2*4
+	movl %eax, gpr+3*8
+	movl %eax, gpr+3*8+4
+	movl $0, gpr_tag+3*4
+	.endm
+sn_ushr: SHX 0
+sn_sshr: SHX 1
+sn_shl:	SHX 2
+	# sins (a0): sw a0, 0(sp); i = (a0 & 0xffff) >> 4; T[i & 0x3ff], or
+	# T[0x3ff - (i & 0x3ff)] if i & 0x400; negated (s16) if i & 0x800; v0
+	# low word.  Halfword k of the word-native table (T 4-aligned) is host
+	# T + 2 * (k ^ 1).  Each taken side path is 2 guest instructions more.
+	.macro SINS
+	movzwl %ax, %eax
+	shrl $4, %eax
+	movl %eax, %edx
+	andl $0x3FF, %edx
+	testl $0x400, %eax
+	jz 1f
+	xorl $0x3FF, %edx
+	subl $2, cyc_left
+1:	xorl $1, %edx
+	movswl 0x7FFFFFFC(,%edx,2), %edx
+	.endm
+	.macro SINS2
+	testl $0x800, %eax
+	jz 2f
+	negl %edx
+	movswl %dx, %edx
+	subl $2, cyc_left
+2:	movl %edx, gpr+2*8
+	.endm
+sn_sins:
+	movl gpr+4*8, %eax
+	movl %eax, (%esp)
+	SINS
+	.set SN_SINS_T, . - 4 - sn_sins
+	SINS2
+	# coss (a0) = sins((a0 + 0x4000) & 0xffff) through its frame: a0 at
+	# 24(sp - 24), ra at 20(sp - 24), sins's a0 at 0(sp - 24)
+sn_coss:
+	movl gpr+4*8, %eax
+	movl %eax, (%esp)
+	movl gpr+31*8, %edx
+	movl %edx, -4(%esp)
+	addl $0x4000, %eax
+	movzwl %ax, %eax
+	movl %eax, -24(%esp)
+	SINS
+	.set SN_COSS_T, . - 4 - sn_coss
+	SINS2
+sn_end:
+	.text
+
+# opt_inl_body(eax=kind, edx=patched value) -- copy the kind's snippet
+	.globl opt_inl_body
+opt_inl_body:
+	pushl %esi
+	pushl %edi
+	pushl %ebx
+	shll $4, %eax
+	leal sn_tab(%eax), %ebx
+	movl (%ebx), %esi
+	movl 4(%ebx), %ecx
+	subl %esi, %ecx
+	movl jit_ptr, %edi
+	movl %edi, %eax
+	rep movsb
+	movl 12(%ebx), %ecx
+	testl %ecx, %ecx
+	js 1f
+	movl %edx, (%eax,%ecx)
+1:	movl %edi, jit_ptr
+	cmpl $0, in_stub
+	jne 2f
+	movl 8(%ebx), %eax
+	addl %eax, c_host
+	movl o_cat, %edx
+	addl %eax, c_cat(,%edx,4)
+2:	popl %ebx
+	popl %edi
+	popl %esi
+	ret
+
+# opt_inl_cu1 -- testl $CU1, Status ; jz to the ordinary call (the guest
+# routine raises Coprocessor Unusable itself); nothing if the block
+# checked it already
+	.bss
+inl_gp:	.space 4
+	.text
+	.globl opt_inl_cu1, opt_inl_slow, opt_inl_def
+opt_inl_cu1:
+	movl $0, inl_gp
+	cmpl $0, c_cu1
+	jne 9f
+	movl $0xF7, xo
+	movl $0, xr
+	movl $cop0+12*4, xa
+	call E_RA
+	movl $0x20000000, %eax
+	OD
+	movl $4, %eax
+	call jcc32
+	movl %eax, inl_gp
+9:	ret
+
+# opt_inl_slow -> eax = 0 if no check jumps here, else 1 (placed)
+opt_inl_slow:
+	movl inl_gp, %eax
+	testl %eax, %eax
+	jz 9f
+	movl $0, inl_gp
+	call patch_here
+	movl $1, %eax
+9:	ret
+
+# opt_inl_def(eax=guest register) -- the body wrote it in gpr[]: forget a
+# constant or cached copy, reload a home (as opt_tpl_after)
+opt_inl_def:
+	btrl %eax, gok
+	movl $0, gk(,%eax,4)
+	btrl %eax, gkm
+	movl $0, gkd(,%eax,4)
+	movl gh(,%eax,4), %ecx
+	testl %ecx, %ecx
+	js 9f
+	movl $0, hd(,%ecx,4)
+	btl %ecx, ohome
+	jc 1f
+	movl $-1, hg(,%ecx,4)
+	movl $-1, gh(,%eax,4)
+	ret
+1:	movl %eax, %edx
+	movl %ecx, %eax
+	jmp load_g
+9:	ret
+
 # ------------------------------------------------------------------ FPR use/def
 # insn_fud(eax=insn) -> eax = FPRs read, edx = FPRs written (by number;
 # a 64-bit operand reads both registers of its pair, a 64-bit result
