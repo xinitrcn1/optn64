@@ -271,6 +271,95 @@ tpl U_JR			# register target (btarget): inline lookup
 	EXIT
 end
 
+# ---------------------------------------------------------------- fused sequences
+# Emitted by the unit compiler (unit.s, try_fuse) for multi-instruction
+# patterns; ARG0..ARG3 are filled by the matcher.
+
+tpl F_SUBSP			# part of a fused prologue
+	subl $ARG0, %esp
+end
+tpl F_ADDSP			# part of a fused epilogue
+	addl $ARG0, %esp
+end
+tpl F_PUSHM			# sw rX, off($sp) as a push of gpr[x] (memory to memory)
+	pushl ARG0
+end
+tpl F_PUSHFP
+	pushl %ebp
+end
+tpl F_PUSH0
+	pushl $0
+end
+tpl F_POPM			# lw rX, off($sp) as a pop into gpr[x]
+	popl ARG0
+end
+tpl F_POPFP
+	popl %ebp
+end
+tpl F_LIM			# lui+addiu / lui+ori: gpr <- 32-bit constant
+	movl $ARG0, ARG1
+end
+# lui r, hi + access at lo(r), constant KSEG0 RDRAM address (identity-mapped):
+# ARG0 = host address (byte/half already ^3/^2), ARG1 = &gpr[rt]
+tpl F_LW
+	movl ARG0, %eax
+	movl %eax, ARG1
+end
+tpl F_LH
+	movswl ARG0, %eax
+	movl %eax, ARG1
+end
+tpl F_LHU
+	movzwl ARG0, %eax
+	movl %eax, ARG1
+end
+tpl F_LB
+	movsbl ARG0, %eax
+	movl %eax, ARG1
+end
+tpl F_LBU
+	movzbl ARG0, %eax
+	movl %eax, ARG1
+end
+# stores: ARG2 = &vtlb_w[page]; a page holding code takes the tracked slow
+# path with ARG3 = guest address
+tpl F_SW
+	movl ARG1, %ecx
+	testb $1, ARG2
+	jnz 1f
+	movl %ecx, ARG0
+	jmp 2f
+1:	movl %ecx, %edx
+	movl $ARG3, %eax
+	movl $EPC, %ecx
+	call mem_w32
+2:
+end
+tpl F_SH
+	movl ARG1, %ecx
+	testb $1, ARG2
+	jnz 1f
+	movw %cx, ARG0
+	jmp 2f
+1:	movl %ecx, %edx
+	movl $ARG3, %eax
+	movl $EPC, %ecx
+	call mem_w16
+2:
+end
+tpl F_SB
+	movl ARG1, %ecx
+	testb $1, ARG2
+	jnz 1f
+	movb %cl, ARG0
+	jmp 2f
+1:	movl %ecx, %edx
+	movl $ARG3, %eax
+	movl $EPC, %ecx
+	call mem_w8
+2:
+end
+
 # ---------------------------------------------------------------- ALU imm
 op ADDI primary 0x08 dest=rt	# overflow trap not modelled
 	movl RS, %eax

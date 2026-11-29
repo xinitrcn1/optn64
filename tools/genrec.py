@@ -31,7 +31,7 @@ HOLES = ['RS', 'RT', 'RD', 'RSH', 'RTH', 'RDH', 'RST', 'RTT', 'RDT',
          'FS', 'FT', 'FD', 'FSD', 'FTD', 'FDD',
          'SIMM', 'SIMMHI', 'SIMMB', 'SIMMH', 'UIMM', 'SA', 'LUI',
          'PC', 'LINK', 'TARGET', 'EPC', 'INSN', 'CYC', 'ARG0', 'ARG1',
-         'J0', 'J1']
+         'ARG2', 'ARG3', 'J0', 'J1']
 RELHOLES = {'J0', 'J1'}            # PC-relative uses (jmp / jcc to a hole)
 KIND = {'REL': 0}
 for i, h in enumerate(HOLES):

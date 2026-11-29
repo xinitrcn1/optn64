@@ -282,7 +282,12 @@ emit_block:
 	movl %esi, %eax			# left RDRAM: dispatcher
 	call emit_to
 	jmp .Leb_done
-2:	movl %esi, c_epc
+2:	call try_fuse			# multi-instruction patterns
+	testl %eax, %eax
+	jz 13f
+	leal (%esi,%eax,4), %esi
+	jmp .Leb
+13:	movl %esi, c_epc
 	movl %esi, %eax
 	call decode_at
 	movl c_op, %ecx
@@ -333,7 +338,13 @@ emit_block:
 	movl %eax, fv+K_J0*4
 	movl $tpl_U_IFNOT, %eax
 	call emit_tpl
-7:	leal 1(%esi), %eax		# delay slot (EPC = branch | 1)
+7:	leal 4(%esi), %eax		# delay slot done by a fused epilogue?
+	cmpl fuse_skip, %eax
+	jne 14f
+	movl $0, fuse_skip
+	incl c_n
+	jmp 9f
+14:	leal 1(%esi), %eax		# delay slot (EPC = branch | 1)
 	movl %eax, c_epc
 	leal 4(%esi), %eax
 	call decode_at
@@ -374,6 +385,500 @@ emit_block:
 	movl cur, %eax
 	movl %esi, bend(,%eax,4)
 	popl %esi
+	popl %ebx
+	ret
+
+
+# ------------------------------------------------------------------ fusion
+# try_fuse(esi=pc, not a delay slot) -> eax = instructions consumed (0: none)
+# Multi-instruction patterns of compiled MIPS code, emitted as x86 that maps
+# onto them directly.  A fused group never crosses a block leader.
+
+	.bss
+fz_n:		.space 4		# entries in the run
+fz_off:		.space 64*4		# $sp offsets
+fz_reg:		.space 64*4		# registers
+fz_N:		.space 4		# frame size
+	.globl fuse_skip
+fuse_skip:	.space 4		# delay slot already emitted by a fused epilogue
+	.text
+
+	.macro INSN_AT reg, k		# instruction word at esi + 4k
+	movl 4*\k(%esi), \reg
+	.endm
+
+# not_leader(eax=vaddr) -> ZF set if eax is not a leader of this unit
+not_leader:
+	pushl %ecx
+	pushl %edx
+	call lead_find
+	cmpl $-1, %eax
+	popl %edx
+	popl %ecx
+	ret
+
+	.globl try_fuse
+try_fuse:
+	IN_RAM %esi
+	jae .Lnofuse
+	pushl %ebx
+	pushl %edi
+	pushl %ebp
+	INSN_AT %eax, 0
+	movl %eax, %edx
+	shrl $16, %edx
+	cmpl $0x27BD, %edx		# addiu $sp, $sp, imm
+	je .Lsp_adjust
+	movl %eax, %edx
+	andl $0xFC000000, %edx
+	cmpl $0x3C000000, %edx		# lui
+	je .Llui
+	shrl $16, %eax			# lw rt, off($sp): epilogue?
+	andl $0xFFE0, %eax
+	cmpl $0x8FA0, %eax
+	je .Lepilogue
+.Lfz_none:
+	xorl %eax, %eax
+.Lfz_out:
+	popl %ebp
+	popl %edi
+	popl %ebx
+	ret
+.Lnofuse:
+	xorl %eax, %eax
+	ret
+
+# ---- prologue: addiu $sp,$sp,-N ; sw rX, off($sp) x k (contiguous slots)
+.Lsp_adjust:
+	movswl %ax, %ecx
+	testl %ecx, %ecx
+	jns .Lfz_none			# growing only
+	negl %ecx
+	movl %ecx, fz_N
+	movl $0, fz_n
+	movl $1, %ebx			# instruction index
+1:	cmpl $64, fz_n
+	jae 2f
+	leal (%esi,%ebx,4), %eax
+	call not_leader
+	jne 2f
+	movl (%esi,%ebx,4), %eax
+	movl %eax, %edx
+	shrl $16, %edx
+	andl $0xFFE0, %edx
+	cmpl $0xAFA0, %edx		# sw rt, off($sp)
+	jne 2f
+	movl %eax, %edx
+	shrl $16, %edx
+	andl $31, %edx			# rt
+	cmpl $29, %edx
+	je 2f
+	movswl %ax, %eax		# off
+	testl $3, %eax
+	jnz 2f
+	testl %eax, %eax
+	js 2f
+	cmpl fz_N, %eax
+	jge 2f
+	movl fz_n, %ecx
+	movl %eax, fz_off(,%ecx,4)
+	movl %edx, fz_reg(,%ecx,4)
+	incl fz_n
+	incl %ebx
+	jmp 1b
+2:	call fz_contiguous		# longest prefix with contiguous offsets
+	testl %eax, %eax
+	jz .Lfz_none
+	movl %eax, fz_n
+	call fz_sort_desc
+	movl fz_N, %eax			# subl N - (top + 4)
+	subl fz_off, %eax
+	subl $4, %eax
+	jz 3f
+	movl %eax, fv+K_ARG0*4
+	movl $tpl_F_SUBSP, %eax
+	call emit_tpl
+3:	xorl %ebx, %ebx			# pushes, highest slot first
+4:	cmpl fz_n, %ebx
+	jae 5f
+	movl fz_reg(,%ebx,4), %eax
+	call emit_push
+	incl %ebx
+	jmp 4b
+5:	movl fz_n, %eax			# subl lowest slot offset
+	movl fz_off-4(,%eax,4), %eax
+	testl %eax, %eax
+	jz 6f
+	movl %eax, fv+K_ARG0*4
+	movl $tpl_F_SUBSP, %eax
+	call emit_tpl
+6:	movl fz_n, %eax
+	incl %eax			# + the addiu
+	addl %eax, c_n
+	jmp .Lfz_out
+
+# ---- epilogue: lw rX, off($sp) x k ; addiu $sp,$sp,N  (or jr $ra ; addiu)
+.Lepilogue:
+	movl $0, fz_n
+	xorl %ebx, %ebx
+1:	cmpl $64, fz_n
+	jae 2f
+	testl %ebx, %ebx
+	jz 7f
+	leal (%esi,%ebx,4), %eax
+	call not_leader
+	jne 2f
+7:	movl (%esi,%ebx,4), %eax
+	movl %eax, %edx
+	shrl $16, %edx
+	andl $0xFFE0, %edx
+	cmpl $0x8FA0, %edx		# lw rt, off($sp)
+	jne 2f
+	movl %eax, %edx
+	shrl $16, %edx
+	andl $31, %edx
+	testl %edx, %edx
+	jz 2f
+	cmpl $29, %edx
+	je 2f
+	xorl %ecx, %ecx			# registers must be distinct
+8:	cmpl fz_n, %ecx
+	jae 9f
+	cmpl fz_reg(,%ecx,4), %edx
+	je 2f
+	incl %ecx
+	jmp 8b
+9:	movswl %ax, %eax
+	testl $3, %eax
+	jnz 2f
+	testl %eax, %eax
+	js 2f
+	movl fz_n, %ecx
+	movl %eax, fz_off(,%ecx,4)
+	movl %edx, fz_reg(,%ecx,4)
+	incl fz_n
+	incl %ebx
+	jmp 1b
+2:	cmpl $0, fz_n			# what follows the run?
+	je .Lfz_none
+	leal (%esi,%ebx,4), %eax
+	call not_leader
+	jne .Lfz_none
+	movl (%esi,%ebx,4), %eax
+	xorl %ebp, %ebp			# ebp: 0 plain, 1 via jr $ra delay slot
+	cmpl $0x03E00008, %eax		# jr $ra
+	jne 3f
+	movl 4(%esi,%ebx,4), %eax
+	movl $1, %ebp
+3:	movl %eax, %edx
+	shrl $16, %edx
+	cmpl $0x27BD, %edx		# addiu $sp, $sp, N
+	jne .Lfz_none
+	movswl %ax, %eax
+	testl %eax, %eax
+	jle .Lfz_none
+	movl %eax, fz_N
+	movl fz_n, %eax			# the whole run must be contiguous
+	pushl %eax
+	call fz_contiguous
+	popl %ecx
+	cmpl %ecx, %eax
+	jne .Lfz_none
+	call fz_sort_desc		# pop lowest slot first: walk from the end
+	movl fz_n, %eax
+	movl fz_off-4(,%eax,4), %ecx	# lowest
+	movl fz_off, %edx		# highest
+	addl $4, %edx
+	cmpl fz_N, %edx
+	ja .Lfz_none			# slots beyond the frame
+	testl %ecx, %ecx
+	jz 4f
+	movl %ecx, fv+K_ARG0*4
+	movl $tpl_F_ADDSP, %eax
+	call emit_tpl
+4:	movl fz_n, %ebx
+5:	decl %ebx
+	js 6f
+	movl fz_reg(,%ebx,4), %eax
+	call emit_pop
+	jmp 5b
+6:	movl fz_N, %eax			# rest of the frame
+	subl fz_off, %eax
+	subl $4, %eax
+	jz 7f
+	movl %eax, fv+K_ARG0*4
+	movl $tpl_F_ADDSP, %eax
+	call emit_tpl
+7:	movl fz_n, %eax
+	addl %eax, c_n
+	testl %ebp, %ebp
+	jnz 8f
+	incl c_n			# + the addiu
+	incl %eax
+	jmp .Lfz_out
+8:	leal 4(%esi,%eax,4), %edx	# jr follows; its delay slot is done
+	movl %edx, fuse_skip
+	jmp .Lfz_out
+
+# ---- lui r, hi ; (addiu|ori r, r, lo) | (load|store at lo(r))
+.Llui:
+	leal 4(%esi), %eax
+	call not_leader
+	jne .Lfz_none
+	INSN_AT %ebx, 0
+	movl %ebx, %ebp
+	shrl $16, %ebp
+	andl $31, %ebp			# ebp = r
+	shll $16, %ebx			# ebx = hi << 16
+	INSN_AT %edi, 1			# edi = second instruction
+	movl %edi, %eax
+	shrl $21, %eax
+	andl $31, %eax			# its rs
+	cmpl %ebp, %eax
+	jne .Lfz_none
+	testl %ebp, %ebp
+	jz .Lfz_none
+	movl %edi, %ecx
+	shrl $26, %ecx			# opcode
+	movl %edi, %edx
+	shrl $16, %edx
+	andl $31, %edx			# its rt
+	cmpl $0x09, %ecx		# addiu r, r, lo
+	je 1f
+	cmpl $0x0D, %ecx		# ori r, r, lo
+	je 2f
+	jmp .Llui_mem
+1:	movswl %di, %eax
+	addl %ebx, %eax
+	jmp 3f
+2:	movzwl %di, %eax
+	orl %ebx, %eax
+3:	cmpl %ebp, %edx			# same register, not $sp/$fp
+	jne .Lfz_none
+	cmpl $29, %ebp
+	jae .Lfz_none
+	movl %eax, fv+K_ARG0*4
+	leal gpr(,%ebp,8), %eax
+	movl %eax, fv+K_ARG1*4
+	movl $tpl_F_LIM, %eax
+	call emit_tpl
+	addl $2, c_n
+	movl $2, %eax
+	jmp .Lfz_out
+.Llui_mem:				# ecx = opcode, edx = rt, ebp = r, ebx = hi
+	cmpl $29, %ebp
+	jae .Lfz_none
+	cmpl $29, %edx
+	jae .Lfz_none
+	movswl %di, %eax		# constant address in KSEG0 RDRAM?
+	addl %ebx, %eax
+	leal -KSEG0(%eax), %edi
+	cmpl $RDRAM_SIZE, %edi
+	jae .Lfz_none
+	movl %eax, %edi			# edi = address
+	cmpl $0x23, %ecx
+	je .Lfz_lw
+	cmpl $0x21, %ecx
+	je .Lfz_lh
+	cmpl $0x25, %ecx
+	je .Lfz_lhu
+	cmpl $0x20, %ecx
+	je .Lfz_lb
+	cmpl $0x24, %ecx
+	je .Lfz_lbu
+	cmpl $0x2B, %ecx
+	je .Lfz_sw
+	cmpl $0x29, %ecx
+	je .Lfz_sh
+	cmpl $0x28, %ecx
+	je .Lfz_sb
+	jmp .Lfz_none
+.Lfz_lw:
+	testl $3, %edi
+	jnz .Lfz_none
+	movl $tpl_F_LW, %ecx
+	jmp .Lfz_load
+.Lfz_lh:
+	testl $1, %edi
+	jnz .Lfz_none
+	xorl $2, %edi
+	movl $tpl_F_LH, %ecx
+	jmp .Lfz_load
+.Lfz_lhu:
+	testl $1, %edi
+	jnz .Lfz_none
+	xorl $2, %edi
+	movl $tpl_F_LHU, %ecx
+	jmp .Lfz_load
+.Lfz_lb:
+	xorl $3, %edi
+	movl $tpl_F_LB, %ecx
+	jmp .Lfz_load
+.Lfz_lbu:
+	xorl $3, %edi
+	movl $tpl_F_LBU, %ecx
+.Lfz_load:
+	cmpl %ebp, %edx			# rt == r: the lui result is dead
+	je 1f
+	call fz_lui
+1:	testl %edx, %edx		# load into $zero: nothing to write
+	jz 2f
+	movl %edi, fv+K_ARG0*4
+	leal gpr(,%edx,8), %eax
+	movl %eax, fv+K_ARG1*4
+	movl %ecx, %eax
+	call emit_tpl
+2:	addl $2, c_n
+	movl $2, %eax
+	jmp .Lfz_out
+.Lfz_sw:
+	testl $3, %edi
+	jnz .Lfz_none
+	movl %edi, fv+K_ARG3*4
+	movl $tpl_F_SW, %ecx
+	jmp .Lfz_store
+.Lfz_sh:
+	testl $1, %edi
+	jnz .Lfz_none
+	movl %edi, fv+K_ARG3*4
+	xorl $2, %edi
+	movl $tpl_F_SH, %ecx
+	jmp .Lfz_store
+.Lfz_sb:
+	movl %edi, fv+K_ARG3*4
+	xorl $3, %edi
+	movl $tpl_F_SB, %ecx
+.Lfz_store:
+	cmpl %ebp, %edx			# storing the lui result itself: leave it
+	je .Lfz_none
+	call fz_lui
+	movl %edi, fv+K_ARG0*4
+	leal gpr(,%edx,8), %eax
+	movl %eax, fv+K_ARG1*4
+	movl fv+K_ARG3*4, %eax		# &vtlb_w[page]
+	shrl $12, %eax
+	leal vtlb_w(,%eax,4), %eax
+	movl %eax, fv+K_ARG2*4
+	leal 4(%esi), %eax		# EPC of the store
+	movl %eax, fv+K_EPC*4
+	movl %ecx, %eax
+	call emit_tpl
+	addl $2, c_n
+	movl $2, %eax
+	jmp .Lfz_out
+
+# fz_lui -- write the lui result (ebx) to gpr[ebp]; keeps ecx, edx
+fz_lui:
+	pushl %ecx
+	pushl %edx
+	movl %ebx, fv+K_ARG0*4
+	leal gpr(,%ebp,8), %eax
+	movl %eax, fv+K_ARG1*4
+	movl $tpl_F_LIM, %eax
+	call emit_tpl
+	popl %edx
+	popl %ecx
+	ret
+
+# emit_push(eax=register) / emit_pop(eax=register)
+emit_push:
+	cmpl $30, %eax
+	je 1f
+	testl %eax, %eax
+	jz 2f
+	leal gpr(,%eax,8), %eax
+	movl %eax, fv+K_ARG0*4
+	movl $tpl_F_PUSHM, %eax
+	jmp emit_tpl
+1:	movl $tpl_F_PUSHFP, %eax
+	jmp emit_tpl
+2:	movl $tpl_F_PUSH0, %eax
+	jmp emit_tpl
+emit_pop:
+	cmpl $30, %eax
+	je 1f
+	leal gpr(,%eax,8), %eax
+	movl %eax, fv+K_ARG0*4
+	movl $tpl_F_POPM, %eax
+	jmp emit_tpl
+1:	movl $tpl_F_POPFP, %eax
+	jmp emit_tpl
+
+# fz_contiguous() -> eax = longest prefix of the run whose offsets, as a
+# set, are distinct and contiguous (step 4)
+fz_contiguous:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	movl fz_n, %ebx
+1:	testl %ebx, %ebx
+	jz 9f
+	movl fz_off, %esi		# min and max of the prefix
+	movl %esi, %edi
+	xorl %ecx, %ecx
+2:	cmpl %ebx, %ecx
+	jae 3f
+	movl fz_off(,%ecx,4), %eax
+	cmpl %esi, %eax
+	jge 4f
+	movl %eax, %esi
+4:	cmpl %edi, %eax
+	jle 5f
+	movl %eax, %edi
+5:	incl %ecx
+	jmp 2b
+3:	movl %edi, %eax			# contiguous and distinct <=> span == 4 (n-1)
+	subl %esi, %eax
+	leal -1(%ebx), %ecx
+	shll $2, %ecx
+	cmpl %ecx, %eax
+	jne 6f
+	xorl %ecx, %ecx			# distinct (n^2, n small)
+7:	cmpl %ebx, %ecx
+	jae 9f
+	leal 1(%ecx), %edx
+8:	cmpl %ebx, %edx
+	jae 10f
+	movl fz_off(,%ecx,4), %eax
+	cmpl fz_off(,%edx,4), %eax
+	je 6f
+	incl %edx
+	jmp 8b
+10:	incl %ecx
+	jmp 7b
+6:	decl %ebx
+	jmp 1b
+9:	movl %ebx, %eax
+	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+
+# fz_sort_desc -- sort the run by offset, highest first (insertion sort)
+fz_sort_desc:
+	pushl %ebx
+	pushl %esi
+	movl $1, %ecx
+1:	cmpl fz_n, %ecx
+	jae 9f
+	movl fz_off(,%ecx,4), %eax
+	movl fz_reg(,%ecx,4), %esi
+	movl %ecx, %edx
+2:	testl %edx, %edx
+	jz 3f
+	movl fz_off-4(,%edx,4), %ebx
+	cmpl %eax, %ebx
+	jge 3f
+	movl %ebx, fz_off(,%edx,4)
+	movl fz_reg-4(,%edx,4), %ebx
+	movl %ebx, fz_reg(,%edx,4)
+	decl %edx
+	jmp 2b
+3:	movl %eax, fz_off(,%edx,4)
+	movl %esi, fz_reg(,%edx,4)
+	incl %ecx
+	jmp 1b
+9:	popl %esi
 	popl %ebx
 	ret
 
