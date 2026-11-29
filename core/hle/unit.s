@@ -762,20 +762,17 @@ hle_emit:
 	popl %eax
 3:
 	.endif
-	cmpl $9, %eax			# message queues: movl $entry, hle_epc
-	jb 4f				# (a blocked receiver retries the call)
-	cmpl $10, %eax
-	ja 4f
+	btl %eax, hle_epc_kinds		# natives that need their entry:
+	jnc 4f				# movl $entry, hle_epc
 	movl unit_epc, %eax
 	call opt_hle_epc
 	movl hook_kind, %eax
 4:	movl hle_fn(,%eax,4), %eax
 	call opt_hle_call		# -> eax = rel32 of its "declined" jz
 	pushl %eax
-	cmpl $9, hook_kind		# 2: it switched threads: exit at pc
-	jb 5f
-	cmpl $10, hook_kind
-	ja 5f
+	movl hook_kind, %eax		# 2: it left for pc (thread switch,
+	btl %eax, hle_epc_kinds		# a Status write): exit at pc
+	jnc 5f
 	call opt_hle_switch		# cmpl $2, %eax ; je (cold) exit at pc
 5:
 	cmpl $4, hook_kind		# dispatch, yield, exception: exit at pc

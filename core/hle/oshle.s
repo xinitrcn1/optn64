@@ -153,16 +153,29 @@ hle_sigs:
 	.long 0x44084000, 0x44099000, 0x01195024, 0x00095c02, 0x014b6025
 	.long 0xacac0000, 0x00086c00, 0x312effff, 0x01ae7825, 0xacaf0000
 	.long 0x24a50000, 0x14b8ffee, 0x24840000, 0x03e00008, 0x00000000
+	.long 0x8000000D	# osSetIntMask (every SDK in the corpus), masked
+	.long 40	# words
+	.long 0x400c6000, 0x3182ff01, 0x3c080000, 0x25080000, 0x8d0b0000
+	.long 0x24010000, 0x01614026, 0x3108ff00, 0x00481025, 0x3c0a0000
+	.long 0x8d4a0000, 0x11400005, 0x000b4c02, 0x24010000, 0x01214826
+	.long 0x3129003f, 0x01495025, 0x000a5400, 0x004a1025, 0x3c010000
+	.long 0x00814024, 0x010b4024, 0x000843c2, 0x3c0a0000, 0x01485021
+	.long 0x954a0000, 0x3c010000, 0xac2a0000, 0x3088ff01, 0x3169ff00
+	.long 0x01094024, 0x3c010000, 0x34210000, 0x01816024, 0x01886025
+	.long 0x408c6000, 0x00000000, 0x00000000, 0x03e00008, 0x00000000
 	.long 0
 	.globl hle_fn
 hle_fn:	.long 0, 0, hle_bzero, hle_bcopy, os_dispatch, os_yield, hle_yay0, os_exc	# by kind
 	.long hle_v2p, hle_sendmesg, hle_recvmesg, hle_mtxcatf, hle_mtxf2l
+	.long hle_setintmask
 	.globl hle_cyc
 hle_cyc:	.long 8, 8, 8, 8, 100, 170, 8, 110	# cycles charged per kind
-	.long 14, 70, 70, 300, 180
+	.long 14, 70, 70, 300, 180, 40
 	.globl hle_host
 hle_host:	.long 0, 0, 40, 60, 500, 700, 40, 450	# host instructions a call costs
-	.long 12, 50, 50, 220, 140
+	.long 12, 50, 50, 220, 140, 60
+	.globl hle_epc_kinds
+hle_epc_kinds:	.long (1 << 9) | (1 << 10) | (1 << 13)	# store hle_epc, may return 2
 					# (estimates; for the profile ratio)
 	.text
 
@@ -1788,5 +1801,99 @@ yield_now:
 	movw %cx, 0x12(%ebx)
 	movl $1, cy_all
 	call ctx_switch
+	popl %ebx
+	ret
+
+# hle_setintmask -- osSetIntMask(a0 = mask): returns the old mask (Status
+# IM/IE, the global mask, the MI mask), writes MI_INTR_MASK from
+# __osRcpImTable and Status, through the guest's own t2 / t4.  The two
+# globals come from the routine's lui/addiu and lui/lhu pairs (cached per
+# entry).  Returns 2 with pc = ra: the dispatcher sees the Status write
+# (an interrupt it unmasks is taken at the return, as after MTC0).
+	.bss
+si_epc:		.space 4
+si_gm:		.space 4		# &__OSGlobalIntMask
+si_tab:		.space 4		# __osRcpImTable
+	.text
+hle_setintmask:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	movl hle_epc, %esi
+	cmpl si_epc, %esi
+	je 2f
+	movl %esi, %eax
+	call kseg0_ok
+	jc 8f
+	movl 8(%esi), %edx		# lui / addiu: the global mask
+	movl 12(%esi), %ecx
+	call pair
+	movl %eax, %edi
+	call kseg0_ok
+	jc 8f
+	movl 92(%esi), %edx		# lui / lhu: the table
+	movl 100(%esi), %ecx
+	call pair
+	pushl %eax
+	call kseg0_ok
+	popl %eax
+	jc 8f
+	movl %eax, si_tab
+	movl %edi, si_gm
+	movl %esi, si_epc
+2:	movl si_gm, %eax
+	movl (%eax), %ebx		# t3 = global mask
+	movl cop0+12*4, %edi		# t4 = Status
+	movl %edi, %eax			# old: Status & 0xFF01 | ~t3 & 0xFF00
+	andl $0xFF01, %eax
+	movl %ebx, %ecx
+	notl %ecx
+	andl $0xFF00, %ecx
+	orl %ecx, %eax
+	movl mi_regs+12, %edx		# | (MI mask | masked-off bits) << 16
+	testl %edx, %edx
+	jz 3f
+	movl %ebx, %ecx
+	shrl $16, %ecx
+	notl %ecx
+	andl $0x3F, %ecx
+	orl %ecx, %edx
+3:	shll $16, %edx
+	orl %edx, %eax
+	call set_v0
+	movl gpr+4*8, %eax		# MI_INTR_MASK = table[(a0 & t3 & 0x3F0000) >> 16]
+	andl $0x3F0000, %eax
+	andl %ebx, %eax
+	shrl $15, %eax
+	addl si_tab, %eax
+	xorl $2, %eax
+	movzwl (%eax), %edx
+	movl %edx, gpr+10*8		# (t2)
+	movl $0, gpr+10*8+4
+	movl %edx, gpr_tag+10*4
+	movl $0xA430000C, %eax
+	xorl %ecx, %ecx
+	call mem_w32
+	movl gpr+4*8, %eax		# Status = Status & ~0xFF00 | (a0 & 0xFF01 & t3 & 0xFF00)
+	andl $0xFF01, %eax
+	movl %ebx, %ecx
+	andl $0xFF00, %ecx
+	andl %ecx, %eax
+	andl $0xFFFF00FF, %edi
+	orl %eax, %edi
+	movl %edi, gpr+12*8		# mtc0 t4, Status
+	movl %edi, gpr_tag+12*4
+	sarl $31, %edi
+	movl %edi, gpr+12*8+4
+	movl $0x408C6000, %eax
+	xorl %edx, %edx
+	call op_mtc0
+	movl gpr+31*8, %eax		# leave at ra through the dispatcher
+	movl %eax, pc
+	movl $2, %eax
+	jmp 9f
+8:	xorl %eax, %eax
+9:	popl %edi
+	popl %esi
 	popl %ebx
 	ret
