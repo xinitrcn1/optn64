@@ -12,7 +12,7 @@ DEBUG=		1
 .endif
 # HLE core: Pentium (P5) baseline, no cmov/fcomi (DOS target: Pentium,
 # 64 MiB); LLE core: i686 and up (Core 2 Duo, 512 MiB)
-AS_hle=		as --32 -march=i586
+AS_hle=		as --32 -march=i486+387
 AS_lle=		as --32 -march=i686
 AS=		${AS_hle}
 LD=		ld.lld

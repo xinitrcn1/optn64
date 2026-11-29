@@ -76,13 +76,19 @@
 	movl $0, c_cat+12
 	.endm
 
+# RDTSC -- the instruction as bytes: the HLE core assembles for the i486,
+# so every use is behind cpu_tsc (or TSCPROF, which needs a TSC)
+	.macro RDTSC
+	.byte 0x0F, 0x31
+	.endm
+
 # TSCPROF (OPTDEFS): cumulative rdtsc time of a phase, for machines without a
 # profiler (the DOS bench); never read by emulation
 	.macro TSCP_BEGIN
 	.ifdef TSCPROF
 	pushl %eax
 	pushl %edx
-	rdtsc
+	RDTSC
 	movl %eax, tscp_t0
 	movl %edx, tscp_t0+4
 	popl %edx
@@ -93,7 +99,7 @@
 	.ifdef TSCPROF
 	pushl %eax
 	pushl %edx
-	rdtsc
+	RDTSC
 	subl tscp_t0, %eax
 	sbbl tscp_t0+4, %edx
 	addl %eax, \cnt
@@ -106,7 +112,7 @@
 	.ifdef TSCPROF
 	pushl %eax
 	pushl %edx
-	rdtsc
+	RDTSC
 	movl %eax, tscp_t1
 	movl %edx, tscp_t1+4
 	popl %edx
@@ -117,7 +123,7 @@
 	.ifdef TSCPROF
 	pushl %eax
 	pushl %edx
-	rdtsc
+	RDTSC
 	subl tscp_t1, %eax
 	sbbl tscp_t1+4, %edx
 	addl %eax, \cnt

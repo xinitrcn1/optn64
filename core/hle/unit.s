@@ -582,7 +582,7 @@ hp_cache:	.space 4
 	.ifdef PHASES
 	pushl %eax
 	pushl %edx
-	rdtsc
+	RDTSC				# (PHASES: needs a TSC)
 	pushl %eax
 	subl ph_t0, %eax
 	addl %eax, st_ph+4*\n
@@ -2418,11 +2418,14 @@ unit_entry:
 	pushl %esi
 	movl %eax, %esi
 	.ifdef DEBUG			# compile time (rdtsc), for st_cc / st_ci
+	cmpl $0, cpu_tsc
+	je .Lcc0
 	pushl %eax
-	rdtsc
+	RDTSC
 	movl %eax, cc_t0
 	movl %edx, cc_t0+4
 	popl %eax
+.Lcc0:
 	.endif
 	cmpl $0, jit_full
 	jne 1f
@@ -2459,11 +2462,14 @@ unit_entry:
 	jmp 3b
 4:	movl $0, naot
 	.ifdef DEBUG
-	rdtsc
+	cmpl $0, cpu_tsc
+	je .Lcc1
+	RDTSC
 	subl cc_t0, %eax
 	sbbl cc_t0+4, %edx
 	addl %eax, st_cc
 	adcl %edx, st_cc+4
+.Lcc1:
 	.endif
 	leal -KSEG0(%esi), %edx
 	movl blk_tab(%edx), %eax

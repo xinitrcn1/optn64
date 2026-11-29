@@ -132,8 +132,7 @@ snd_init:
 	movl $snd_dump, %edx
 	movl $snd_dumplen, %ecx
 	call o64_call
-	movl $O64_TSCHZ, %eax
-	call o64_call
+	movl dos_clock_hz, %eax		# (TSC, or the PIT on a 486)
 	movl %eax, snd_tschz
 	movl %eax, snd_hdr+SH_TSCHZ
 	xorl %edx, %edx
@@ -231,7 +230,7 @@ snd_exit:
 	movl $0, snd_run
 	movl snd_drv, %eax
 	call *D_STOP(%eax)
-1:	rdtsc
+1:	call dos_clock
 	movl %eax, snd_hdr+SH_T1
 	movl %edx, snd_hdr+SH_T1+4
 	movl snd_P, %eax
@@ -281,7 +280,7 @@ snd_play:
 	cmpl %ebp, %eax
 	jbe 6f
 	incl snd_hdr+SH_NWAIT
-	rdtsc
+	call dos_clock
 	pushl %edx
 	pushl %eax
 5:	call snd_poll
@@ -290,7 +289,7 @@ snd_play:
 	subl snd_P, %eax
 	cmpl %ebp, %eax
 	ja 5b
-	rdtsc
+	call dos_clock
 	subl (%esp), %eax
 	sbbl 4(%esp), %edx
 	addl $8, %esp
@@ -370,7 +369,7 @@ snd_restart:
 	movl snd_pmod, %eax
 	movl %eax, snd_P
 	movl %eax, snd_W
-2:	rdtsc
+2:	call dos_clock
 	movl %eax, snd_tsc
 	movl %edx, snd_tsc+4
 	movl %eax, snd_hdr+SH_T0
@@ -395,7 +394,7 @@ snd_restart:
 snd_tick:
 	cmpl $0, snd_run
 	je 9f
-	rdtsc
+	call dos_clock
 	subl snd_tnext, %eax
 	js 9f
 	call snd_poll			# (which sets the next one)
@@ -416,7 +415,7 @@ snd_poll:
 	subl snd_pmod, %ebx
 	andl $RMASK, %ebx		# delta (mod RING)
 	movl %eax, snd_pmod
-	rdtsc
+	call dos_clock
 	movl %eax, %ecx
 	movl %edx, %esi
 	subl snd_tsc, %eax
@@ -575,9 +574,9 @@ udelay:
 	movl $1000000, %ecx
 	divl %ecx
 	movl %eax, %ebx
-	rdtsc
+	call dos_clock
 	movl %eax, %esi
-1:	rdtsc
+1:	call dos_clock
 	subl %esi, %eax
 	cmpl %ebx, %eax
 	jb 1b
