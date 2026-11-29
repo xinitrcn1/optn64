@@ -196,17 +196,109 @@ hle_sigs:
 	.long 0xac800000, 0xac880000, 0xac800000, 0xac800000, 0xac800000
 	.long 0xac800000, 0xac880000, 0xac800000, 0xac800000, 0xac800000
 	.long 0xac800000, 0x03e00008, 0xac880000
+	# libultra sinf / cosf, whole (their double tables are the SDK's in
+	# every game of the corpus: sc_p1.. below)
+	.long 0x80000011	# sinf (OoT / Smash SDK), masked
+	.long 112	# words
+	.long 0xe7ac0000, 0x8fa20000, 0xc7a40000, 0x00021d83, 0x306e01ff
+	.long 0x29c100ff, 0x10200019, 0x01c01825, 0x29c100e6, 0x14200014
+	.long 0x460020a1, 0x46221302, 0x3c030000, 0x24630000, 0xd4660000
+	.long 0xd46a0000, 0xd4640000, 0x462c3202, 0x462a4400, 0xd46a0000
+	.long 0x462c8482, 0x46249180, 0x462c3202, 0x46285380, 0x462c1402
+	.long 0x00000000, 0x462e8482, 0x46229100, 0x03e00008, 0x46202020
+	.long 0x03e00008, 0xc7a00000, 0x28610136, 0x10200044, 0xc7a40000
+	.long 0xc7a60000, 0x3c010000, 0xd42a0000, 0x460030a1, 0x44804800
+	.long 0x462a1002, 0x44804000, 0x3c010000, 0x4620403e, 0x00000000
+	.long 0x4502000b, 0x44813800, 0x3c010000, 0x44818800, 0x44808000
+	.long 0x00000000, 0x46300480, 0x4620910d, 0x44022000, 0x10000009
+	.long 0x44828000, 0x44813800, 0x44803000, 0x00000000, 0x46260281
+	.long 0x4620520d, 0x44024000, 0x00000000, 0x44828000, 0x3c010000
+	.long 0xd4320000, 0x46808021, 0x3c010000, 0xd4260000, 0x3c030000
+	.long 0x24630000, 0x46320102, 0xd4680000, 0xd4720000, 0x30590001
+	.long 0x46260282, 0x46241081, 0x462a1081, 0xd46a0000, 0x46221302
+	.long 0x00000000, 0x462c4402, 0x46328100, 0xd4720000, 0x462c2182
+	.long 0x462a3200, 0x462c4402, 0x17200007, 0x46309380, 0x462c1102
+	.long 0x00000000, 0x462e2182, 0x46223280, 0x03e00008, 0x46205020
+	.long 0x462c1202, 0x00000000, 0x462e4482, 0x46229400, 0x46208020
+	.long 0x03e00008, 0x46000007, 0x46042032, 0x3c010000, 0x45010004
+	.long 0x00000000, 0x3c010000, 0x03e00008, 0xc4200000, 0xc4200000
+	.long 0x03e00008, 0x00000000
+	.long 0x80000012	# cosf (OoT / Smash SDK), masked
+	.long 90	# words
+	.long 0xe7ac0000, 0x8fa20000, 0xc7a60000, 0xc7aa0000, 0x00027583
+	.long 0x31cf01ff, 0x29e10136, 0x50200049, 0x460a5032, 0x44802000
+	.long 0x3c010000, 0x44819800, 0x4606203c, 0xc7a00000, 0x3c010000
+	.long 0x45020004, 0x46000007, 0x10000002, 0x46003006, 0x46000007
+	.long 0xd4280000, 0x46000321, 0x44809000, 0x46286282, 0x44802800
+	.long 0x44802000, 0x46325380, 0x462e203e, 0x00000000, 0x45020007
+	.long 0x46327281, 0x46327180, 0x4620320d, 0x44024000, 0x10000006
+	.long 0x44823000, 0x46327281, 0x4620510d, 0x44022000, 0x00000000
+	.long 0x44823000, 0x3c010000, 0xd42a0000, 0x46803221, 0x3c010000
+	.long 0xd4260000, 0x3c030000, 0x24630000, 0x46324001, 0x30480001
+	.long 0x462a0102, 0xd46a0000, 0x46260202, 0xd4660000, 0x46246081
+	.long 0x46281081, 0x46221382, 0x00000000, 0x462e5102, 0x46262200
+	.long 0xd4640000, 0x462e4282, 0x46245180, 0xd46a0000, 0x462e3202
+	.long 0x15000007, 0x46285400, 0x462e1102, 0x00000000, 0x46302182
+	.long 0x46223280, 0x03e00008, 0x46205020, 0x462e1202, 0x00000000
+	.long 0x46304102, 0x46222180, 0x46203020, 0x03e00008, 0x46000007
+	.long 0x460a5032, 0x3c010000, 0x45010004, 0x00000000, 0x3c010000
+	.long 0x03e00008, 0xc4200000, 0xc4200000, 0x03e00008, 0x00000000
+	.long 0x80000013	# sinf (MP3 SDK), masked
+	.long 104	# words
+	.long 0xe7ac0000, 0x8fa20000, 0x00021d83, 0x306301ff, 0x286200ff
+	.long 0x1040001b, 0x286200e6, 0x14400017, 0x460061a1, 0x00000000
+	.long 0x46263102, 0x3c010000, 0xd4200000, 0x46240002, 0x3c010000
+	.long 0xd4220000, 0x46220000, 0x46240002, 0x3c010000, 0xd4220000
+	.long 0x46220000, 0x46240002, 0x00000000, 0x46243082, 0x3c010000
+	.long 0xd4240000, 0x46240000, 0x46201082, 0x46223000, 0x08000000
+	.long 0x46200020, 0x08000000, 0x46006006, 0x28620136, 0x1040003a
+	.long 0x00000000, 0x3c010000, 0xd4200000, 0x460061a1, 0x46203102
+	.long 0x44800000, 0x44800800, 0x00000000, 0x4624003e, 0x00000000
+	.long 0x45000005, 0x00000000, 0x3c010000, 0xd4200000, 0x08000000
+	.long 0x46202000, 0x3c010000, 0xd4200000, 0x46202001, 0x4620008d
+	.long 0x44031000, 0x3c010000, 0xd4220000, 0x44832000, 0x00000000
+	.long 0x46802121, 0x46222082, 0x3c010000, 0xd4200000, 0x46202002
+	.long 0x46223181, 0x46203181, 0x46263102, 0x3c010000, 0xd4200000
+	.long 0x46240002, 0x3c010000, 0xd4220000, 0x46220000, 0x46240002
+	.long 0x3c010000, 0xd4220000, 0x46220000, 0x46240002, 0x00000000
+	.long 0x46243082, 0x3c010000, 0xd4240000, 0x46240000, 0x46201082
+	.long 0x30620001, 0x14400003, 0x46223000, 0x08000000, 0x46200020
+	.long 0x46200020, 0x08000000, 0x46000007, 0x460c6032, 0x00000000
+	.long 0x45000004, 0x00000000, 0x3c010000, 0x08000000, 0xc4200000
+	.long 0x3c010000, 0xc4200000, 0x03e00008, 0x00000000
+	.long 0x80000014	# cosf (MP3 SDK), masked
+	.long 84	# words
+	.long 0xe7ac0000, 0x8fa20000, 0x00021583, 0x304201ff, 0x28420136
+	.long 0x10400043, 0x00000000, 0x44800000, 0x00000000, 0x460c003c
+	.long 0x00000000, 0x00000000, 0x45010002, 0x46006106, 0x46006107
+	.long 0x3c010000, 0xd4200000, 0x460021a1, 0x46203002, 0x3c010000
+	.long 0xd4220000, 0x46220100, 0x44800000, 0x44800800, 0x00000000
+	.long 0x4624003e, 0x00000000, 0x00000000, 0x45020002, 0x46222001
+	.long 0x46222000, 0x4620008d, 0x44031000, 0x3c010000, 0xd4200000
+	.long 0x44832000, 0x00000000, 0x46802121, 0x46202101, 0x3c010000
+	.long 0xd4220000, 0x46222082, 0x3c010000, 0xd4200000, 0x46202002
+	.long 0x46223181, 0x46203181, 0x46263102, 0x3c010000, 0xd4200000
+	.long 0x46240002, 0x3c010000, 0xd4220000, 0x46220000, 0x46240002
+	.long 0x3c010000, 0xd4220000, 0x46220000, 0x46240002, 0x00000000
+	.long 0x46243102, 0x3c010000, 0xd4220000, 0x46220000, 0x46202102
+	.long 0x30620001, 0x14400003, 0x46243000, 0x08000000, 0x46200020
+	.long 0x46200020, 0x08000000, 0x46000007, 0x460c6032, 0x00000000
+	.long 0x45000004, 0x00000000, 0x3c010000, 0x08000000, 0xc4200000
+	.long 0x3c010000, 0xc4200000, 0x03e00008, 0x00000000
 	.long 0
 	.globl hle_fn
 hle_fn:	.long 0, 0, hle_bzero, hle_bcopy, os_dispatch, os_yield, hle_yay0, os_exc	# by kind
 	.long hle_v2p, hle_sendmesg, hle_recvmesg, hle_mtxcatf, hle_mtxf2l
 	.long hle_setintmask, hle_rotatef, hle_normalize, hle_identf
+	.long hle_sinf_a, hle_cosf_a, hle_sinf_b, hle_cosf_b
 	.globl hle_cyc
 hle_cyc:	.long 8, 8, 8, 8, 100, 170, 8, 110	# cycles charged per kind
 	.long 14, 70, 70, 300, 180, 40, 260, 40, 20
+	.long 63, 67, 63, 71			# (sinf / cosf adjust per path)
 	.globl hle_host
 hle_host:	.long 0, 0, 40, 60, 500, 700, 40, 450	# host instructions a call costs
 	.long 12, 50, 50, 220, 140, 60, 120, 40, 20
+	.long 50, 50, 50, 50
 	.globl hle_epc_kinds
 hle_epc_kinds:	.long (1 << 9) | (1 << 10) | (1 << 13)	# store hle_epc, may return 2
 					# (estimates; for the profile ratio)
@@ -2106,3 +2198,189 @@ hle_identf:
 8:	xorl %eax, %eax
 	popl %edi
 	ret
+
+# ------------------------------------------------------------------ sinf / cosf
+# libultra's sinf / cosf (gu/sinf.c, cosf.c) step for step in double
+# precision: the x87 at 53 bits (fpu_cw, FCR31's rounding) rounds every
+# + - * as the guest's add.d / sub.d / mul.d (all values normal here),
+# trunc.w.d is fistp at fpu_cw_trunc, the result is stored as a single
+# (cvt.s.d) and negated as a bit (neg.s), so the result is the guest's
+# bit for bit.  Path lengths (tools/pathlen.py) are charged exactly: the
+# kind's hle_cyc plus the difference.  Status.CU1 clear, |x| >= 2^28 or
+# NaN: declined (the guest raises / returns its NaN or zero).
+	.section .rodata
+	.balign 8
+sc_p1:	.long 0xbc83656d, 0xbfc55554
+sc_p2:	.long 0x3804c2a0, 0x3f8110ed
+sc_p3:	.long 0xeea56814, 0xbf29f6ff
+sc_p4:	.long 0x0e314bfe, 0x3ec5dbdf
+sc_rpi:	.long 0x6dc9c883, 0x3fd45f30
+sc_pihi:	.long 0x50000000, 0x400921fb
+sc_pilo:	.long 0x611a6263, 0x3e6110b4
+sc_half:	.double 0.5
+	# per build: tiny path, polynomial path, reduction path; x < 0 (sinf)
+	# or !(0 < x) (cosf); dn < 0; n odd -- added to the reduction path
+sc_cyc_a:	.long 13, 30, 63, -2, 0, 1	# sinf, OoT / Smash
+sc_ccyc_a:	.long 0, 0, 67, -2, -1, 1	# cosf
+sc_cyc_b:	.long 13, 33, 63, 0, -1, 1	# sinf, MP3
+sc_ccyc_b:	.long 0, 0, 71, 1, -1, 1	# cosf
+	.bss
+	.balign 4
+sc_n:	.space 4
+	.text
+
+hle_sinf_a:
+	movl $sc_cyc_a, %ecx
+	jmp sc_sin
+hle_sinf_b:
+	movl $sc_cyc_b, %ecx
+	jmp sc_sin
+hle_cosf_a:
+	movl $sc_ccyc_a, %ecx
+	jmp sc_cos
+hle_cosf_b:
+	movl $sc_ccyc_b, %ecx
+	jmp sc_cos
+
+# sc_entry(ecx=table) -> CF clear: eax = x's bits, edx = xpt, the swc1 f12,
+# 0(sp) done; ebx = table
+sc_entry:
+	testl $0x20000000, cop0+12*4	# CU1: else the guest's exception
+	jz 9f
+	movl fpr+12*8, %eax
+	movl %eax, %edx
+	sarl $22, %edx
+	andl $0x1FF, %edx
+	cmpl $310, %edx			# |x| >= 2^28, Inf, NaN
+	jae 9f
+	pushl %eax
+	pushl %edx
+	pushl %ecx
+	movl gpr+29*8, %eax		# swc1 f12, 0(sp)
+	movl $4, %ecx
+	call rd_range
+	popl %ebx
+	popl %edx
+	jc 8f
+	popl %ecx
+	movl %ecx, rdram(%eax)
+	movl %ecx, %eax
+	clc
+	ret
+8:	addl $4, %esp
+9:	stc
+	ret
+
+# sc_poly -- st0 = dx -> st0 = dx + (dx * xsq) * (((P4 xsq + P3) xsq +
+# P2) xsq + P1), each step rounded as the guest's
+sc_poly:
+	fld %st(0)
+	fmul %st(1), %st		# xsq
+	fldl sc_p4
+	fmul %st(1), %st
+	faddl sc_p3
+	fmul %st(1), %st
+	faddl sc_p2
+	fmul %st(1), %st
+	faddl sc_p1			# poly, xsq, dx
+	fxch %st(1)
+	fmul %st(2), %st		# dx * xsq, poly, dx
+	fmulp %st, %st(1)		# (dx * xsq) * poly, dx
+	faddp %st, %st(1)
+	ret
+
+# sc_reduce(st0 = dn, eax = x's bits) -- n = (int)(dn +- 0.5) by the sign
+# of x (dn has it; the guests test dx or dn) into sc_n; edx += dn < 0
+# adjustment; st0 = (double)n
+sc_round:
+	testl %eax, %eax
+	js 1f
+	faddl sc_half
+	jmp 2f
+1:	fsubl sc_half
+	addl 16(%ebx), %edx
+2:	fldcw fpu_cw_trunc
+	fistpl sc_n
+	fldcw fpu_cw
+	fildl sc_n
+	ret
+
+# sc_store -- f0 = (float) st0, negated (bit) if sc_n is odd (edx += its
+# cycles); charge edx - hle_cyc
+sc_store:
+	fstps fpr
+	testl $1, sc_n
+	jz 1f
+	xorl $0x80000000, fpr
+	addl 20(%ebx), %edx
+1:	subl 8(%ebx), %edx
+	subl %edx, cyc_left
+	movl $1, %eax
+	popl %ebx
+	ret
+
+sc_sin:
+	pushl %ebx
+	call sc_entry
+	jc 9f
+	cmpl $255, %edx
+	jae 3f
+	cmpl $230, %edx
+	jae 2f
+	movl %eax, fpr			# |x| < 2^-12: x
+	movl (%ebx), %edx
+	movl $0, sc_n
+	jmp 5f
+2:	flds fpr+12*8			# |x| < 1.5
+	call sc_poly
+	movl 4(%ebx), %edx
+	movl $0, sc_n
+	jmp sc_store
+3:	flds fpr+12*8			# dx
+	fld %st(0)
+	fmull sc_rpi			# dn = dx / pi
+	movl 8(%ebx), %edx
+	testl %eax, %eax
+	jns 4f
+	addl 12(%ebx), %edx
+4:	call sc_round			# (double) n, dx
+	fld %st(0)
+	fmull sc_pihi
+	fsubrp %st, %st(2)		# dx - dn pihi (AT&T: st(2) = st0 - st(2)... see sc_sub)
+	fmull sc_pilo
+	fsubrp %st, %st(1)
+	call sc_poly
+	jmp sc_store
+5:	subl 8(%ebx), %edx		# (tiny path: no store from st0)
+	subl %edx, cyc_left
+	movl $1, %eax
+	popl %ebx
+	ret
+9:	xorl %eax, %eax
+	popl %ebx
+	ret
+
+sc_cos:
+	pushl %ebx
+	call sc_entry
+	jc 9b
+	flds fpr+12*8			# dx = |x| (as the guest: 0 < x ? x : -x)
+	movl 8(%ebx), %edx
+	testl %eax, %eax
+	js 1f
+	jnz 2f
+1:	fchs
+	addl 12(%ebx), %edx
+2:	fld %st(0)
+	fmull sc_rpi
+	faddl sc_half			# dn = dx / pi + 0.5 (>= 0.5)
+	xorl %eax, %eax			# (rounds up)
+	call sc_round
+	fsubl sc_half			# dn = n - 0.5
+	fld %st(0)
+	fmull sc_pihi
+	fsubrp %st, %st(2)
+	fmull sc_pilo
+	fsubrp %st, %st(1)
+	call sc_poly
+	jmp sc_store
