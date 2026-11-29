@@ -86,6 +86,9 @@ mem_c:		.space 4
 # field, never per pixel.
 	.data
 	.balign 4
+	.globl ras_nearest
+ras_nearest:	.long 0			# filtered tiles sampled nearest (DOS: slow
+					# machines; an approximation)
 	.globl rk_tri, rk_texrect, rk_fillrect, rk_tload, rk_present
 rk_tri:		.long raster_tri	# (eax, edx, ecx = RV_* vertices)
 rk_texrect:	.long raster_texrect	# ([esp+4] uly ulx lry lrx (10.2) tile flip)
@@ -624,7 +627,10 @@ wrap:
 	.set TP_C11V,	104	# c11 decoded
 	.set TP_RAW,	108	# RGBA5551 source (RGBA16 / CI + RGBA16 TLUT):
 				# the 16-bit texel itself (copy mode), else 0
-	.set TP_SZ,	112
+	.set TP_BIL,	112	# the 3-point filter (pp_filt, not ras_nearest)
+	.set TP_RND,	116	# nearest for a filtered tile: 0x8000 (round to
+				# the texel whose centre is nearest), else 0
+	.set TP_SZ,	120
 
 	.bss
 	.balign 4
@@ -756,6 +762,17 @@ tp_prep:
 	movl %eax, TP_DEC(%edi)
 	movl tp_raw_tab(,%ecx,4), %eax
 	movl %eax, TP_RAW(%edi)
+	xorl %eax, %eax			# sampler: the filter, or nearest
+	xorl %edx, %edx
+	cmpl $0, pp_filt
+	je 5f
+	cmpl $0, ras_nearest
+	jne 6f
+	incl %eax
+	jmp 5f
+6:	movl $0x8000, %edx
+5:	movl %eax, TP_BIL(%edi)
+	movl %edx, TP_RND(%edi)
 	popl %esi
 	popl %ebx
 	ret
@@ -909,8 +926,11 @@ ts_run:
 .Lts_shb:
 	subl TP_ULS(%esi), %eax
 	subl TP_ULT(%esi), %edx
-	cmpl $0, pp_filt
+	cmpl $0, TP_BIL(%esi)
 	jne .Lts_bil
+	addl TP_RND(%esi), %eax
+	addl TP_RND(%esi), %edx
+.Lts_int:
 	sarl $16, %eax
 	sarl $16, %edx
 .Lts_pt:
@@ -937,7 +957,11 @@ ts_run:
 # N64 3-point filter: the triangle of texels nearer the sample point.
 # The four coordinates are wrapped once (each wraps on its own).
 .Lts_bil:
-	pushl %ebx
+	testl $0xF800, %eax		# on a texel (no fraction either way): the
+	jnz 1f				# filter gives that texel exactly
+	testl $0xF800, %edx
+	jz .Lts_int
+1:	pushl %ebx
 	pushl %edi
 	pushl %ebp
 	movl %eax, %ebx
@@ -1660,7 +1684,13 @@ bx_build:
 	movl %eax, BX_B(%edi)
 	movl $bx_inv, BX_CODE(%edi)
 	testl %eax, %eax
-	jz 1f
+	jnz 2f
+	movl BX_P(%edi), %eax		# B = 1 - A, P = M: M (with the input
+	cmpl BX_M(%edi), %eax		# alpha), exactly as bx_inv gives it
+	jne 1f
+	movl $bx_m, BX_CODE(%edi)
+	jmp 1f
+2:
 	movl $bx_p, BX_CODE(%edi)	# B = 0: d = a, P (whole when a = 0)
 	cmpl $3, %eax
 	je 1f
@@ -2095,20 +2125,38 @@ raster_fillrect:
 	movl pix_addr, %edx
 	cmpl $3, cimg_size
 	je 6f
-4:	movl %edx, %eax
-	xorl $2, %eax
-	andl $RDRAM_MASK, %eax
-	movl %ebx, %ecx			# hi ^ ((hi ^ lo) & -(x & 1))
-	andl $1, %ecx
-	negl %ecx
-	andl fr_x, %ecx
-	xorl %edi, %ecx
-	movw %cx, rdram(%eax)
-	addl $2, %edx
-	incl %ebx
+	testl $2, %edx			# 16 bpp: a pixel to a word boundary,
+	jz 5f				# then whole words, then the last pixel
+	call fr_pix
 	cmpl rc_x1, %ebx
-	jl 4b
-	jmp 8f
+	jge 8f
+5:	movl rc_x1, %ecx		# words: two pixels each
+	subl %ebx, %ecx
+	shrl $1, %ecx
+	jz 4f
+	movl %edx, %eax
+	andl $RDRAM_MASK, %eax
+	leal (%eax,%ecx,4), %eax
+	cmpl $RDRAM_MASK + 1, %eax	# (not across the end of RDRAM)
+	ja 4f
+	pushl %edi
+	leal (%ebx,%ecx,2), %eax
+	pushl %eax
+	movl %edx, %edi
+	andl $RDRAM_MASK, %edi
+	addl $rdram, %edi
+	leal (%edx,%ecx,4), %edx
+	movl %esi, %eax			# even x: the high half first
+	testl $1, %ebx
+	jz 7f
+	roll $16, %eax
+7:	rep stosl
+	popl %ebx
+	popl %edi
+4:	cmpl rc_x1, %ebx
+	jge 8f
+	call fr_pix
+	jmp 4b
 6:	movl %edx, %eax
 	andl $RDRAM_MASK & ~3, %eax
 	movl %esi, rdram(%eax)
@@ -2122,6 +2170,20 @@ raster_fillrect:
 	popl %edi
 	popl %esi
 	popl %ebx
+	ret
+# fr_pix -- one 16-bit fill pixel at edx (guest), x = ebx; both advance
+fr_pix:
+	movl %edx, %eax
+	xorl $2, %eax
+	andl $RDRAM_MASK, %eax
+	movl %ebx, %ecx			# hi ^ ((hi ^ lo) & -(x & 1))
+	andl $1, %ecx
+	negl %ecx
+	andl fr_x, %ecx
+	xorl %edi, %ecx
+	movw %cx, rdram(%eax)
+	addl $2, %edx
+	incl %ebx
 	ret
 .Lfr_shaded:				# 1/2-cycle fill: full pipeline, no shade
 	movl $0, px+S_SHADE*4
@@ -2442,6 +2504,7 @@ raster_texrect:
 	xorl %eax, %eax
 1:	movl %eax, tr_sx
 	movl %edx, tr_tx
+	call tf_check
 	cmpl $2, pp_cycle
 	jne .Ltr_row
 	movl pp_t0, %ecx		# copy mode: TEXEL0's tile, no combiner
@@ -2471,6 +2534,8 @@ raster_texrect:
 	movl %edx, pix_t
 	cmpl $2, pp_cycle
 	je .Ltr_copy
+	cmpl $0, tf_on
+	jne .Ltr_fast
 .Ltr_pix:
 	call pp_pixel
 	PIX_NEXT
@@ -2533,12 +2598,134 @@ raster_texrect:
 	decl %edi
 	jnz .Ltr_raw
 	jmp .Ltr_next
+# The fast row (tf_check): TEXEL0 straight through, t fixed along the row
+.Ltr_fast:
+	pushl %ebp
+	movl $tp0, %esi
+	movl pix_t, %edx
+	subl TP_ULT(%esi), %edx
+	addl TP_RND(%esi), %edx
+	sarl $16, %edx
+	TPWRAP %edx, TP_TLO, TP_THI, TP_TMIR, TP_TAND
+	TPODD %edx, %ecx
+	movl %ecx, tf_xs
+	TPROW %edx
+	movl %edx, tf_row
+	movl pix_s, %ebx
+	subl TP_ULS(%esi), %ebx
+	addl TP_RND(%esi), %ebx
+	movl pix_addr, %ebp
+1:	movl %ebx, %eax
+	sarl $16, %eax
+	TPWRAP %eax, TP_SLO, TP_SHI, TP_SMIR, TP_SAND
+	xorl tf_xs, %eax
+	movl tf_row, %ecx
+	call *TP_DEC(%esi)
+	movl %eax, tf_last
+	movl %eax, %edx
+	shrl $24, %edx
+	cmpl tf_thr, %edx		# alpha compare (0: none)
+	jb 6f
+	.ifdef DEBUG
+	incl st_px
+	.endif
+	andl $0x00F8F8F8, %eax		# RGBA5551 as fb_write16
+	movl %eax, %edx
+	shll $8, %edx
+	andl $0xF800, %edx
+	movl %eax, %ecx
+	shrl $5, %ecx
+	andl $0x07C0, %ecx
+	orl %ecx, %edx
+	shrl $18, %eax
+	orl %eax, %edx
+	orl $1, %edx
+	movl %ebp, %eax
+	xorl $2, %eax
+	andl $RDRAM_MASK, %eax
+	movw %dx, rdram(%eax)
+6:	addl $2, %ebp
+	addl tr_sx, %ebx
+	decl %edi
+	jnz 1b
+	movl tf_last, %eax		# what the slow path leaves behind
+	movl %eax, px+S_T0*4
+	movl %eax, px+S_COMB*4
+	popl %ebp
+	jmp .Ltr_next
 .Ltr_done:
 	popl %ebp
 	popl %edi
 	popl %esi
 	popl %ebx
 	ret
+
+# tf_check -- tf_on = 1 when a texture rectangle's pixels are TEXEL0
+# written as it is: 1 cycle, no depth, the combiner TEXEL0 whole, at most
+# an alpha compare (no coverage from alpha), a blender that gives its input
+# back, a 16-bit image, no flip, no tile shift, and point sampling (or the
+# filter on whole texels only, which gives those texels).  Exact: the
+# pixels, and the state the slow path leaves (COMB, TEXEL0).
+	.bss
+	.balign 4
+tf_on:		.space 4
+tf_thr:		.space 4		# alpha below this: not written
+tf_xs:		.space 4
+tf_row:		.space 4
+tf_last:	.space 4
+	.text
+tf_check:
+	movl $0, tf_on
+	cmpl $0, pp_cycle
+	jne 9f
+	movl pp_zcmp, %eax
+	orl pp_zupd, %eax
+	orl pp_smp1, %eax
+	orl tr_flip, %eax
+	jnz 9f
+	cmpl $0, pp_smp0
+	je 9f
+	cmpl $fb_write16, pp_fbw
+	jne 9f
+	cmpl $cx_copy4, pp_cx+CX_KR
+	jne 9f
+	cmpl $px+S_T0*4, pp_cx+CX_P+12
+	jne 9f
+	cmpl $0, pp_cvgsel		# coverage from alpha without FORCE_BL
+	je 1f
+	cmpl $0, pp_force
+	je 9f
+1:	cmpl $0, pp_nbl
+	je 2f
+	cmpl $1, pp_nbl
+	jne 9f
+	cmpl $bl_in, pp_bx+BX_M		# bx_m with M = the input: the input
+	jne 9f
+	cmpl $bx_m, pp_bx+BX_CODE
+	jne 9f
+2:	movl $tp0, %ecx
+	cmpl $0, TP_SH(%ecx)
+	jne 9f
+	cmpl $0, TP_BIL(%ecx)
+	je 3f
+	movl tr_s, %eax			# the filter: whole texels only
+	subl TP_ULS(%ecx), %eax
+	movl tr_t, %edx
+	subl TP_ULT(%ecx), %edx
+	orl %edx, %eax
+	orl tr_ds, %eax
+	orl tr_dt, %eax
+	testl $0xF800, %eax
+	jnz 9f
+3:	xorl %eax, %eax			# alpha compare: alpha >= max(blend, 1)
+	cmpl $0, pp_acmp
+	je 4f
+	movzbl blend_c+3, %eax
+	cmpl $1, %eax
+	adcl $0, %eax
+4:	movl %eax, tf_thr
+	movl $1, tf_on
+9:	ret
 
 # ------------------------------------------------------------------ triangles
 

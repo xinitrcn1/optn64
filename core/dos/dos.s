@@ -90,11 +90,37 @@ dos_early:
 dos_init:
 	call clock_init
 	call snd_init
+	call quality_init
 	call voodoo_init
 	testl %eax, %eax
 	jnz 1f
 	call vesa_init
 1:	ret
+
+# quality_init -- shortcuts for small / slow machines (4 MiB of RDRAM, or
+# no TSC: a 486): the CPU raster kernel samples filtered tiles nearest
+# (ras_nearest).  O64NEAR=0 / 1 in the DOS environment overrides.
+	.section .rodata
+s_o64near:	.asciz "O64NEAR="
+	.text
+quality_init:
+	xorl %eax, %eax
+	cmpl $0x00400000, rdram_eff
+	jbe 1f
+	cmpl $0, cpu_tsc
+	jne 2f
+1:	incl %eax
+2:	movl %eax, ras_nearest
+	movl $s_o64near, %eax
+	call env_get
+	testl %eax, %eax
+	jz 3f
+	movzbl (%eax), %eax
+	subl $'0', %eax
+	cmpl $1, %eax
+	ja 3f
+	movl %eax, ras_nearest
+3:	ret
 
 # clock_init -- dos_clock's source: the TSC if the CPU has one (cpu_tsc),
 # else the loader's IRQ0 tick count plus PIT channel 0 (1193182 Hz)
