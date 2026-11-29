@@ -78,6 +78,26 @@ read-modify-write `addl`, `lw rt,off($sp)` is `movl off(%esp)` plus the
 store to `rt`, moves and `li` are one or two moves. `select_tpl` picks the
 first matching alternate, then the variant for the instruction's binding.
 
+## Fused sequences
+
+Before decoding an instruction the unit compiler tries `try_fuse`
+(`core/unit.s`), which maps common multi-instruction patterns onto single
+x86 instructions:
+
+| MIPS | x86 |
+|---|---|
+| `addiu $sp,$sp,-N` + run of `sw rX,off($sp)` (contiguous slots) | `subl` / `pushl gpr[x]` per register (memory to memory; `$fp` pushes `%ebp`, `$zero` pushes `$0`) / `subl` |
+| run of `lw rX,off($sp)` + `addiu $sp,$sp,N` (directly, or in the delay slot of `jr $ra`) | `addl` / `popl gpr[x]` per register / `addl`; the `jr` then has its delay slot done |
+| `lui r,hi` + `addiu`/`ori r,r,lo` | `movl $imm32, gpr[r]` |
+| `lui r,hi` + `lw/lh/lhu/lb/lbu rt,lo(r)` at a constant KSEG0 RDRAM address | one absolute host load (identity-mapped) |
+| `lui r,hi` + `sw/sh/sb rt,lo(r)` likewise | one absolute store guarded by one constant page-table test (code-write tracking) |
+
+The loads of an epilogue only read the frame and write distinct
+registers, so popping them in slot order is equivalent. A fused group never
+crosses a block leader and is charged its full instruction count. In 3000
+frames Paper Mario fuses ~540 prologues, ~650 epilogues (2300 pops), ~2600
+constant loads and ~1900 absolute accesses; Mario Party 3 similar.
+
 ## Function units
 
 `cpu_run` is the dispatcher. On a miss at a KSEG0 RDRAM address it calls

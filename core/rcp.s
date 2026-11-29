@@ -1220,6 +1220,18 @@ stats_field:
 	DHEX st_inval
 	DMSG " slowsw "
 	DHEX st_slow
+	DMSG " fz "
+	DHEX fz_st_pro
+	DMSG "/"
+	DHEX fz_st_push
+	DMSG " "
+	DHEX fz_st_epi
+	DMSG "/"
+	DHEX fz_st_pop
+	DMSG " "
+	DHEX fz_st_li
+	DMSG " "
+	DHEX fz_st_abs
 	DMSG " si "
 	DHEX st_si
 	DMSG " joy "

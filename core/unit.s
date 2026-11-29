@@ -401,6 +401,15 @@ fz_reg:		.space 64*4		# registers
 fz_N:		.space 4		# frame size
 	.globl fuse_skip
 fuse_skip:	.space 4		# delay slot already emitted by a fused epilogue
+	.ifdef DEBUG
+	.globl fz_st_pro, fz_st_push, fz_st_epi, fz_st_pop, fz_st_li, fz_st_abs
+fz_st_pro:	.space 4		# fused prologues / their pushes
+fz_st_push:	.space 4
+fz_st_epi:	.space 4		# fused epilogues / their pops
+fz_st_pop:	.space 4
+fz_st_li:	.space 4		# lui+addiu/ori
+fz_st_abs:	.space 4		# lui+absolute load/store
+	.endif
 	.text
 
 	.macro INSN_AT reg, k		# instruction word at esi + 4k
@@ -513,6 +522,10 @@ try_fuse:
 	movl $tpl_F_SUBSP, %eax
 	call emit_tpl
 6:	movl fz_n, %eax
+	.ifdef DEBUG
+	incl fz_st_pro
+	addl %eax, fz_st_push
+	.endif
 	incl %eax			# + the addiu
 	addl %eax, c_n
 	jmp .Lfz_out
@@ -610,6 +623,10 @@ try_fuse:
 	movl $tpl_F_ADDSP, %eax
 	call emit_tpl
 7:	movl fz_n, %eax
+	.ifdef DEBUG
+	incl fz_st_epi
+	addl %eax, fz_st_pop
+	.endif
 	addl %eax, c_n
 	testl %ebp, %ebp
 	jnz 8f
@@ -662,6 +679,9 @@ try_fuse:
 	movl %eax, fv+K_ARG1*4
 	movl $tpl_F_LIM, %eax
 	call emit_tpl
+	.ifdef DEBUG
+	incl fz_st_li
+	.endif
 	addl $2, c_n
 	movl $2, %eax
 	jmp .Lfz_out
@@ -728,7 +748,10 @@ try_fuse:
 	movl %eax, fv+K_ARG1*4
 	movl %ecx, %eax
 	call emit_tpl
-2:	addl $2, c_n
+2:	.ifdef DEBUG
+	incl fz_st_abs
+	.endif
+	addl $2, c_n
 	movl $2, %eax
 	jmp .Lfz_out
 .Lfz_sw:
@@ -763,6 +786,9 @@ try_fuse:
 	movl %eax, fv+K_EPC*4
 	movl %ecx, %eax
 	call emit_tpl
+	.ifdef DEBUG
+	incl fz_st_abs
+	.endif
 	addl $2, c_n
 	movl $2, %eax
 	jmp .Lfz_out
