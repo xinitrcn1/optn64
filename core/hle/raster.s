@@ -50,6 +50,12 @@ pp_bl:		.space 8*4		# P A M B for cycle 0, then cycle 1
 pp_memrd:	.space 4
 pp_cvgmix:	.space 4		# this pixel blends by its alpha coverage
 pp_shd:		.space 4		# shade read per pixel
+pp_zsrc:	.space 4		# &pix_z or &prim_z
+pp_zbias:	.space 4		# 0 or DECAL_BIAS
+pp_astg:	.space 4		# alpha compare or alpha coverage stage
+pp_nbl:		.space 4		# blends: 0, 1 (pp_bx) or 2 (and cycle 1's)
+pp_fbr:		.space 4		# fb_read16 / 32
+pp_fbw:		.space 4		# fb_write16 / 32
 	.globl pp_tile
 pp_tile:	.space 4		# tile number for TEXEL0
 pp_t0:		.space 4		# tile pointers
@@ -336,6 +342,31 @@ pp_setup:
 	jmp 5f
 4:	movl $1, %edx
 5:	movl %edx, pp_shd
+	movl $pix_z, pp_zsrc		# per-pixel forms of the flags
+	cmpl $0, pp_zprim
+	je 1f
+	movl $prim_z, pp_zsrc
+1:	movl $0, pp_zbias
+	cmpl $0, pp_zdecal
+	je 1f
+	movl $DECAL_BIAS, pp_zbias
+1:	movl pp_cvgsel, %eax		# coverage without FORCE_BL, or compare
+	cmpl $0, pp_force
+	je 1f
+	xorl %eax, %eax
+1:	orl pp_acmp, %eax
+	movl %eax, pp_astg
+	movl pp_force, %eax		# 2-cycle: 1 + FORCE_BL, else FORCE_BL
+	addl pp_two, %eax
+	movl %eax, pp_nbl
+	movl $0, pp_cvgmix
+	movl $fb_read16, pp_fbr
+	movl $fb_write16, pp_fbw
+	cmpl $3, cimg_size
+	jne 1f
+	movl $fb_read32, pp_fbr
+	movl $fb_write32, pp_fbw
+1:
 
 	movl pp_tile, %eax		# tile pointers
 	shll $6, %eax
@@ -1533,49 +1564,50 @@ bl_recip:	.space 511*4
 
 # ------------------------------------------------------------------ framebuffer
 
-# fb_read() -> eax = colour at pix_addr (R,G,B,A)
-fb_read:
+# The colour image's pixel size picks these per pp_setup (rc_cimg dirties
+# it): pp_fbr / pp_fbw.
+
+# fb_read16 / fb_read32() -> eax = colour at pix_addr (R,G,B,A)
+fb_read16:
 	movl pix_addr, %eax
-	cmpl $3, cimg_size
-	je 1f
 	xorl $2, %eax
 	andl $RDRAM_MASK, %eax
 	movzwl rdram(%eax), %eax
 	movl rgba16_lut(,%eax,4), %eax
 	ret
-1:	andl $RDRAM_MASK & ~3, %eax
+fb_read32:
+	movl pix_addr, %eax
+	andl $RDRAM_MASK & ~3, %eax
 	movl rdram(%eax), %eax		# R<<24|G<<16|B<<8|A
 	bswapl %eax
 	ret
 
-# fb_write(eax=R,G,B,A)
-fb_write:
+# fb_write16 / fb_write32(eax=R,G,B,A)
+fb_write16:				# RGBA5551, coverage bit set
 	.ifdef DEBUG
 	incl st_px
 	.endif
-	cmpl $3, cimg_size
-	je 1f
-	movl %eax, %edx			# RGBA5551, coverage bit set
-	shrl $3, %edx
-	andl $31, %edx
-	shll $11, %edx
+	andl $0x00F8F8F8, %eax		# the top five bits of R, G, B
+	movl %eax, %edx
+	shll $8, %edx			# R: 7:3 -> 15:11
+	andl $0xF800, %edx
 	movl %eax, %ecx
-	shrl $11, %ecx
-	andl $31, %ecx
-	shll $6, %ecx
+	shrl $5, %ecx			# G: 15:11 -> 10:6
+	andl $0x07C0, %ecx
 	orl %ecx, %edx
-	movl %eax, %ecx
-	shrl $19, %ecx
-	andl $31, %ecx
-	addl %ecx, %ecx
-	orl %ecx, %edx
+	shrl $18, %eax			# B: 23:19 -> 5:1
+	orl %eax, %edx
 	orl $1, %edx
 	movl pix_addr, %eax
 	xorl $2, %eax
 	andl $RDRAM_MASK, %eax
 	movw %dx, rdram(%eax)
 	ret
-1:	bswapl %eax
+fb_write32:
+	.ifdef DEBUG
+	incl st_px
+	.endif
+	bswapl %eax
 	movl pix_addr, %edx
 	andl $RDRAM_MASK & ~3, %edx
 	movl %eax, rdram(%edx)
@@ -1592,16 +1624,12 @@ pp_pixel:
 	testl $GFXDBG_NOZ, gfx_dbg_flags
 	jnz 1f
 	.endif
-	movl pix_z, %eax
-	cmpl $0, pp_zprim
-	je 2f
-	movl prim_z, %eax
-2:	movl pix_zi, %ecx
+	movl pp_zsrc, %eax		# pixel's or primitive's depth
+	movl (%eax), %eax
+	movl pix_zi, %ecx
 	movzwl zbuf(,%ecx,2), %edx
-	cmpl $0, pp_zdecal
-	je 3f
-	addl $DECAL_BIAS, %edx
-3:	cmpl %edx, %eax
+	addl pp_zbias, %edx		# decal: DECAL_BIAS
+	cmpl %edx, %eax
 	ja .Lreject
 1:	pushl %esi
 	cmpl $0, pp_tex0
@@ -1624,7 +1652,47 @@ pp_pixel:
 	je 6f
 	movl $pp_cx+CX_SZ, %esi
 	call cc_run
-6:	movzbl px+S_COMB*4+3, %eax	# alpha compare / alpha as coverage
+6:	cmpl $0, pp_astg		# alpha compare / alpha as coverage
+	jne .Lpp_alpha
+8:	cmpl $0, pp_memrd
+	je 9f
+	call *pp_fbr
+	movl %eax, mem_c
+9:	movl px+S_COMB*4, %eax		# blender
+	.ifdef DEBUG
+	testl $GFXDBG_NOBLEND, gfx_dbg_flags
+	jnz 11f
+	.endif
+	cmpl $0, pp_nbl			# 2-cycle: first blend always (fog);
+	je 11f				# the last with FORCE_BL
+	movl $pp_bx, %esi
+	call blend
+	cmpl $2, pp_nbl
+	jne 11f
+	movl $pp_bx+BX_SZ, %esi
+	call blend
+11:	cmpl $0, pp_cvgmix
+	jne .Lpp_cvg
+13:	popl %esi
+	call *pp_fbw
+	cmpl $0, pp_zupd
+	je .Lreject
+	movl pp_zsrc, %eax
+	movl (%eax), %eax
+	movl pix_zi, %ecx
+	movw %ax, zbuf(,%ecx,2)
+.Lreject:
+	ret
+.Lreject_esi:
+	popl %esi
+	ret
+.Lpp_cvg:
+	movl $0, pp_cvgmix
+	movl $bx_cvg, %esi		# IN * a + MEM * (1 - a)
+	call blend
+	jmp 13b
+.Lpp_alpha:
+	movzbl px+S_COMB*4+3, %eax
 	cmpl $0, pp_acmp
 	je 7f
 	movzbl blend_c+3, %edx
@@ -1632,63 +1700,23 @@ pp_pixel:
 	jb .Lreject_esi
 	testl %eax, %eax
 	jz .Lreject_esi
-7:	movl $0, pp_cvgmix
+7:
 	.ifdef DEBUG
 	testl $GFXDBG_NOCVG, gfx_dbg_flags
-	jnz 8f
+	jnz 8b
 	.endif
 	cmpl $0, pp_cvgsel		# alpha-derived coverage without FORCE_BL:
-	je 8f				# no coverage -> nothing written, partial
+	je 8b				# no coverage -> nothing written, partial
 	cmpl $0, pp_force		# coverage -> edge blend with memory
-	jne 8f
+	jne 8b
 	cmpl $8, %eax
 	jb .Lreject_esi
 	cmpl $248, %eax
-	jae 8f
+	jae 8b
 	movl $1, pp_cvgmix
-	call fb_read
+	call *pp_fbr
 	movl %eax, mem_c
-8:	cmpl $0, pp_memrd
-	je 9f
-	call fb_read
-	movl %eax, mem_c
-9:	movl px+S_COMB*4, %eax		# blender
-	.ifdef DEBUG
-	testl $GFXDBG_NOBLEND, gfx_dbg_flags
-	jnz 11f
-	.endif
-	cmpl $0, pp_two
-	je 10f
-	movl $pp_bx, %esi		# 2-cycle: first blend always (fog)
-	call blend
-	cmpl $0, pp_force
-	je 11f
-	movl $pp_bx+BX_SZ, %esi
-	call blend
-	jmp 11f
-10:	cmpl $0, pp_force
-	je 11f
-	movl $pp_bx, %esi
-	call blend
-11:	cmpl $0, pp_cvgmix
-	je 13f
-	movl $bx_cvg, %esi		# IN * a + MEM * (1 - a)
-	call blend
-13:	popl %esi
-	call fb_write
-	cmpl $0, pp_zupd
-	je .Lreject
-	movl pix_z, %eax
-	cmpl $0, pp_zprim
-	je 12f
-	movl prim_z, %eax
-12:	movl pix_zi, %ecx
-	movw %ax, zbuf(,%ecx,2)
-.Lreject:
-	ret
-.Lreject_esi:
-	popl %esi
-	ret
+	jmp 8b
 
 # PIX_NEXT -- pix_addr / pix_zi to the next pixel on the row
 	.macro PIX_NEXT
@@ -2002,7 +2030,7 @@ raster_texrect:
 	je 5f
 	testl $0xFF000000, %eax
 	jz 6f
-5:	call fb_write
+5:	call *pp_fbw
 6:	PIX_NEXT
 	movl tr_sx, %eax
 	addl %eax, pix_s
