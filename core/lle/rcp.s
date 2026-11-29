@@ -901,57 +901,15 @@ dp_reg_w:
 	orl $0x04100000, %eax
 	jmp dp_w
 
-dp_r:
-	REGIX
+dp_r:	REGIX				# the DP command registers (dp.s)
 	cmpl $8, %eax
 	jae io_r_none
-	cmpl $3, %eax
-	je 1f
-	movl dp_regs(,%eax,4), %eax
-	ret
-1:	movl dp_regs+3*4, %eax		# STATUS: idle, buffers ready
-	andl $0x7, %eax
-	orl $0x80, %eax			# cbuf ready
-	ret
-
-dp_w:
-	REGIX
-	cmpl $0, %eax
-	je 1f
-	cmpl $1, %eax
-	je 2f
-	cmpl $3, %eax
-	je 3f
-	ret
-1:	movl %edx, dp_regs		# START (also CURRENT)
-	movl %edx, dp_regs+2*4
-	ret
-2:	movl %edx, dp_regs+4		# END: run the command list
-	call rdp_run_dp
-	movl dp_regs+4, %eax
-	movl %eax, dp_regs+2*4
-	ret
-3:	movl dp_regs+3*4, %eax		# STATUS: clear/set xbus, freeze, flush
-	testl $1, %edx
-	jz 4f
-	andl $~1, %eax
-4:	testl $2, %edx
-	jz 5f
-	orl $1, %eax
-5:	testl $4, %edx
-	jz 6f
-	andl $~2, %eax
-6:	testl $8, %edx
-	jz 7f
-	orl $2, %eax
-7:	testl $16, %edx
-	jz 8f
-	andl $~4, %eax
-8:	testl $32, %edx
-	jz 9f
-	orl $4, %eax
-9:	movl %eax, dp_regs+3*4
-	ret
+	jmp dp_io_r
+dp_w:	REGIX
+	cmpl $8, %eax
+	jae 1f
+	jmp dp_io_w
+1:	ret
 
 # rcp_init -- power-on register values (after the IPL3 HLE)
 	.globl rcp_init
@@ -962,7 +920,6 @@ rcp_init:
 	movl $0x0E, ri_regs		# RI_MODE
 	movl $0x40, ri_regs+4		# RI_CONFIG
 	movl $0x00063634, ri_regs+4*4	# RI_REFRESH
-	movl $0x80, dp_regs+3*4
 	movl $TICK_HZ, %eax
 	xorl %edx, %edx
 	divl vi_hz
