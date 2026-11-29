@@ -1223,6 +1223,20 @@ stats_field:
 	.ifdef HLE
 	DMSG " hle "
 	DHEX st_hle
+	.ifdef PHASES
+	DMSG " ph "
+	DHEX st_ph
+	DMSG "/"
+	DHEX st_ph+4
+	DMSG "/"
+	DHEX st_ph+8
+	DMSG "/"
+	DHEX st_ph+12
+	DMSG "/"
+	DHEX st_ph+16
+	DMSG "/"
+	DHEX st_ph+28
+	.endif
 	DMSG " cc "
 	pushl %edx
 	movl st_cc, %eax		# compile cycles per guest instruction

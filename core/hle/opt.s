@@ -99,7 +99,18 @@ alloc_order:	.long EBX, ESI, EDI, ECX
 
 # ------------------------------------------------------------------ emission
 
-# ob(al) / od(eax): one byte / dword at jit_ptr (clobber edx)
+# OB / OD: one byte (al) / dword (eax) at jit_ptr, inline (clobber edx)
+	.macro OB
+	movl jit_ptr, %edx
+	movb %al, (%edx)
+	incl jit_ptr
+	.endm
+	.macro OD
+	movl jit_ptr, %edx
+	movl %eax, (%edx)
+	addl $4, jit_ptr
+	.endm
+# ob(al) / od(eax): the same as calls
 ob:	movl jit_ptr, %edx
 	movb %al, (%edx)
 	incl %edx
@@ -129,9 +140,10 @@ e_op:
 	cmpl $0xFF, %eax
 	jbe 1f
 	shrl $8, %eax
-	call ob
+	OB
 	movl xo, %eax
-1:	jmp ob
+1:	OB
+	ret
 
 # E_RR: xo, ModRM(11, xr, xm)
 E_RR:
@@ -140,7 +152,8 @@ E_RR:
 	shll $3, %eax
 	orl xm, %eax
 	orl $0xC0, %eax
-	jmp ob
+	OB
+	ret
 
 # E_RA: xo, ModRM(00, xr, 101), disp32 xa
 E_RA:
@@ -148,9 +161,10 @@ E_RA:
 	movl xr, %eax
 	shll $3, %eax
 	orl $5, %eax
-	call ob
+	OB
 	movl xa, %eax
-	jmp od
+	OD
+	ret
 
 # E_RM: xo, ModRM(xr, [xm + xa]) with the short forms (SIB for %esp)
 E_RM:
@@ -173,16 +187,16 @@ E_RM:
 	shll $3, %edx
 	orl %edx, %eax
 	orl xm, %eax
-	call ob
+	OB
 	cmpl $ESP, xm
 	jne 4f
 	movl $0x24, %eax
-	call ob
+	OB
 4:	movl xa, %eax
 	cmpl $1, %ebx
 	jb 5f
 	ja 6f
-	call ob
+	OB
 	jmp 5f
 6:	call od
 5:	popl %ebx
@@ -197,11 +211,13 @@ E_RI:
 	movl $0x83, xo
 	call E_RR
 	movl xi, %eax
-	jmp ob
+	OB
+	ret
 1:	movl $0x81, xo
 	call E_RR
 	movl xi, %eax
-	jmp od
+	OD
+	ret
 
 # E_AI: ALU /xr on absolute xa with immediate xi
 E_AI:
@@ -212,11 +228,13 @@ E_AI:
 	movl $0x83, xo
 	call E_RA
 	movl xi, %eax
-	jmp ob
+	OB
+	ret
 1:	movl $0x81, xo
 	call E_RA
 	movl xi, %eax
-	jmp od
+	OD
+	ret
 
 # mov_ri(eax=reg, edx=imm)
 mov_ri:
@@ -225,7 +243,8 @@ mov_ri:
 	movl %eax, xo
 	call e_op
 	popl %eax
-	jmp od
+	OD
+	ret
 
 # store_g(eax=host reg, edx=guest) -- movl %h, gpr[g]
 store_g:
@@ -269,11 +288,12 @@ storei_g_:
 	movl $0xC7, xo
 	call e_op
 	movl $0x05, %eax
-	call ob
+	OB
 	popl %eax
-	call od
+	OD
 	popl %eax
-	jmp od
+	OD
+	ret
 
 # jcc32(eax=cc) -> eax = address of the rel32 to patch (0F 8x)
 jcc32:
@@ -283,7 +303,7 @@ jcc32:
 	movl jit_ptr, %eax
 	pushl %eax
 	xorl %eax, %eax
-	call od
+	OD
 	popl %eax
 	ret
 # jmp32() -> eax = address of the rel32 to patch
@@ -293,7 +313,7 @@ jmp32:
 	movl jit_ptr, %eax
 	pushl %eax
 	xorl %eax, %eax
-	call od
+	OD
 	popl %eax
 	ret
 # patch_here(eax=rel32 address) -- the jump lands at jit_ptr
@@ -312,7 +332,8 @@ call32:
 	movl jit_ptr, %edx
 	subl %edx, %eax
 	subl $4, %eax
-	jmp od
+	OD
+	ret
 
 # ------------------------------------------------------------------ register cache
 
@@ -1167,11 +1188,11 @@ lea_rr:
 	movl %edx, %eax			# SIB: scale 1, index, base
 	shll $3, %eax
 	orl %ecx, %eax
-	call ob
+	OB
 	cmpl $EBP, %ecx
 	jne 4f
 	xorl %eax, %eax
-	call ob
+	OB
 4:	ret
 
 # fold_rr(eax=a, edx=b, ecx=funct & 7) -> eax
@@ -1477,7 +1498,7 @@ fold_alu:
 	movl %esi, xm
 	call E_RR
 	movl o_sa, %eax
-	call ob
+	OB
 	jmp .Lyes
 
 # ---- loads and stores
@@ -1526,7 +1547,7 @@ fold_alu:
 	movl %eax, xa
 	call E_RA
 	popl %eax
-	call od
+	OD
 	jmp .Lyes
 1:	call cu1_check			# mfc1 rt, fs
 	cmpl $0, o_rt
@@ -1640,11 +1661,11 @@ fold_alu:
 	movl %eax, xa
 	call E_RM
 	xorl %eax, %eax
-	call od
+	OD
 	addl $4, xa
 	call E_RM
 	xorl %eax, %eax
-	call od
+	OD
 	jmp .Lyes
 1:	movl o_rt, %eax
 	call g_read
@@ -1657,7 +1678,7 @@ fold_alu:
 	movl $7, xr
 	call E_RR
 	movl $31, %eax
-	call ob
+	OB
 	movl $0x3B, xo			# cmpl gpr_tag[rt], %r
 	movl %esi, xr
 	movl o_rt, %eax
@@ -1939,17 +1960,17 @@ ld_base:
 	movl $EDX, xm
 	call E_RR
 	movl $12, %eax
-	call ob
+	OB
 	movl $0x83, xo			# cmpl $0, vtlb_w(,%edx,4)
 	call e_op
 	movl $0x3C, %eax		# ModRM 00 /7 100 ; SIB 10 010 101
-	call ob
+	OB
 	movl $0x95, %eax
-	call ob
+	OB
 	movl $vtlb_w, %eax
-	call od
+	OD
 	xorl %eax, %eax
-	call ob
+	OB
 	movl $5, %eax			# jne slow (cold)
 	call jcc32
 	movl %eax, o_P1
@@ -2006,7 +2027,7 @@ cu1_check:
 	movl $cop0+12*4, xa
 	call E_RA
 	movl $0x20000000, %eax
-	call od
+	OD
 	movl $4, %eax			# jz cold
 	call jcc32
 	pushl %eax
@@ -2051,7 +2072,8 @@ st_fast:
 	movl %eax, xa
 	call E_RM
 	popl %eax
-	jmp od
+	OD
+	ret
 1:	movl $0x8D, xo			# leal off(base), %edx ; xorl $3, %edx
 	movl $EDX, xr
 	movl o_B, %eax
@@ -2084,7 +2106,7 @@ st_fast:
 	je E_RM
 	movl $0x89, xo
 	movl $0x66, %eax		# operand-size prefix
-	call ob
+	OB
 	jmp E_RM
 
 .Lstore_sp:				# base $sp: one host store (no code there)
@@ -2116,15 +2138,15 @@ st_fast:
 	je 4f
 	cmpl $7, o_kind
 	je 5f
-	call ob
+	OB
 	jmp .Lyes
 4:	call od
 	jmp .Lyes
 5:	pushl %eax
-	call ob
+	OB
 	popl %eax
 	shrl $8, %eax
-	call ob
+	OB
 	jmp .Lyes
 
 # st_sp_op -- xo / xa for a store at off($sp) (prefix for halfwords)
@@ -2138,7 +2160,7 @@ st_sp_op:
 	xorl $2, %eax
 	pushl %eax
 	movl $0x66, %eax
-	call ob
+	OB
 	popl %eax
 	jmp 1f
 2:	xorl $3, %eax
@@ -2188,7 +2210,7 @@ st_sp_op:
 	movl %eax, xa
 	call E_RA
 	movl $1, %eax
-	call ob
+	OB
 	movl $5, %eax			# jnz slow (cold)
 	call jcc32
 	movl %eax, o_P1
@@ -2207,7 +2229,7 @@ st_sp_op:
 5:	xorl $2, %eax
 	pushl %eax
 	movl $0x66, %eax
-	call ob
+	OB
 	popl %eax
 4:	movl %eax, xa
 	call E_RA
@@ -2667,7 +2689,7 @@ opt_entry:
 	movl %eax, %ebx
 	call cold_on
 	movl %ebx, %eax			# header
-	call od
+	OD
 	movl jit_ptr, %ebx		# entry
 	.ifdef PROFILE
 	pushl c_n
@@ -2931,17 +2953,17 @@ page_check:
 	movl $EDX, xm
 	call E_RR
 	movl $12, %eax
-	call ob
+	OB
 	movl $0x83, xo
 	call e_op
 	movl $0x3C, %eax
-	call ob
+	OB
 	movl $0x95, %eax
-	call ob
+	OB
 	movl $vtlb_w, %eax
-	call od
+	OD
 	xorl %eax, %eax
-	call ob
+	OB
 	movl $5, %eax
 	movl %edi, %edx
 	jmp jcc_label
@@ -3303,7 +3325,7 @@ opt_far:
 	movl $-4, xa
 	call E_RM
 	movl of_t, %eax
-	call od
+	OD
 	movl $5, %eax			# jne miss
 	call jcc32
 	pushl %eax
@@ -3312,18 +3334,18 @@ opt_far:
 	movl $EAX, xm
 	call E_RR
 	movl $0x2D, %eax		# subl $P + 4, %eax
-	call ob
+	OB
 	movl of_p, %eax
 	addl $4, %eax
-	call od
+	OD
 	movl $0xA3, %eax		# movl %eax, P
-	call ob
+	OB
 	movl of_p, %eax
-	call od
+	OD
 	movl $0xFF, %eax		# jmp *%ecx
-	call ob
+	OB
 	movl $0xE1, %eax
-	call ob
+	OB
 	popl %eax			# miss
 	call patch_here
 	popl %eax
@@ -3384,7 +3406,7 @@ opt_jr:
 	movl jit_ptr, %eax
 	movl %eax, oj_cmp
 	movl $-1, %eax
-	call od
+	OD
 	movl $5, %eax			# jne miss (cold)
 	call jcc32
 	pushl %eax
@@ -3411,9 +3433,9 @@ opt_jr:
 	popl c_n
 	.endif
 	movl $0xA8, %eax		# testb $3, %al
-	call ob
+	OB
 	movl $3, %eax
-	call ob
+	OB
 	movl $5, %eax			# jnz exit (the dispatcher raises AdEL)
 	call jcc32
 	pushl %eax
@@ -3449,9 +3471,9 @@ opt_jr:
 	call jcc32
 	pushl %eax
 	movl $0xA3, %eax		# movl %eax, last target
-	call ob
+	OB
 	movl oj_cmp, %eax
-	call od
+	OD
 	movl $0x89, xo			# movl %ecx, %edx ; subl $P + 4, %edx
 	movl $ECX, xr
 	movl $EDX, xm
@@ -3461,16 +3483,16 @@ opt_jr:
 	call E_RR
 	movl oj_jmp, %eax
 	addl $4, %eax
-	call od
+	OD
 	movl $0x89, xo			# movl %edx, P
 	movl $EDX, xr
 	movl oj_jmp, %eax
 	movl %eax, xa
 	call E_RA
 	movl $0xFF, %eax		# jmp *%ecx
-	call ob
+	OB
 	movl $0xE1, %eax
-	call ob
+	OB
 	movl $4, %ebx			# exits
 5:	popl %eax
 	call patch_here
@@ -3491,6 +3513,7 @@ e_op_rm_disp32:
 	pushl %eax
 	call e_op
 	popl %eax
-	call ob
+	OB
 	movl $blk_tab, %eax
-	jmp od
+	OD
+	ret

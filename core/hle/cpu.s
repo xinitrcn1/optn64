@@ -288,6 +288,18 @@ cpu_run:
 	incl st_disp
 	call trace_pc
 	.endif
+	.ifdef CSTRESS			# measuring the compiler: flush often
+	incl cs_n
+	cmpl $2000, cs_n
+	jb 9f
+	movl $0, cs_n
+	call jit_flush
+	jmp .Lloop
+	.bss
+cs_n:	.space 4
+	.text
+9:
+	.endif
 	call enter_code
 	jmp .Lloop
 

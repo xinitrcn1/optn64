@@ -34,6 +34,7 @@
 	.balign 4
 	.globl lead, nlead
 lead:		.space MAXL*4		# sorted leader addresses (vaddr)
+lmap:		.space 2*WINDOW/4*2	# per window word: leader index + 1
 nlead:		.space 4
 work:		.space MAXL*4
 nwork:		.space 4
@@ -97,31 +98,52 @@ br_lbl:		.space 4
 	cmpl $RDRAM_SIZE, %ecx
 	.endm
 
-# lead_find(eax=vaddr) -> eax = index or -1 (binary search)
+# lead_find(eax=vaddr) -> eax = leader index or -1, O(1): lmap holds, per
+# word of the unit's window, 0 (no leader), index + 1, or 0xFFFF while
+# discovery is still inserting (then any non-negative answer will do)
 lead_find:
-	pushl %ebx
-	pushl %esi
-	xorl %ebx, %ebx			# lo
-	movl nlead, %esi		# hi (exclusive)
-1:	cmpl %esi, %ebx
-	jae 3f
-	leal (%ebx,%esi), %ecx
-	shrl $1, %ecx
-	cmpl lead(,%ecx,4), %eax
-	je 4f
-	jb 2f
-	leal 1(%ecx), %ebx
-	jmp 1b
-2:	movl %ecx, %esi
-	jmp 1b
-3:	movl $-1, %eax
-	popl %esi
-	popl %ebx
+	subl win_lo, %eax
+	cmpl $2*WINDOW, %eax
+	jae 1f
+	testl $3, %eax
+	jnz 1f
+	shrl $1, %eax			# (word index * 2: lmap entries are 16-bit)
+	movzwl lmap(%eax), %eax
+	decl %eax			# 0 -> -1; index + 1 -> index
 	ret
-4:	movl %ecx, %eax
-	popl %esi
-	popl %ebx
+1:	movl $-1, %eax
 	ret
+
+# lmap_set(eax=vaddr inside the window, edx=value)
+lmap_set:
+	subl win_lo, %eax
+	shrl $1, %eax
+	movw %dx, lmap(%eax)
+	ret
+
+# lmap_index -- after discovery: the final leader indices
+lmap_index:
+	xorl %ecx, %ecx
+1:	cmpl nlead, %ecx
+	jae 2f
+	movl lead(,%ecx,4), %eax
+	leal 1(%ecx), %edx
+	call lmap_set
+	incl %ecx
+	jmp 1b
+2:	ret
+
+# lmap_clear -- the unit is done: no leaders in the map again
+lmap_clear:
+	xorl %ecx, %ecx
+	xorl %edx, %edx
+1:	cmpl nlead, %ecx
+	jae 2f
+	movl lead(,%ecx,4), %eax
+	call lmap_set
+	incl %ecx
+	jmp 1b
+2:	ret
 
 # lead_add(eax=vaddr) -- new leader inside the window: insert sorted, queue it
 lead_add:
@@ -138,6 +160,10 @@ lead_add:
 	testl %eax, %eax
 	popl %eax
 	jns 9f
+	pushl %eax
+	movl $0xFFFF, %edx		# a leader (index once discovery is done)
+	call lmap_set
+	popl %eax
 	pushl %ebx
 	movl nlead, %ecx		# shift larger entries up
 1:	testl %ecx, %ecx
@@ -523,6 +549,22 @@ hook_kind:	.space 4		# 0 none, 1 return at once
 unit_epc:	.space 4		# the unit's entry
 hp_cache:	.space 4
 	.ifdef DEBUG
+	.macro T_MARK n
+	.ifdef PHASES
+	pushl %eax
+	pushl %edx
+	rdtsc
+	pushl %eax
+	subl ph_t0, %eax
+	addl %eax, st_ph+4*\n
+	popl ph_t0
+	popl %edx
+	popl %eax
+	.endif
+	.endm
+	.globl st_ph
+st_ph:		.space 8*4
+ph_t0:		.space 4
 	.globl st_hle, st_cc, st_ci
 st_hle:		.space 4
 st_cc:		.space 8		# host cycles spent compiling units
@@ -1914,6 +1956,7 @@ unit_compile:
 	jbe 2f
 	movl $KSEG0+RDRAM_SIZE, %edx
 2:	movl %edx, win_hi
+	T_MARK 7
 	movl $0, nlead
 	movl $0, nwork
 	movl $0, ninsn
@@ -1928,11 +1971,14 @@ unit_compile:
 	movl work(,%ecx,4), %eax
 	call scan
 	jmp 3b
-4:	movl %esi, unit_epc		# OS HLE: is the function a known no-op?
+4:	call lmap_index
+	T_MARK 0			# discovery
+	movl %esi, unit_epc		# OS HLE: is the function a known no-op?
 	call hle_probe
 	call unit_liveness
 	call unit_weights
 	call opt_pick_homes
+	T_MARK 1			# analysis
 	movl nlead, %eax		# emission
 	movl %eax, nlbl
 	movl $0, nfx
@@ -1946,7 +1992,8 @@ unit_compile:
 	call emit_block
 	incl %ebx
 	jmp 5b
-6:	xorl %ebx, %ebx			# fallback copies of blocks with base checks
+6:	T_MARK 2			# emission
+	xorl %ebx, %ebx			# fallback copies of blocks with base checks
 17:	cmpl nfb, %ebx
 	jae 18f
 	movl fb_lbl(,%ebx,4), %eax
@@ -1958,7 +2005,8 @@ unit_compile:
 	movl $0, opt_fb
 	incl %ebx
 	jmp 17b
-18:	xorl %ebx, %ebx			# fixups: rel32 = target - P + A
+18:	T_MARK 3			# fallback copies
+	xorl %ebx, %ebx			# fixups: rel32 = target - P + A
 7:	cmpl nfx, %ebx
 	jae 8f
 	movl fx_p(,%ebx,4), %edi
@@ -1980,7 +2028,8 @@ unit_compile:
 	movl %eax, ent_code(,%ebx,4)
 	incl %ebx
 	jmp 15b
-16:	xorl %ebx, %ebx			# entries, write tracking, registry
+16:	T_MARK 4			# fixups, entry stubs
+	xorl %ebx, %ebx			# entries, write tracking, registry
 	movl $0xFFFFFFFF, %esi		# lo
 	xorl %edi, %edi			# hi
 9:	cmpl nlead, %ebx
@@ -2005,6 +2054,7 @@ unit_compile:
 10:	movl %esi, %eax
 	movl %edi, %edx
 	call unit_register
+	call lmap_clear
 	popl %edi
 	popl %esi
 	popl %ebx
