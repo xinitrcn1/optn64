@@ -1,3 +1,86 @@
+diff --git a/src/86box.c b/src/86box.c
+index ecbc219..ebd44f1 100644
+--- a/src/86box.c
++++ b/src/86box.c
+@@ -1957,6 +1957,70 @@ pc_reset_hard_close(void)
+  * somewhat important here. Functions here should be named _reset
+  * really, as that is what they do.
+  */
++/* optn64 debug ports (guest instrumentation for automated runs; off
++   unless the environment asks):
++     O64_DEBUGCON=file  port 0xE9 writes go to the file (reads give 0xE9)
++     O64_EXITPORT=1     a byte written to port 0xEA ends 86Box with it as
++                        the exit code (open files, disk images included,
++                        flushed first)
++   o64_dump_regs() appends the CPU state to the console file (the manager
++   socket's "regs" command). */
++static FILE *o64_con;
++
++static uint8_t
++o64_dbg_in(uint16_t port, UNUSED(void *priv))
++{
++    return (port == 0xe9) ? 0xe9 : 0xff;
++}
++
++static void
++o64_dbg_out(uint16_t port, uint8_t val, UNUSED(void *priv))
++{
++    if (port == 0xe9) {
++        if (o64_con) {
++            fputc(val, o64_con);
++            if (val == '\n')
++                fflush(o64_con);
++        }
++    } else if (port == 0xea) {
++        if (o64_con) {
++            fprintf(o64_con, "\n[86Box: exit %u at port 0xEA]\n", val);
++            fflush(o64_con);
++        }
++        nvr_save();     /* (the CMOS as the BIOS left it: no setup prompt next time) */
++        fflush(NULL);
++        _exit(val);
++    }
++}
++
++void
++o64_dump_regs(void)
++{
++    if (!o64_con)
++        return;
++    fprintf(o64_con, "\n[regs] eip %08x cs %04x/%08x cpl %u ss %04x esp %08x eflags %04x%04x"
++            " eax %08x ebx %08x ecx %08x edx %08x esi %08x edi %08x ebp %08x"
++            " cr0 %08x cr2 %08x cr3 %08x\n",
++            cpu_state.pc, cpu_state.seg_cs.seg, cpu_state.seg_cs.base, CPL,
++            cpu_state.seg_ss.seg, ESP, cpu_state.eflags, cpu_state.flags,
++            EAX, EBX, ECX, EDX, ESI, EDI, EBP, cr0, cr2, cr3);
++    fflush(o64_con);
++}
++
++static void
++o64_dbg_init(void)
++{
++    const char *con  = getenv("O64_DEBUGCON");
++    const char *exit_on = getenv("O64_EXITPORT");
++
++    if (con && *con && !o64_con)
++        o64_con = fopen(con, "a");
++    if (o64_con)
++        io_sethandler(0xe9, 1, o64_dbg_in, NULL, NULL, o64_dbg_out, NULL, NULL, NULL);
++    if (exit_on && *exit_on == '1')
++        io_sethandler(0xea, 1, o64_dbg_in, NULL, NULL, o64_dbg_out, NULL, NULL, NULL);
++}
++
+ void
+ pc_reset_hard_init(void)
+ {
+@@ -1979,6 +2043,7 @@ pc_reset_hard_init(void)
+ 
+     /* Reset the general machine support modules. */
+     io_init();
++    o64_dbg_init();
+ 
+     /* Turn on and (re)initialize timer processing. */
+     timer_init();
 diff --git a/src/char/char_modem.c b/src/char/char_modem.c
 index 1fc37c8..9f0da03 100644
 --- a/src/char/char_modem.c
@@ -31,19 +114,20 @@ index f1468d1..636432f 100644
  #include <86box/modem/modem_profile.h>
  #include <86box/modem/modem_pnp.h>
 diff --git a/src/qt/qt_main.cpp b/src/qt/qt_main.cpp
-index 6d4fd7c..9f53e24 100644
+index 6d4fd7c..567e248 100644
 --- a/src/qt/qt_main.cpp
 +++ b/src/qt/qt_main.cpp
-@@ -62,6 +62,8 @@ extern "C" {
+@@ -62,6 +62,9 @@ extern "C" {
  #include <86box/ui.h>
  #include <86box/runctl.h>
  #include <86box/video.h>
 +#include <86box/device.h>
 +#include <86box/keyboard.h>
++extern void o64_dump_regs(void);
  #include <86box/version.h>
  #include <86box/renderdefs.h>
  }
-@@ -774,6 +776,17 @@ main(int argc, char *argv[])
+@@ -774,6 +777,18 @@ main(int argc, char *argv[])
              emit main_window->close();
          });
          QObject::connect(&socket, &UnixManagerSocket::ctrlaltdel, []() { pc_send_cad(); });
@@ -54,6 +138,7 @@ index 6d4fd7c..9f53e24 100644
 +            endblit();
 +            device_force_redraw();
 +        });
++        QObject::connect(&socket, &UnixManagerSocket::regs, []() { o64_dump_regs(); });
 +        QObject::connect(&socket, &UnixManagerSocket::key, [](unsigned code) {
 +            keyboard_input(1, code);
 +            QTimer::singleShot(120, [code]() { keyboard_input(0, code); });
@@ -62,13 +147,15 @@ index 6d4fd7c..9f53e24 100644
          socket.connectToServer(qgetenv("86BOX_MANAGER_SOCKET"));
      }
 diff --git a/src/qt/qt_unixmanagerfilter.cpp b/src/qt/qt_unixmanagerfilter.cpp
-index 9e46d2c..641239b 100644
+index 9e46d2c..cc9ff44 100644
 --- a/src/qt/qt_unixmanagerfilter.cpp
 +++ b/src/qt/qt_unixmanagerfilter.cpp
-@@ -42,6 +42,10 @@ UnixManagerSocket::readyToRead()
+@@ -42,6 +42,12 @@ UnixManagerSocket::readyToRead()
                  emit force_shutdown();
              } else if (line == "shutdown") {
                  emit request_shutdown();
++            } else if (line == "regs") {
++                emit regs();
 +            } else if (line == "screenshot") {
 +                emit screenshot();
 +            } else if (line.startsWith("key ")) {
@@ -77,14 +164,15 @@ index 9e46d2c..641239b 100644
          }
      }
 diff --git a/src/qt/qt_unixmanagerfilter.hpp b/src/qt/qt_unixmanagerfilter.hpp
-index 6129b1d..956aad3 100644
+index 6129b1d..5a7fa1d 100644
 --- a/src/qt/qt_unixmanagerfilter.hpp
 +++ b/src/qt/qt_unixmanagerfilter.hpp
-@@ -36,6 +36,8 @@ signals:
+@@ -36,6 +36,9 @@ signals:
      void resetVM();
      void request_shutdown();
      void force_shutdown();
 +    void screenshot();
++    void regs();
 +    void key(unsigned code);
      void dialogstatus(bool open);
  

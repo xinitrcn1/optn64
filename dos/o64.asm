@@ -141,6 +141,9 @@ start:
 	movzx eax, word [0x2C]		; the environment segment (PSP)
 	shl eax, 4
 	mov [env_lin], eax
+	mov di, s_con			; O64CON=1: messages, the report and the
+	call env_has			; core's fd 2 to port 0xE9 as well
+	mov [con_on], al		; (86Box O64_DEBUGCON, Bochs, QEMU)
 	mov ah, 0x4A			; keep 64 KiB (a .COM owns all memory)
 	mov bx, 0x1000
 	int 0x21
@@ -1696,7 +1699,18 @@ sys_write:
 	jnz .lp
 	call on_end
 	jmp .lp
-.log:	mov edi, [log_pos]
+.log:	cmp byte [con_on], 0		; fd 2 to the debug console as well
+	je .lg
+	push esi
+	push ecx
+	jecxz .l9
+.l8:	mov al, [es:esi]
+	out 0xE9, al
+	inc esi
+	loop .l8
+.l9:	pop ecx
+	pop esi
+.lg:	mov edi, [log_pos]
 	mov edx, LOG_MAX
 	sub edx, edi
 	cmp ecx, edx
@@ -2030,7 +2044,10 @@ hex32:
 	cmp al, '9'
 	jbe .d
 	add al, 'A' - '0' - 10
-.d:	mov dl, al
+.d:	cmp byte [con_on], 0
+	je .n
+	out 0xE9, al
+.n:	mov dl, al
 	mov ah, 2
 	int 0x21
 	pop eax
@@ -2040,10 +2057,61 @@ hex32:
 	pop eax
 	ret
 
-; print(dx='$'-terminated)
+; print(dx='$'-terminated) -- to stdout, and the debug console if any
 print:
-	mov ah, 9
+	cmp byte [con_on], 0
+	je .d
+	push si
+	push ax
+	mov si, dx
+.c:	mov al, [si]
+	cmp al, '$'
+	je .e
+	out 0xE9, al
+	inc si
+	jmp .c
+.e:	pop ax
+	pop si
+.d:	mov ah, 9
 	int 0x21
+	ret
+
+; env_has(di = "NAME=value", NUL) -> al = 1 if the DOS environment has
+; that string (keeps the others)
+env_has:
+	push ds
+	push si
+	push bx
+	mov bx, di
+	xor ah, ah
+	mov ax, [0x2C]
+	mov ds, ax
+	xor si, si
+	mov ah, 0
+.v:	cmp byte [si], 0		; end of the block
+	je .r
+	mov di, bx
+	push si
+.m:	mov al, [cs:di]
+	test al, al
+	jz .hit
+	cmp al, [si]
+	jne .no
+	inc si
+	inc di
+	jmp .m
+.hit:	pop si
+	mov ah, 1
+	jmp .r
+.no:	pop si
+.sk:	lodsb				; next string
+	test al, al
+	jnz .sk
+	jmp .v
+.r:	mov al, ah
+	pop bx
+	pop si
+	pop ds
 	ret
 
 fail:	call print
@@ -2096,6 +2164,8 @@ name_times:	db 'TIMES.BIN', 0
 name_frame:	db 'FRAME.RAW', 0
 name_log:	db 'LOG.TXT', 0
 name_dump:	db 'DUMP.BIN', 0
+s_con:		db 'O64CON=1', 0
+con_on:		db 0
 
 ; report lines: label, variable, size (4 or 8)
 rep_tab:

@@ -218,23 +218,33 @@ clock is not the card's).
 
 ## Measuring on an emulated PC: 86Box
 
-    dos/bench.sh [-m p5|ppro] [-o OUT] CORE ROM FRAMES
+    dos/bench.sh [-m p5|ppro|486] [-o OUT] CORE ROM FRAMES
 
-- `dos/mkdisks.sh` builds `OUT/boot.img` (FreeDOS 1.4 Lite from
-  `$FREEDOS_ZIP`; `FDAUTO.BAT` runs `D:\RUN.BAT` and powers off) and
-  `OUT/data.img` (FAT32: `O64.COM`, `CORE.ELF`, `GAME.N64`, `RUN.BAT`).
-- `dos/run86.py` runs 86Box (Qt, offscreen) as its manager socket's
-  server: screenshots (`SHOTS=s`), scancodes (ESC past the fresh-NVRAM
-  prompt), and the end of the run when `LOG.TXT` appears.
-- `p5`: Intel TC430HX, Pentium P54C 200 MHz; `ppro`: Intel AP440FX,
-  Pentium Pro 200. `MEM` (KiB, default 262144).
-- 86Box needs `dos/86box.patch`: FreeBSD build fixes and the `screenshot` /
-  `key XX` manager-socket commands. Build: `cmake -S . -B build -G Ninja
-  -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-I/usr/local/include
+- `p5`: Intel TC430HX, Pentium P54C 200; `ppro`: Intel AP440FX, Pentium
+  Pro 200; `486`: Intel Classic/PCI (i420TX), i486DX2-66 with a Cirrus
+  GD5430 PCI, 16 MiB. `MEM` (KiB) overrides; `GFXCARD`, `CFG_VIDEO`,
+  `CFG_SOUND`, `CFG_EXTRA` add hardware; `DOSENV` sets DOS variables.
+- Disks (`dos/mkdisks.sh`): the FreeDOS boot disk and a ROM disk (every
+  ROM used, once, `R<hash>.N64`) are built once and shared by all runs
+  and worktrees in `$O64_CACHE` (default `~/.cache/optn64-dos`); each run
+  gets only `OUT/out.img` (32 MiB, sparse: `O64.COM`, `X.COM`, the core,
+  `RUN.BAT`, then the results). Guest drives: C: boot, D: ROMs, E: run.
+- `dos/run86.py` runs 86Box (Qt offscreen) as its manager socket's
+  server: screenshots (`SHOTS=s`), CPU state into the console every
+  `REGS=s` seconds, scancodes.
+- 86Box needs `dos/86box.patch`: FreeBSD build fixes, the `screenshot` /
+  `key XX` / `regs` socket commands, and a debug device enabled from the
+  environment: `O64_DEBUGCON=file` (port 0xE9 writes go there) and
+  `O64_EXITPORT=1` (a byte to port 0xEA saves the NVRAM and ends 86Box
+  with it as the exit code). With `O64CON=1` the loader mirrors its
+  messages, the report and the core's fd 2 to port 0xE9 (`OUT/vm/con.txt`);
+  `RUN.BAT` ends with `X.COM` (0 to port 0xEA) once DOS has closed the
+  result files. A machine's NVRAM is kept in the cache after its first
+  run (a blank one stops the BIOS at a prompt). Build: `cmake -S . -B
+  build -G Ninja -DCMAKE_BUILD_TYPE=Release
+  -DCMAKE_C_FLAGS=-I/usr/local/include
   -DCMAKE_EXE_LINKER_FLAGS="-L/usr/local/lib -liconv"`.
 
 The loader's output was checked against the FreeBSD shim: Paper Mario's
-600th frame under DOS is byte-identical to the shim's dump.
-
-First numbers (release core, Pentium P54C 200, 256 MiB): Mario Party 3,
-frames 1–120: 143 ms/frame; frames 60–120: 253 ms/frame.
+600th frame under DOS is byte-identical to the shim's dump; Mario Party
+3's 30th on an emulated 486 with 16 MiB (QEMU) too.
