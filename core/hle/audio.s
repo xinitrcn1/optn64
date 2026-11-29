@@ -443,6 +443,7 @@ rs_acc:	.space 4
 rs_pitch: .space 4
 rs_state: .space 4
 rs_init: .space 4
+rs_d:	.space 12			# the words holding this output's taps
 	.text
 a_resample:
 	movl au_w0, %eax
@@ -468,6 +469,24 @@ a_resample:
 	shrl $30, %eax
 	andl $1, %eax
 	movl %eax, rs_init
+
+# RSTAP off, k -- tap k from the s16 at rs_d + off (a zero sample adds
+# nothing)
+	.macro RSTAP off, k
+	movswl rs_d+\off, %eax
+	testl %eax, %eax
+	jz .Lrz\@
+	movswl \k*2(%ebx), %ecx
+	imull %ecx, %eax
+	addl %eax, %edx
+.Lrz\@:
+	.endm
+	.macro RSTAPS o0, o1, o2, o3
+	RSTAP \o0, 0
+	RSTAP \o1, 1
+	RSTAP \o2, 2
+	RSTAP \o3, 3
+	.endm
 
 # resample_run(esi = first input sample index - 4, edi = output sample index,
 # ebp = output samples, rs_init, rs_state, rs_pitch)
@@ -503,19 +522,25 @@ resample_run:
 	andl $0xFC00, %ebx
 	shrl $8, %ebx
 	leal resample_lut(%ebx,%ebx), %ebx
+	leal (%esi,%esi), %ecx		# the 3 words holding the taps (guest
+	andl $0xFFC, %ecx		# sample 2k in a word's high half)
+	movl au_buf(%ecx), %eax
+	movl %eax, rs_d
+	addl $4, %ecx
+	andl $0xFFC, %ecx
+	movl au_buf(%ecx), %eax
+	movl %eax, rs_d+4
+	addl $4, %ecx
+	andl $0xFFC, %ecx
+	movl au_buf(%ecx), %eax
+	movl %eax, rs_d+8
 	xorl %edx, %edx			# accumulate 4 taps in edx
-	.irp i, 0, 1, 2, 3
-	leal \i(%esi), %eax
-	SPTR %eax
-	movswl (%eax), %eax
-	testl %eax, %eax		# (a zero sample adds nothing)
-	jz .Lrz\i
-	movswl \i*2(%ebx), %ecx
-	imull %ecx, %eax
-	addl %eax, %edx
-.Lrz\i:
-	.endr
-	movl %edx, %eax
+	testl $1, %esi
+	jnz 7f
+	RSTAPS 2, 0, 6, 4
+	jmp 9f
+7:	RSTAPS 0, 6, 4, 10
+9:	movl %edx, %eax
 	sarl $15, %eax
 	CLAMP16
 	movl %edi, %edx
