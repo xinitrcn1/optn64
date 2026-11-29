@@ -3070,6 +3070,83 @@ raster_texrect:
 	movl %eax, px+S_COMB*4
 	popl %ebp
 	jmp .Ltr_next
+# TFBT bits -- the second fast row for 4 / 8-bit I or IA texels under a
+# constant colour blended over memory: the texel index gives the alpha
+# (tfa: the texel's alpha through the combiner), then the blend tables
+	.macro TFBT bits
+.Ltbl\@:
+	movl %ebx, %eax
+	sarl $16, %eax
+	xorl tf_xs, %eax
+	movl %eax, tf_ls
+	.if \bits == 4
+	movl %eax, %edx
+	shrl $1, %edx
+	addl tf_row, %edx
+	andl $0xFFF, %edx
+	movzbl tmem(%edx), %ecx
+	testl $1, %eax
+	jnz .Ltb1\@
+	shrl $4, %ecx
+.Ltb1\@:
+	andl $15, %ecx
+	.else
+	addl tf_row, %eax
+	andl $0xFFF, %eax
+	movzbl tmem(%eax), %ecx
+	.endif
+	movl %ecx, tf_lidx
+	movzbl tfa(%ecx), %ecx		# alpha
+	cmpl tf_thr, %ecx
+	jb .Ltbn\@
+	.ifdef DEBUG
+	incl st_px
+	.endif
+	cmpl $255, %ecx			# the colour itself
+	je .Ltbc\@
+	movl %ebp, %eax
+	xorl $2, %eax
+	andl $RDRAM_MASK, %eax
+	movzwl rdram(%eax), %eax
+	testl %ecx, %ecx		# memory itself
+	jz .Ltbm\@
+	btl %ecx, tfb_ok
+	jc .Ltbu\@
+	call tfb_build
+.Ltbu\@:
+	pushl %ebx
+	leal (%ecx,%ecx,2), %ebx	# tfb_t + a * 192
+	shll $6, %ebx
+	addl $tfb_t, %ebx
+	movl %eax, %edx
+	shrl $11, %edx
+	movzwl (%ebx,%edx,2), %ecx
+	movl %eax, %edx
+	shrl $6, %edx
+	andl $31, %edx
+	orw 64(%ebx,%edx,2), %cx
+	shrl $1, %eax
+	andl $31, %eax
+	orw 128(%ebx,%eax,2), %cx
+	popl %ebx
+	movl %ecx, %eax
+.Ltbm\@:
+	orl $1, %eax
+	jmp .Ltbw\@
+.Ltbc\@:
+	movl tf_p16, %eax
+.Ltbw\@:
+	movl %ebp, %edx
+	xorl $2, %edx
+	andl $RDRAM_MASK, %edx
+	movw %ax, rdram(%edx)
+.Ltbn\@:
+	addl $2, %ebp
+	addl tr_sx, %ebx
+	decl %edi
+	jnz .Ltbl\@
+	.endm
+
 # TFBL ch -- tf_out byte ch = ((P - M) * a + 255 * M) / 255 as BXCH (P
 # tf_comb, M tf_mem, a %ecx; eax, edx, ebx clobbered)
 	.macro TFBL ch
@@ -3239,7 +3316,25 @@ raster_texrect:
 	movl pix_addr, %ebp
 	call tf_span			# (CF: the row's s needs wrapping)
 	jc 1f
+	cmpl $4, tf_tb			# I / IA texels, a constant colour
+	je 3f				# blended: by the alpha map
+	cmpl $8, tf_tb
+	je 4f
 	TFB 0
+	jmp 2f
+3:	TFBT 4
+	jmp 5f
+4:	TFBT 8
+5:	movl tf_ls, %eax		# the last texel decoded, its COMB
+	movl tf_row, %ecx
+	call *TP_DEC(%esi)
+	movl %eax, tf_last
+	movl tf_lidx, %eax
+	movzbl tfa(%eax), %eax
+	shll $24, %eax
+	orl tf_rgb, %eax
+	movl %eax, tf_comb
+	movl $0, tfb_lv			# (TFB's memo: not this texel)
 	jmp 2f
 1:	TFB 1
 2:
@@ -3281,6 +3376,10 @@ tfb_ok:		.space 32		# bit per alpha: tfb_t[a] built
 tfb_lt:		.space 4		# last texel, its alpha (COMB: tf_comb)
 tfb_la:		.space 4
 tfb_lv:		.space 4		# (valid)
+tf_tb:		.space 4		# TFBT: 4 / 8-bit I / IA texels, else 0
+tf_ls:		.space 4		# TFBT: last s (swapped)
+tf_p16:		.space 4		# TFBT: the colour packed
+tfa:		.space 256		# TFBT: alpha by texel index
 tfb_t:		.space 256*96*2		# [a][R, G, B][m5] -> packed bits
 tf_rgb:		.space 4		# constant R,G,B (TFM_RGBC)
 tf_ac:		.space 4		# the constant factor (TFM_AMUL)
@@ -3294,6 +3393,7 @@ tf_out:		.space 4
 	.text
 tf_check:
 	movl $0, tf_on
+	movl $0, tf_tb
 	movl $0, tfb_lv
 	movl $0, tf_mode
 	cmpl $0, pp_cycle
@@ -3412,6 +3512,86 @@ tf_check:
 2:	movl %eax, tf_ac
 	orl $TFM_AMUL, tf_mode
 8:	movl $2, tf_on
+	jmp tfb_map
+9:	ret
+
+# tfb_map -- tf_on 2 with a constant colour blended over memory and I / IA
+# texels of 4 or 8 bits: tf_tb = 4 / 8 and tfa[index] = the texel's alpha
+# through the combiner (as TFB computes it), tf_p16 = the colour packed
+tfb_map:
+	movl $0, tf_tb
+	movl tf_mode, %eax
+	andl $TFM_RGBC | TFM_BLEND, %eax
+	cmpl $TFM_RGBC | TFM_BLEND, %eax
+	jne 9f
+	movl tp0+TP_DEC, %eax
+	movl $i4_tab, %edx		# alpha of index k: table byte 3 ...
+	movl $16, %ecx
+	cmpl $dec_i4, %eax
+	je 1f
+	movl $ia4_tab, %edx
+	cmpl $dec_ia4, %eax
+	je 1f
+	movl $256, %ecx
+	xorl %edx, %edx			# ... or k itself (I8) ...
+	cmpl $dec_i8, %eax
+	je 1f
+	movl $1, %edx			# ... or i4_tab[k & 15] (IA8)
+	cmpl $dec_ia8, %eax
+	jne 9f
+1:	pushl %ebx
+	pushl %esi
+	movl %ecx, %esi
+	shrl $2, %ecx			# 4 / 64 ...
+	cmpl $4, %ecx
+	je 2f
+	movl $8, %ecx
+2:	movl %ecx, tf_tb
+	xorl %ebx, %ebx			# k
+3:	movl %ebx, %eax			# texel alpha
+	cmpl $1, %edx
+	ja 4f
+	je 5f
+	jmp 6f				# I8: k
+5:	andl $15, %eax			# IA8
+	movzbl i4_tab+3(,%eax,4), %eax
+	jmp 6f
+4:	movzbl 3(%edx,%ebx,4), %eax	# I4 / IA4 tables
+6:	testl $TFM_AMUL, tf_mode	# as TFB: (A * C') >> 8
+	jz 7f
+	testl $TFM_ATC, tf_mode
+	jz 8f
+	movl %eax, %ecx
+	shrl $7, %ecx
+	addl %ecx, %eax
+8:	pushl %edx
+	movl tf_ac, %ecx
+	leal (%eax,%ecx), %edx
+	subl %ecx, %eax
+	movl qsq(,%edx,4), %edx
+	subl qsq(,%eax,4), %edx
+	shrl $8, %edx
+	movl %edx, %eax
+	popl %edx
+7:	movb %al, tfa(%ebx)
+	incl %ebx
+	cmpl %esi, %ebx
+	jb 3b
+	popl %esi
+	popl %ebx
+	movl tf_rgb, %eax		# the colour packed as fb_write16
+	andl $0x00F8F8F8, %eax
+	movl %eax, %edx
+	shll $8, %edx
+	andl $0xF800, %edx
+	movl %eax, %ecx
+	shrl $5, %ecx
+	andl $0x07C0, %ecx
+	orl %ecx, %edx
+	shrl $18, %eax
+	orl %eax, %edx
+	orl $1, %edx
+	movl %edx, tf_p16
 9:	ret
 
 # tf_ci_check -- tf_on = 1 with CI texels: the packed palette (pal16) for
