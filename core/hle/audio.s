@@ -301,6 +301,7 @@ a_save:
 
 # LOADADPCM: (u16)w0 bytes of codebook from w1
 a_loadadpcm:
+	movl $0, ad_pok			# the books' product tables again
 	movzwl au_w0, %ecx
 	shrl $1, %ecx
 	cmpl $256, %ecx
@@ -591,6 +592,13 @@ adpcm_run:
 	jns 5f
 	xorl %ebp, %ebp
 5:	andl $15, %ebx
+	movl $12, %eax			# residual = nibble << k, k = 12|14 - rshift
+	testl $4, ad_flags
+	jz 9f
+	movl $14, %eax
+9:	subl %ebp, %eax
+	movl %eax, ad_k
+	call ad_book			# the book's products b2[m] * n
 	shll $5, %ebx			# 16 s16 per book entry
 	addl $au_table, %ebx		# ebx = codebook entry
 	xorl %edi, %edi
@@ -606,6 +614,7 @@ adpcm_run:
 	andl $0xF0, %eax
 	shll $8, %eax
 	movswl %ax, %eax
+	movl %eax, ad_nib(,%edi,4)	# (nibble << 12: >> 12 below)
 	movl %ebp, %ecx
 	sarl %cl, %eax
 	movw %ax, au_dec(,%edi,2)
@@ -613,6 +622,7 @@ adpcm_run:
 	andl $0x0F, %eax
 	shll $12, %eax
 	movswl %ax, %eax
+	movl %eax, ad_nib+4(,%edi,4)
 	sarl %cl, %eax
 	movw %ax, au_dec+2(,%edi,2)
 	addl $2, %edi
@@ -639,6 +649,7 @@ adpcm_run:
 	.endif
 	shll $\sh, %eax
 	movswl %ax, %eax
+	movl %eax, ad_nib(,%edi,4)	# (value << 14: >> 14 below)
 	sarl %cl, %eax
 	movw %ax, au_dec(,%edi,2)
 	incl %edi
@@ -646,12 +657,23 @@ adpcm_run:
 	cmpl $16, %edi
 	jb 8b
 .Lresid:
+	movl $12, %ecx			# nibbles -> n (signed)
+	testl $4, ad_flags
+	jz 1f
+	movl $14, %ecx
+1:	xorl %edi, %edi
+2:	sarl %cl, ad_nib(,%edi,4)
+	incl %edi
+	cmpl $16, %edi
+	jb 2b
+	movl $ad_nib, ad_np
 	# residuals: first half predicted from frame[14], frame[15]
 	movl $au_frame, %edi		# dst
 	movl $au_dec, %esi		# src
 	movswl au_frame+28, %eax	# l1
 	movswl au_frame+30, %edx	# l2
 	call ad_half
+	movl $ad_nib+32, ad_np
 	movl $au_frame+16, %edi
 	movl $au_dec+16, %esi
 	movswl au_frame+12, %eax	# new frame[6], frame[7]
@@ -670,6 +692,42 @@ adpcm_run:
 	cmpl $16, %ecx
 	jb 7b
 	ret
+
+# ad_book(ebx = book index) -- ad_ptb = &ad_pt[book], built on first use
+# after a LOADADPCM: book2[m] * n for n = -8 .. 7 by additions (keeps ebx,
+# ebp)
+ad_book:
+	movl %ebx, %eax
+	shll $9, %eax			# 8 * 16 * 4
+	addl $ad_pt, %eax
+	movl %eax, ad_ptb
+	btsl %ebx, ad_pok
+	jc 9f
+	pushl %esi
+	pushl %edi
+	movl %eax, %edi
+	movl %ebx, %esi
+	shll $5, %esi
+	addl $au_table+16, %esi		# book2
+	xorl %ecx, %ecx			# m
+1:	movswl (%esi,%ecx,2), %edx	# b
+	movl %edx, %eax			# -8b, then + b each
+	shll $3, %eax
+	negl %eax
+	pushl %ecx
+	movl $16, %ecx
+2:	movl %eax, (%edi)
+	addl $4, %edi
+	addl %edx, %eax
+	decl %ecx
+	jnz 2b
+	popl %ecx
+	incl %ecx
+	cmpl $8, %ecx
+	jb 1b
+	popl %edi
+	popl %esi
+9:	ret
 
 # ad_emit -- 16 samples of au_frame to the output
 ad_emit:
@@ -692,8 +750,15 @@ ad_emit:
 ah_l1:	.space 4
 ah_l2:	.space 4
 ah_n:	.space 4
-ah_src:	.space 4
 ah_acc:	.space 8*4
+ah_sum:	.space 8*4
+ad_nib:	.space 16*4			# residual nibbles n (signed)
+ad_np:	.space 4			# this half's
+ad_k:	.space 4			# residual = n << k
+ad_ptb:	.space 4			# &ad_pt[book]
+ad_pok:	.space 4			# bit per book: ad_pt built
+	.balign 4
+ad_pt:	.space 16*8*16*4		# [book][m][n + 8] = book2[m] * n
 	.text
 ad_half:
 	pushl %ebp
@@ -712,24 +777,45 @@ ad_half:
 	incl %ecx
 	cmpl $8, %ecx
 	jb 1b
-	xorl %ecx, %ecx			# + book2[i-1-j]*src[j] for j < i, by
-2:	movswl (%esi,%ecx,2), %ebp	# columns: a zero src[j] adds nothing
-	testl %ebp, %ebp		# (the same 32-bit sums in another order)
+	# + book2[i-1-j]*src[j] for j < i, src[j] = n[j] << k: the sum of
+	# the book's products book2[m]*n (ad_pt) shifted once (the same 32-bit
+	# value); by columns, a zero n[j] adds nothing
+	xorl %eax, %eax
+	movl %eax, ah_sum
+	movl %eax, ah_sum+4
+	movl %eax, ah_sum+8
+	movl %eax, ah_sum+12
+	movl %eax, ah_sum+16
+	movl %eax, ah_sum+20
+	movl %eax, ah_sum+24
+	movl %eax, ah_sum+28
+	pushl %esi
+	movl ad_np, %esi
+	xorl %ecx, %ecx			# j
+2:	movl (%esi,%ecx,4), %ebp	# n[j]
+	testl %ebp, %ebp
 	jz 4f
-	leal 1(%ecx), %edx		# i = j+1 .. 7, book2[i-1-j] = book2[i-j-1]
-	movl %ebx, ah_src
-	addl $16, ah_src		# &book2[0]
-3:	movl ah_src, %eax
-	movswl (%eax), %eax
-	addl $2, ah_src
-	imull %ebp, %eax
-	addl %eax, ah_acc(,%edx,4)
+	leal 32(,%ebp,4), %ebp		# &ad_pt[book][0][n + 8]
+	addl ad_ptb, %ebp
+	leal 1(%ecx), %edx		# i = j+1 .. 7: m = i-1-j = 0 ..
+3:	movl (%ebp), %eax
+	addl %eax, ah_sum(,%edx,4)
+	addl $64, %ebp
 	incl %edx
 	cmpl $8, %edx
 	jb 3b
 4:	incl %ecx
 	cmpl $7, %ecx
 	jb 2b
+	popl %esi
+	movb ad_k, %cl
+	xorl %edx, %edx
+6:	movl ah_sum(,%edx,4), %eax
+	shll %cl, %eax
+	addl %eax, ah_acc(,%edx,4)
+	incl %edx
+	cmpl $8, %edx
+	jb 6b
 	xorl %ecx, %ecx
 5:	movl ah_acc(,%ecx,4), %eax
 	sarl $11, %eax
