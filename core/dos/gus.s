@@ -19,8 +19,8 @@
 # When the data wraps, the stale DRAM past its end is zeroed, as far as the
 # card can get before the next poll (twice the last poll gap).
 #
-# Settings: ULTRASND=base,playDMA,... else DRAM probes at 210h..260h and
-# DMA 1.
+# Settings: ULTRASND=base,playDMA,... else (or if nothing is there) DRAM
+# probes at 210h..260h, DMA 1.
 
 	.include "defs.inc"
 	.include "dos.inc"
@@ -51,6 +51,7 @@ gus_rates:	.long 44100, 41160, 38587, 36317, 34300, 32494, 30870, 29400, 28063, 
 gus_dmacode:	.byte 0, 1, 0, 2, 0, 3, 4, 5
 
 	.bss
+	.globl gus_base, gus_dma, gw8
 gus_base:	.space 4
 gus_dma:	.space 4
 gus_U:		.space 4		# frames uploaded (absolute)
@@ -198,7 +199,6 @@ gus_detect:
 	movl %eax, gus_dma
 1:	call gus_probe
 	jnc 7f
-	jmp 8f
 5:	movl $gus_ports, %ebx
 6:	movzwl (%ebx), %eax
 	testl %eax, %eax
@@ -263,22 +263,10 @@ gus_probe:
 
 # --- the driver
 
-# gus_start(eax=rate) -> eax = rate the voices play
-gus_start:
-	pushl %ebx
-	pushl %esi
-	pushl %edi
-	movl %eax, %ebx
-	movl $0x4C, %ecx		# reset the GF1
-	xorl %eax, %eax
-	call gw8
-	movl $100, %eax
-	call udelay
-	movl $0x4C, %ecx
-	movl $1, %eax
-	call gw8
-	movl $100, %eax
-	call udelay
+# gus_latch -- the board's latches: DMA (GF1 and codec/record share
+# gus_dma), no IRQ; line out on
+	.globl gus_latch
+gus_latch:
 	movl gus_base, %edx		# latches: DMA (play = record channel), no IRQ
 	addl $0x0F, %edx
 	xorl %eax, %eax
@@ -300,6 +288,25 @@ gus_start:
 	movl gus_base, %edx
 	movb $0x09, %al
 	outb %al, %dx
+	ret
+
+# gus_start(eax=rate) -> eax = rate the voices play
+gus_start:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	movl %eax, %ebx
+	movl $0x4C, %ecx		# reset the GF1
+	xorl %eax, %eax
+	call gw8
+	movl $100, %eax
+	call udelay
+	movl $0x4C, %ecx
+	movl $1, %eax
+	call gw8
+	movl $100, %eax
+	call udelay
+	call gus_latch
 	movl $0x41, %ecx		# no DMA running
 	xorl %eax, %eax
 	call gw8

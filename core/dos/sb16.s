@@ -16,7 +16,7 @@
 
 	.section .rodata
 	.balign 4
-sb_tab:	.long sb_name, sb_start, sb_pos, sb_write, sb_played, sb_commit, sb_stop, 0
+sb_tab:	.long sb_name, sb_start, sb_pos, ring_write, ring_played, sb_commit, sb_stop, 0
 sb_name:	.asciz "sb16"
 s_blaster:	.asciz "BLASTER="
 sb_ports:	.word 0x220, 0x240, 0x260, 0x280, 0
@@ -69,7 +69,6 @@ sb_detect:
 	jz 5f
 	call sb_probe
 	jnc 7f
-	jmp 8f
 5:	movl $sb_ports, %ebx		# probe
 6:	movzwl (%ebx), %edx
 	testl %edx, %edx
@@ -263,32 +262,7 @@ sb_pos:
 	shrl $2, %eax
 	ret
 
-# sb_write(eax=ring pos, edx=src, ecx=frames)
-sb_write:
-	pushl %esi
-	pushl %edi
-	movl snd_buf, %edi
-	leal (%edi,%eax,4), %edi
-	movl %edx, %esi
-	rep movsl
-	popl %edi
-	popl %esi
-	ret
-
-# sb_played(eax=ring pos, ecx=frames) -- record (debug) and zero
-sb_played:
-	pushl %edi
-	pushl %ecx
-	movl snd_buf, %edi
-	leal (%edi,%eax,4), %edi
-	movl %edi, %edx
-	call snd_cap
-	popl %ecx
-	xorl %eax, %eax
-	rep stosl
-	popl %edi
-	ret
-
+	.globl sb_commit
 sb_commit:
 	ret
 

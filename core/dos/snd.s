@@ -12,10 +12,12 @@
 # silence: what it has played is zeroed behind it (or, GUS, the voices stop at
 # the end of the data), so a ring that runs dry never replays stale audio.
 #
-# Drivers fill a table (D_*).  Card choice: O64SND=off|gus|sb16 in the DOS
-# environment, else the first card found (GUS, then SB16; ULTRASND and
-# BLASTER give their settings, else the usual ports are probed).
-# O64RATE=hz (tests) makes the card play at that rate instead of the AI's.
+# Drivers fill a table (D_*).  Card choice: O64SND=off|gusmax|gus|sb16 in
+# the DOS environment, else the first card found (GUS MAX codec, GUS GF1,
+# SB16; ULTRASND and BLASTER give their settings, else the usual ports are
+# probed).
+# O64RATE=hz (tests) makes the card play at that rate instead of the AI's;
+# O64LEAD=frames sets the lead cap to n + that (default n: one buffer queued).
 #
 # The run's numbers go to DUMP.BIN (O64_DUMP): a 128-byte header (snd_hdr,
 # SH_*), then (debug cores) the frames the card actually played, for
@@ -41,7 +43,7 @@
 	.set DF_STOPS, 1		# play position stops at the end of the data
 
 	.set SH_MAGIC, 0		# DUMP.BIN header (u32 each)
-	.set SH_DRV, 4			# 1 sb16, 2 gus
+	.set SH_DRV, 4			# 1 sb16, 2 gus, 3 gusmax (codec)
 	.set SH_BASE, 8			# I/O base
 	.set SH_DMA, 12			# DMA channel
 	.set SH_AIRATE, 16		# AI rate, Hz
@@ -101,13 +103,16 @@ snd_gap:	.space 4		# card frames between the last two polls (TSC)
 snd_tschz:	.space 4
 snd_run:	.space 4		# the card is playing
 snd_force:	.space 4		# O64RATE: card rate forced (tests pacing)
+snd_lead:	.space 4		# O64LEAD + 1: queued frames allowed (0: n)
 
 	.section .rodata
 s_o64snd:	.asciz "O64SND="
 s_off:		.asciz "off"
 s_gus:		.asciz "gus"
+s_gusmax:	.asciz "gusmax"
 s_sb16:		.asciz "sb16"
 s_o64rate:	.asciz "O64RATE="
+s_o64lead:	.asciz "O64LEAD="
 
 	.text
 
@@ -144,6 +149,15 @@ snd_init:
 	movl $10, %ecx
 	call parse_num
 	movl %eax, snd_force
+1:	movl $s_o64lead, %eax		# O64LEAD=frames: lead cap n + that
+	call env_get
+	testl %eax, %eax
+	jz 1f
+	movl %eax, %esi
+	movl $10, %ecx
+	call parse_num
+	incl %eax
+	movl %eax, snd_lead
 1:	movl $s_o64snd, %eax		# O64SND=...
 	call env_get
 	movl %eax, %esi
@@ -152,16 +166,24 @@ snd_init:
 	movl $s_off, %edx
 	call str_is
 	jnc 9f
+	movl $s_gusmax, %edx
+	call str_is
+	jnc 2f
 	movl $s_gus, %edx
 	call str_is
 	jnc 3f
 	movl $s_sb16, %edx
 	call str_is
 	jnc 4f
-5:	call gus_detect			# default: the first card found
+5:	call gm_detect			# default: the first card found
+	testl %eax, %eax
+	jnz 8f
+	call gus_detect
 	testl %eax, %eax
 	jnz 8f
 4:	call sb_detect
+	jmp 7f
+2:	call gm_detect
 	jmp 7f
 3:	call gus_detect
 7:	testl %eax, %eax
@@ -235,11 +257,18 @@ snd_play:
 	call snd_restart
 3:	incl snd_hdr+SH_NBUF
 	call snd_poll
-	leal (%ebx,%ebx), %ebp		# lead cap
+	leal (%ebx,%ebx), %ebp		# lead cap: 2n, at least MINLEAD
 	cmpl $MINLEAD, %ebp
 	jae 4f
 	movl $MINLEAD, %ebp
-4:	movl snd_W, %eax		# room?
+4:	movl snd_lead, %eax		# or n + O64LEAD
+	testl %eax, %eax
+	jz 12f
+	leal -1(%ebx,%eax), %ebp
+12:	cmpl $RING - 64, %ebp
+	jbe 13f
+	movl $RING - 64, %ebp
+13:	movl snd_W, %eax		# room?
 	addl %ebx, %eax
 	subl snd_P, %eax
 	cmpl %ebp, %eax
@@ -427,6 +456,33 @@ snd_poll:
 	popl %edi
 	popl %esi
 	popl %ebx
+	ret
+
+# ring_write(eax=ring pos, edx=src, ecx=frames) / ring_played(eax=ring
+# pos, ecx=frames): drivers whose card plays the host ring itself (SB16,
+# CS4231): copy in; record (debug) and zero behind the card
+	.globl ring_write, ring_played
+ring_write:
+	pushl %esi
+	pushl %edi
+	movl snd_buf, %edi
+	leal (%edi,%eax,4), %edi
+	movl %edx, %esi
+	rep movsl
+	popl %edi
+	popl %esi
+	ret
+ring_played:
+	pushl %edi
+	pushl %ecx
+	movl snd_buf, %edi
+	leal (%edi,%eax,4), %edi
+	movl %edi, %edx
+	call snd_cap
+	popl %ecx
+	xorl %eax, %eax
+	rep stosl
+	popl %edi
 	ret
 
 # snd_cap(edx=frames, ecx=count) / snd_capz(ecx=count) -- record played
