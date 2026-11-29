@@ -918,7 +918,17 @@ rec_block:
 	.globl jit_flush
 jit_flush:
 	pushl %edi
-	DMSG "cpu: code cache flush\n"
+	DMSG "cpu: code cache flush jit "
+	DHEX jit_ptr
+	DMSG " cold "
+	DHEX cold_ptr
+	DMSG " units "
+	DHEX nunits
+	DMSG " full "
+	DHEX jit_full
+	DMSG " req "
+	DHEX jit_flush_req
+	DNL
 	movl $blk_tab, %edi
 	movl $RDRAM_SIZE/4, %ecx
 	xorl %eax, %eax
@@ -1121,8 +1131,8 @@ trace_pc:
 # instructions, fast-path host instructions, plog index of the guest words}
 # (32 bytes); the exit template increments count.  tools/jitprof.py reads
 # prof.bin / plog.bin from a --state-at dump.
-	.set PROF_MAX, 1 << 20
-	.set PLOG_MAX, 1 << 22
+	.set PROF_MAX, 1 << 22
+	.set PLOG_MAX, 1 << 24
 	.bss
 	.balign 32
 	.globl prof_tab, prof_n, plog, plog_n

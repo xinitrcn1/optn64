@@ -33,6 +33,7 @@
 
 	.bss
 	.balign 4
+	.globl lead, nlead
 lead:		.space MAXL*4		# sorted leader addresses (vaddr)
 nlead:		.space 4
 work:		.space MAXL*4
@@ -170,6 +171,7 @@ scan:
 	ja .Lscan_done
 	movl %esi, %eax
 	RD_INSN %eax
+	call opt_count
 	pushl %eax
 	call rec_decode
 	shll $4, %eax
@@ -179,7 +181,19 @@ scan:
 	jne 2f
 	addl $4, %esi
 	jmp .Lscan
-2:	cmpl $OK_END, %ecx
+2:	cmpl $OK_BR, %ecx		# branches and jumps: their delay slot too
+	jb 16f
+	cmpl $OK_JR, %ecx
+	ja 16f
+	leal 4(%esi), %ecx
+	IN_RAM %ecx
+	jae 16f
+	pushl %eax
+	movl 4(%esi), %eax
+	call opt_count
+	popl %eax
+16:	movzbl op_tab+8(%eax), %ecx	# kind again
+	cmpl $OK_END, %ecx
 	jne 3f
 	leal 4(%esi), %eax		# MTC0 & co: the rest after the dispatcher
 	call lead_add
@@ -273,6 +287,7 @@ emit_block:
 	movl $0, c_n
 	movl $0, c_host
 	movl $0, c_cu1
+	call opt_block_start
 .Leb:
 	movl cur, %ebx
 	cmpl lead(,%ebx,4), %esi
@@ -281,8 +296,8 @@ emit_block:
 	call lead_find
 	testl %eax, %eax
 	js 1f
-	movl %esi, %eax
-	call emit_to
+	movl %esi, %edx
+	call opt_goto
 	jmp .Leb_done
 1:	IN_RAM %esi
 	jb 2f
@@ -304,12 +319,9 @@ emit_block:
 	call emit_insn
 	addl $4, %esi
 	jmp .Leb
-3:	pushl %ecx
-	call opt_flush			# templates from here on
-	popl %ecx
-	cmpl $OK_END, %ecx
+3:	cmpl $OK_END, %ecx
 	jne 4f
-	call emit_cur			# MTC0 & co: back to the dispatcher
+	call emit_tpl_insn		# MTC0 & co: back to the dispatcher
 	leal 4(%esi), %edx
 	movl %edx, fv+K_ARG0*4
 	movl c_n, %edx
@@ -320,7 +332,7 @@ emit_block:
 	jmp .Leb_done
 4:	cmpl $OK_JX, %ecx
 	jne 5f
-	call emit_cur
+	call emit_tpl_insn
 	movl c_n, %edx
 	movl %edx, fv+K_CYC*4
 	movl $tpl_X_JX, %eax
@@ -343,7 +355,8 @@ emit_block:
 	shrl $26, %eax
 	cmpl $2, %eax			# J, not JAL
 	jne 6f
-15:	movl %esi, fv+K_PC*4
+15:	call opt_flush
+	movl %esi, fv+K_PC*4
 	movl $tpl_X_IDLE, %eax
 	call emit_tpl
 	addl $8, %esi
@@ -351,7 +364,7 @@ emit_block:
 6:	call try_fbranch		# compare branches and j: fused edges
 	testl %eax, %eax
 	jnz 12f
-	call emit_cur			# the branch itself (bflag / link / btarget)
+	call emit_tpl_insn		# the branch itself (bflag / link / btarget)
 	cmpl $OK_BRL, br_kind		# likely: not taken skips the delay slot
 	jne 7f
 	call new_label
@@ -469,7 +482,7 @@ try_fbranch:
 	je .Lfb_no
 2:	incl c_n			# the branch
 	call fb_delay
-	call opt_flush
+	call opt_flush_local
 	movl %ebx, %eax
 	movl %edi, %edx
 	movl br_tgt, %ecx
@@ -480,6 +493,7 @@ try_fbranch:
 	jmp .Lfb_yes
 .Lfb_likely:
 	incl c_n
+	call opt_flush_local		# both paths start from this state
 	call opt_brl_test		# not taken: skip the delay slot
 	pushl %eax
 	pushl c_host
@@ -838,7 +852,8 @@ try_fuse:
 	movl %ecx, fv+K_ARG0*4
 	movl $tpl_F_ADDSP, %eax
 	call emit_tpl
-7:	movl fz_n, %eax
+7:	call opt_reload_homes		# pops wrote gpr[]
+	movl fz_n, %eax
 	.ifdef DEBUG
 	incl fz_st_epi
 	addl %eax, fz_st_pop
@@ -981,10 +996,16 @@ emit_insn:
 	call opt_insn
 	testl %eax, %eax
 	jnz 1f
-	call opt_flush
-	jmp emit_cur
+	jmp emit_tpl_insn
 1:	incl c_n
 	ret
+
+# emit_tpl_insn -- the current instruction's template, cache written back
+# before and a home it writes reloaded after
+emit_tpl_insn:
+	call opt_flush
+	call emit_cur
+	jmp opt_after_tpl
 
 # ---- lui r, hi ; (addiu|ori r, r, lo) | (load|store at lo(r))
 .Llui:
@@ -1292,7 +1313,8 @@ unit_compile:
 	movl work(,%ecx,4), %eax
 	call scan
 	jmp 3b
-4:	movl nlead, %eax		# emission
+4:	call opt_pick_homes
+	movl nlead, %eax		# emission
 	movl %eax, nlbl
 	movl $0, nfx
 	xorl %ebx, %ebx

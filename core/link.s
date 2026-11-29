@@ -268,24 +268,65 @@ dbg_dump_state:
 	movl $65536*4+4, %ecx
 	call dbg_blob
 	.ifdef PROFILE
-	movl $n_prof, %eax
+	movb $'r', n_chunk+1		# profNN.bin / plogNN.bin, 4 MiB each
+	movb $'o', n_chunk+2
+	movb $'f', n_chunk+3
 	movl $prof_tab, %edx
 	movl prof_n, %ecx
 	shll $5, %ecx
-	call dbg_blob
-	movl $n_plog, %eax
+	call dbg_chunks
+	movb $'l', n_chunk+1
+	movb $'g', n_chunk+3
+	movb $'o', n_chunk+2
 	movl $plog, %edx
 	movl plog_n, %ecx
 	shll $2, %ecx
-	call dbg_blob
+	call dbg_chunks
 	.endif
 	ret
+
+	.ifdef PROFILE
+# dbg_chunks(edx=data, ecx=len) -- blobs n_chunk with NN = 00, 01, ...
+dbg_chunks:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	movl %edx, %esi
+	movl %ecx, %edi
+	xorl %ebx, %ebx
+1:	movl %ebx, %eax			# NN
+	movb $10, %cl
+	divb %cl
+	addb $'0', %al
+	addb $'0', %ah
+	movb %al, n_chunk+4
+	movb %ah, n_chunk+5
+	movl %edi, %ecx
+	cmpl $0x400000, %ecx
+	jbe 2f
+	movl $0x400000, %ecx
+2:	pushl %ecx
+	movl $n_chunk, %eax
+	movl %esi, %edx
+	call dbg_blob
+	popl %ecx
+	addl %ecx, %esi
+	subl %ecx, %edi
+	incl %ebx
+	testl %edi, %edi
+	jnz 1b
+	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+	.data
+n_chunk: .asciz "prof00.bin"
+	.text
+	.endif
 	.section .rodata
 n_rdram: .asciz "rdram.bin"
 n_cpu:	.asciz "cpu.bin"
 n_spmem: .asciz "spmem.bin"
 n_trace: .asciz "trace.bin"
-n_prof:	.asciz "prof.bin"
-n_plog:	.asciz "plog.bin"
 	.text
 	.endif

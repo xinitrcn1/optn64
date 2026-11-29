@@ -71,8 +71,9 @@ def dis(w):
 
 
 def load(prefix):
-    p = open(prefix + 'prof.bin', 'rb').read()
-    g = open(prefix + 'plog.bin', 'rb').read()
+    import glob
+    p = b''.join(open(f, 'rb').read() for f in sorted(glob.glob(prefix + 'prof??.bin')))
+    g = b''.join(open(f, 'rb').read() for f in sorted(glob.glob(prefix + 'plog??.bin')))
     recs = [struct.unpack_from('<IIIIi', p, k) for k in range(0, len(p), 32)]
     words = struct.unpack(f'<{len(g) // 4}I', g)
     return recs, words

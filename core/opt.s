@@ -289,7 +289,29 @@ call32:
 
 # ------------------------------------------------------------------ register cache
 
-# opt_reset -- empty cache (compiler start)
+# Homes: per unit, the guest registers used most (discovery counts them)
+# live in %ebx/%esi/%edi for the whole unit.  Entry stubs load them,
+# internal edges keep them, exits / yields / slow paths / template code
+# write the dirty ones back (template code that may write one reloads it).
+# A home holding a known constant (gk) has a stale register until the
+# constant is materialised.
+	.ifndef NHOME
+	.set NHOME,	1		# homes per unit (of %ebx %esi %edi)
+	.endif
+	.ifndef HOME_MIN
+	.set HOME_MIN,	4
+	.endif		# uses in the unit to deserve a home
+	.bss
+ohome:	.space 4		# host registers that are homes (mask)
+	.globl hdef
+hdef:	.space 4		# guest registers written in the unit (mask)
+ucnt:	.space 32*4		# guest register uses in the unit
+home_unit:	.space 4
+	.section .rodata
+home_regs:	.long EBX, ESI, EDI
+	.text
+
+# opt_reset -- empty cache, no homes (unit start, before discovery)
 	.globl opt_reset
 opt_reset:
 	xorl %ecx, %ecx
@@ -302,6 +324,7 @@ opt_reset:
 2:	movl $-1, gh(,%ecx,4)
 	movl $0, gk(,%ecx,4)
 	movl $0, gkd(,%ecx,4)
+	movl $0, ucnt(,%ecx,4)
 	incl %ecx
 	cmpl $32, %ecx
 	jb 2b
@@ -310,8 +333,119 @@ opt_reset:
 	movl $ESP, gh+29*4
 	movl $EBP, gh+30*4
 	movl $0, olock
+	movl $0, ohome
+	movl $0, hdef
 	movl $0, in_stub
 	movl $-1, o_skip
+	ret
+
+# opt_count(eax=insn) -- discovery saw this instruction (keeps registers)
+	.globl opt_count
+opt_count:
+	pushl %eax
+	pushl %ecx
+	pushl %edx
+	movl %eax, %ecx
+	shrl $21, %ecx
+	andl $31, %ecx
+	incl ucnt(,%ecx,4)
+	movl %eax, %ecx
+	shrl $16, %ecx
+	andl $31, %ecx
+	incl ucnt(,%ecx,4)
+	testl $0xFC000000, %eax
+	jnz 1f
+	movl %eax, %ecx
+	shrl $11, %ecx
+	andl $31, %ecx
+	incl ucnt(,%ecx,4)
+1:	call insn_dest
+	btsl %eax, hdef
+	popl %edx
+	popl %ecx
+	popl %eax
+	ret
+
+# opt_pick_homes -- after discovery: the most used registers get homes
+	.globl opt_pick_homes
+opt_pick_homes:
+	pushl %ebx
+	pushl %esi
+	.ifdef HOME_LO			# debugging: homes for units [HOME_LO, HOME_HI)
+	incl home_unit
+	cmpl $HOME_LO, home_unit
+	jbe 9f
+	cmpl $HOME_HI, home_unit
+	ja 9f
+	.endif
+	movl $0, ucnt			# never $zero, $sp, $fp
+	movl $0, ucnt+29*4
+	movl $0, ucnt+30*4
+	xorl %esi, %esi			# home index
+1:	cmpl $NHOME, %esi
+	jae 9f
+	xorl %ebx, %ebx			# best register
+	movl $HOME_MIN-1, %edx
+	movl $1, %ecx
+2:	cmpl ucnt(,%ecx,4), %edx
+	jae 3f
+	movl ucnt(,%ecx,4), %edx
+	movl %ecx, %ebx
+3:	incl %ecx
+	cmpl $32, %ecx
+	jb 2b
+	testl %ebx, %ebx
+	jz 9f
+	movl $0, ucnt(,%ebx,4)
+	movl home_regs(,%esi,4), %eax
+	movl %ebx, hg(,%eax,4)
+	movl %eax, gh(,%ebx,4)
+	btsl %eax, ohome
+	incl %esi
+	jmp 1b
+9:
+	.ifdef HOME_LO
+	cmpl $HOME_HI, home_unit
+	jne 10f
+	DMSG "homes: unit "
+	DHEX lead
+	DMSG " .. "
+	movl nlead, %eax
+	movl lead-4(,%eax,4), %eax
+	DHEX %eax
+	DMSG " ebx="
+	DHEX hg+EBX*4
+	DMSG " esi="
+	DHEX hg+ESI*4
+	DNL
+10:
+	.endif
+	popl %esi
+	popl %ebx
+	ret
+
+# opt_block_start -- a block body begins: homes hold their registers,
+# dirty if the unit writes them anywhere (unknown path here)
+	.globl opt_block_start
+opt_block_start:
+	xorl %ecx, %ecx
+1:	btl %ecx, ohome
+	jnc 2f
+	movl hg(,%ecx,4), %eax
+	xorl %edx, %edx
+	btl %eax, hdef
+	adcl $0, %edx
+	movl %edx, hd(,%ecx,4)
+2:	incl %ecx
+	cmpl $8, %ecx
+	jb 1b
+	xorl %ecx, %ecx
+3:	movl $0, gk(,%ecx,4)
+	movl $0, gkd(,%ecx,4)
+	incl %ecx
+	cmpl $32, %ecx
+	jb 3b
+	movl $0, olock
 	ret
 
 # touch(eax=host reg)
@@ -326,7 +460,7 @@ lock:
 	btsl %eax, olock
 	ret
 
-# h_evict(eax=host reg) -- write back if dirty, unlink
+# h_evict(eax=host reg, not a home) -- write back if dirty, unlink
 h_evict:
 	pushl %ebx
 	movl %eax, %ebx
@@ -346,33 +480,41 @@ h_evict:
 9:	popl %ebx
 	ret
 
-# h_alloc() -> eax = a free, unlocked host register (evicts the LRU one)
+# h_alloc() -> eax = a free host register: not locked, not a home
+# (evicts the least recently used one)
 h_alloc:
 	pushl %ebx
 	pushl %esi
+	movl olock, %ecx
+	orl ohome, %ecx
 	xorl %ebx, %ebx
 1:	movl alloc_order(,%ebx,4), %eax
-	btl %eax, olock
+	btl %eax, %ecx
 	jc 2f
 	cmpl $-1, hg(,%eax,4)
 	je 8f
 2:	incl %ebx
 	cmpl $4, %ebx
 	jb 1b
-	movl $-1, %esi			# LRU among unlocked
+	movl $-1, %esi			# LRU among the others
 	xorl %ebx, %ebx
-	movl $0x7FFFFFFF, %ecx
+	movl $0x7FFFFFFF, %edx
 3:	movl alloc_order(,%ebx,4), %eax
-	btl %eax, olock
+	btl %eax, %ecx
 	jc 4f
-	cmpl hage(,%eax,4), %ecx
+	cmpl hage(,%eax,4), %edx
 	jbe 4f
-	movl hage(,%eax,4), %ecx
+	movl hage(,%eax,4), %edx
 	movl %eax, %esi
 4:	incl %ebx
 	cmpl $4, %ebx
 	jb 3b
-	movl %esi, %eax
+	testl %esi, %esi		# all locked: take a locked one anyway (callers
+	jns 5f				# re-read operand locations after allocating)
+	movl ohome, %ecx
+	xorl %ebx, %ebx
+	jmp 3b
+5:	movl %esi, %eax
 	pushl %eax
 	call h_evict
 	popl %eax
@@ -387,26 +529,35 @@ h_alloc:
 g_read:
 	pushl %ebx
 	movl %eax, %ebx
+	cmpl $0, gk(,%ebx,4)
+	jne 1f
 	movl gh(,%ebx,4), %eax
 	testl %eax, %eax
 	jns 9f
-	call h_alloc
+	call h_alloc			# from memory
 	movl %ebx, hg(,%eax,4)
 	movl %eax, gh(,%ebx,4)
 	movl $0, hd(,%eax,4)
-	cmpl $0, gk(,%ebx,4)
-	jne 1f
 	pushl %eax
 	movl %ebx, %edx
 	call load_g
 	popl %eax
 	jmp 9f
-1:	pushl %eax			# constant: materialise, dirtiness moves along
+1:	movl gh(,%ebx,4), %eax		# constant: materialise
+	testl %eax, %eax
+	jns 2f
+	call h_alloc
+	movl %ebx, hg(,%eax,4)
+	movl %eax, gh(,%ebx,4)
+	movl gkd(,%ebx,4), %edx		# dirtiness moves along
+	movl %edx, hd(,%eax,4)
+	jmp 3f
+2:	movl $1, hd(,%eax,4)		# a home
+3:	pushl %eax
 	movl gv(,%ebx,4), %edx
 	call mov_ri
 	popl %eax
-	movl gkd(,%ebx,4), %edx
-	movl %edx, hd(,%eax,4)
+	movl $0, gk(,%ebx,4)
 	movl $0, gkd(,%ebx,4)
 9:	pushl %eax
 	call touch
@@ -444,6 +595,8 @@ g_const:
 	movl gh(,%eax,4), %ecx
 	testl %ecx, %ecx
 	js 1f
+	btl %ecx, ohome			# a home keeps its register (stale now)
+	jc 1f
 	movl $-1, hg(,%ecx,4)		# its old register value is dead
 	movl $0, hd(,%ecx,4)
 	movl $-1, gh(,%eax,4)
@@ -458,9 +611,11 @@ g_const:
 g_src:
 	testl %eax, %eax
 	jz 3f
+	cmpl $0, gk(,%eax,4)
+	jne 1f
 	movl gh(,%eax,4), %edx
 	testl %edx, %edx
-	js 1f
+	js 2f
 	pushl %edx
 	pushl %eax
 	movl %edx, %eax
@@ -469,9 +624,7 @@ g_src:
 	popl %edx
 	xorl %ecx, %ecx
 	ret
-1:	cmpl $0, gk(,%eax,4)
-	je 2f
-	movl gv(,%eax,4), %edx
+1:	movl gv(,%eax,4), %edx
 	movl $1, %ecx
 	ret
 2:	leal gpr(,%eax,8), %edx
@@ -481,44 +634,135 @@ g_src:
 	movl $1, %ecx
 	ret
 
-# opt_flush -- write everything back and forget it (before template code
-# and block edges)
-	.globl opt_flush
-opt_flush:
+# opt_flush_local -- internal edges: write back and forget everything but
+# the homes; constants of homes go into their registers
+	.globl opt_flush_local
+opt_flush_local:
 	pushl %ebx
 	xorl %ebx, %ebx
 1:	cmpl $ESP, %ebx
 	je 2f
 	cmpl $EBP, %ebx
 	je 2f
+	btl %ebx, ohome
+	jc 2f
 	movl %ebx, %eax
 	call h_evict
 2:	incl %ebx
 	cmpl $8, %ebx
 	jb 1b
 	movl $1, %ebx
-3:	cmpl $0, gk(,%ebx,4)
+3:	cmpl $29, %ebx
 	je 4f
-	cmpl $0, gkd(,%ebx,4)
-	je 5f
+	cmpl $30, %ebx
+	je 4f
+	cmpl $0, gk(,%ebx,4)
+	je 4f
+	movl gh(,%ebx,4), %eax
+	testl %eax, %eax
+	js 5f
+	movl $1, hd(,%eax,4)		# a home: materialise
+	movl gv(,%ebx,4), %edx
+	call mov_ri
+	jmp 6f
+5:	cmpl $0, gkd(,%ebx,4)
+	je 6f
 	movl %ebx, %eax
 	movl gv(,%ebx,4), %edx
 	call storei_g
-5:	movl $0, gk(,%ebx,4)
+6:	movl $0, gk(,%ebx,4)
 	movl $0, gkd(,%ebx,4)
 4:	incl %ebx
-	cmpl $29, %ebx
+	cmpl $32, %ebx
 	jb 3b
-	cmpl $0, gk+31*4
-	je 6f
-	movl $31, %eax
-	movl gv+31*4, %edx
-	cmpl $0, gkd+31*4
-	je 7f
-	call storei_g
-7:	movl $0, gk+31*4
-	movl $0, gkd+31*4
-6:	movl $0, olock
+	movl $0, olock
+	popl %ebx
+	ret
+
+# opt_flush -- before template code and exits: also write the dirty homes
+# back (they stay valid in their registers)
+	.globl opt_flush
+opt_flush:
+	call opt_flush_local
+	pushl %ebx
+	xorl %ebx, %ebx
+1:	btl %ebx, ohome
+	jnc 2f
+	cmpl $0, hd(,%ebx,4)
+	je 2f
+	movl %ebx, %eax
+	movl hg(,%ebx,4), %edx
+	call store_g
+	movl $0, hd(,%ebx,4)
+2:	incl %ebx
+	cmpl $8, %ebx
+	jb 1b
+	popl %ebx
+	ret
+
+# opt_after_tpl -- template code ran: reload a home it may have written
+	.globl opt_after_tpl
+opt_after_tpl:
+	movl c_insn, %eax
+	call insn_dest
+	testl %eax, %eax
+	jz 9f
+	movl gh(,%eax,4), %ecx
+	testl %ecx, %ecx
+	js 9f
+	btl %ecx, ohome
+	jnc 9f
+	movl $0, hd(,%ecx,4)
+	movl %eax, %edx
+	movl %ecx, %eax
+	jmp load_g
+9:	ret
+
+# opt_reload_homes -- gpr[] was written behind the cache (epilogue pops)
+	.globl opt_reload_homes
+opt_reload_homes:
+	pushl %ebx
+	xorl %ebx, %ebx
+1:	btl %ebx, ohome
+	jnc 2f
+	movl $0, hd(,%ebx,4)
+	movl %ebx, %eax
+	movl hg(,%ebx,4), %edx
+	call load_g
+2:	incl %ebx
+	cmpl $8, %ebx
+	jb 1b
+	popl %ebx
+	ret
+
+# store_homes / load_homes -- every home written in the unit to gpr[] /
+# every home from gpr[] (yields and entry stubs)
+store_homes:
+	pushl %ebx
+	xorl %ebx, %ebx
+1:	btl %ebx, ohome
+	jnc 2f
+	movl hg(,%ebx,4), %edx
+	btl %edx, hdef
+	jnc 2f
+	movl %ebx, %eax
+	call store_g
+2:	incl %ebx
+	cmpl $8, %ebx
+	jb 1b
+	popl %ebx
+	ret
+load_homes:
+	pushl %ebx
+	xorl %ebx, %ebx
+1:	btl %ebx, ohome
+	jnc 2f
+	movl hg(,%ebx,4), %edx
+	movl %ebx, %eax
+	call load_g
+2:	incl %ebx
+	cmpl $8, %ebx
+	jb 1b
 	popl %ebx
 	ret
 
@@ -535,6 +779,8 @@ opt_sync:
 	movl hg(,%ebx,4), %edx
 	testl %edx, %edx
 	js 2f
+	cmpl $0, gk(,%edx,4)		# stale home under a constant
+	jne 2f
 	cmpl $0, hd(,%ebx,4)
 	je 2f
 	movl %ebx, %eax
@@ -1218,10 +1464,26 @@ fold_alu:
 	movl $7, xr
 	movl $RDRAM_SIZE, xi
 	call E_RI
-	movl $2, %eax			# jb fast
+	movl $3, %eax			# jae slow (cold)
 	call jcc32
 	movl %eax, o_P1
-	movl $1, in_stub		# ---- slow path
+	movl o_kind, %ecx		# byte / halfword: word-native address
+	movl load_xor(,%ecx,4), %eax
+	testl %eax, %eax
+	jz 3f
+	movl %eax, xi
+	movl $6, xr
+	movl $EAX, xm
+	call E_RI
+3:	movl o_kind, %ecx		# mov* KSEG0(%eax), %h
+	movl load_op(,%ecx,4), %eax
+	movl %eax, xo
+	movl o_H, %eax
+	movl %eax, xr
+	movl $EAX, xm
+	movl $KSEG0, xa
+	call E_RM
+	call cold_begin			# ---- slow path
 	movl o_H, %eax			# the destination's old value is dead
 	cmpl o_B, %eax			# (unless it is the base)
 	je 16f
@@ -1255,29 +1517,7 @@ fold_alu:
 	movl $0, %ecx
 	movl $EAX, %edx
 	call mov_desc
-	call jmp32
-	movl %eax, o_P2
-	movl $0, in_stub		# ---- fast path
-	movl o_P1, %eax
-	call patch_here
-	movl o_kind, %ecx		# byte / halfword: word-native address
-	movl load_xor(,%ecx,4), %eax
-	testl %eax, %eax
-	jz 3f
-	movl %eax, xi
-	movl $6, xr
-	movl $EAX, xm
-	call E_RI
-3:	movl o_kind, %ecx		# mov* KSEG0(%eax), %h
-	movl load_op(,%ecx,4), %eax
-	movl %eax, xo
-	movl o_H, %eax
-	movl %eax, xr
-	movl $EAX, xm
-	movl $KSEG0, xa
-	call E_RM
-	movl o_P2, %eax
-	call patch_here
+	call cold_end
 	jmp .Lyes
 
 .Lload_sp:				# base $sp: one host load
@@ -1368,10 +1608,11 @@ fold_alu:
 	call od
 	xorl %eax, %eax
 	call ob
-	movl $4, %eax			# je fast
+	movl $5, %eax			# jne slow (cold)
 	call jcc32
 	movl %eax, o_P1
-	movl $1, in_stub		# ---- slow path
+	call st_fast
+	call cold_begin			# ---- slow path
 	call opt_sync
 	movl o_rt, %eax			# value -> %edx
 	call g_src
@@ -1391,14 +1632,7 @@ fold_alu:
 	movl store_helper-24(,%ecx,4), %eax
 	call call32
 	call reload_ecx
-	call jmp32
-	movl %eax, o_P2
-	movl $0, in_stub		# ---- fast path
-	movl o_P1, %eax
-	call patch_here
-	call st_fast
-	movl o_P2, %eax
-	call patch_here
+	call cold_end
 	jmp .Lyes
 
 # st_fast -- the direct store of the general case: word to off(base);
@@ -1571,30 +1805,9 @@ st_sp_op:
 	call E_RA
 	movl $1, %eax
 	call ob
-	movl $4, %eax			# jz fast
+	movl $5, %eax			# jnz slow (cold)
 	call jcc32
 	movl %eax, o_P1
-	movl $1, in_stub		# ---- slow path
-	call opt_sync
-	xorl %ecx, %ecx			# value -> %edx
-	movl o_bval, %edx
-	movl $EDX, %eax
-	call mov_desc
-	movl $EAX, %eax
-	movl o_aval, %edx
-	call mov_ri
-	movl $ECX, %eax
-	movl c_epc, %edx
-	call mov_ri
-	movl o_kind, %ecx
-	movl store_helper-24(,%ecx,4), %eax
-	call call32
-	call reload_ecx
-	call jmp32
-	movl %eax, o_P2
-	movl $0, in_stub		# ---- fast path
-	movl o_P1, %eax
-	call patch_here
 	movl o_bval, %eax		# store
 	movl %eax, xr
 	movl o_aval, %eax
@@ -1614,8 +1827,23 @@ st_sp_op:
 	popl %eax
 4:	movl %eax, xa
 	call E_RA
-	movl o_P2, %eax
-	call patch_here
+	call cold_begin			# ---- slow path
+	call opt_sync
+	xorl %ecx, %ecx			# value -> %edx
+	movl o_bval, %edx
+	movl $EDX, %eax
+	call mov_desc
+	movl $EAX, %eax
+	movl o_aval, %edx
+	call mov_ri
+	movl $ECX, %eax
+	movl c_epc, %edx
+	call mov_ri
+	movl o_kind, %ecx
+	movl store_helper-24(,%ecx,4), %eax
+	call call32
+	call reload_ecx
+	call cold_end
 	jmp .Lyes
 
 	.section .rodata
@@ -1634,7 +1862,7 @@ store_align:	.long 3, 1, 0
 # Paths that almost never run (slice-end yields) go to a separate area, so
 # the hot path of a block can fall straight into the next block.
 
-	.set COLD_SIZE,		0x00400000
+	.set COLD_SIZE,		0x01000000
 	.section .jit, "awx", @nobits
 	.balign 64
 jitc:		.space COLD_SIZE
@@ -1679,6 +1907,9 @@ cold_off:
 # exit_pc(eax=guest pc) -- leave compiled code for the dispatcher at pc
 # (the register cache is written back already)
 exit_pc:
+	pushl %eax
+	call store_homes
+	popl %eax
 	movl %eax, fv+K_ARG0*4
 	movl $tpl_X_PCEXIT, %eax
 	jmp emit_tpl
@@ -1751,7 +1982,7 @@ opt_goto:
 	pushl %esi
 	movl %eax, %ebx
 	movl %edx, %esi
-	call opt_flush
+	call opt_flush_local
 	movl cur, %eax			# next block: fall through
 	incl %eax
 	cmpl %eax, %ebx
@@ -2024,11 +2255,18 @@ opt_entry:
 	movl $0, c_blk
 	call prof_begin
 	movl $1, %eax
+	xorl %ecx, %ecx
+1:	btl %ecx, ohome
+	adcl $0, %eax
+	incl %ecx
+	cmpl $8, %ecx
+	jb 1b
 	call prof_end
 	popl c_blk
 	popl c_host
 	popl c_n
 	.endif
+	call load_homes
 	call jmp32
 	pushl %eax
 	movl %esi, %edx			# rel32 to the body
@@ -2041,3 +2279,23 @@ opt_entry:
 	popl %esi
 	popl %ebx
 	ret
+
+# cold_begin -- the fast path is done (here is where the slow path comes
+# back to): continue in the cold area, where the jcc at o_P1 lands
+	.bss
+cold_back:	.space 4
+	.text
+cold_begin:
+	movl jit_ptr, %eax
+	movl %eax, cold_back
+	call cold_on
+	movl o_P1, %eax
+	jmp patch_here
+# cold_end -- jmp back to the main path, leave the cold area
+cold_end:
+	call jmp32
+	movl cold_back, %edx
+	subl %eax, %edx
+	subl $4, %edx
+	movl %edx, (%eax)
+	jmp cold_off
