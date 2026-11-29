@@ -733,6 +733,21 @@ hle_emit:
 	movl hle_host(,%eax,4), %ecx	# (its own host instructions, estimated)
 	addl %ecx, c_host
 	addl %ecx, c_cat+12
+	.ifdef PROFILE			# Yay0: a record it adds its own work to
+	cmpl $6, %eax
+	jne 3f
+	pushl %eax
+	HPUSH
+	movl $0, c_n
+	HZERO
+	movl $1, c_host
+	movl $0, fv+K_CYC*4
+	call prof_new
+	movl %eax, yay0_rec
+	HPOP
+	popl %eax
+3:
+	.endif
 	movl hle_fn(,%eax,4), %eax
 	call opt_hle_call		# -> eax = rel32 of its "declined" jz
 	pushl %eax

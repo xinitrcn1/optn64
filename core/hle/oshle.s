@@ -32,13 +32,23 @@ hle_sigs:
 	.long 0x10c0001a, 0x00a03825, 0x10850018, 0x00a4082a, 0x54200008
 	.long 0x28c10010, 0x00861020, 0x00a2082a, 0x50200004, 0x28c10010
 	.long 0x1000005b
+	.long 6, 43	# Yay0 decoder (Paper Mario)
+	.long 0x8c980004, 0x8c870008, 0x8c99000c, 0x0000302d, 0x0305c020
+	.long 0x00e43820, 0x0324c820, 0x20840010, 0x14c00004, 0x00000000
+	.long 0x8c880000, 0x24060020, 0x20840004, 0x0100482a, 0x11200006
+	.long 0x00000000, 0x832a0000, 0x23390001, 0xa0aa0000, 0x1000000e
+	.long 0x20a50001, 0x94ea0000, 0x20e70002, 0x000a5b02, 0x314a0fff
+	.long 0x1160000d, 0x00aa4822, 0x216b0002, 0x812affff, 0x216bffff
+	.long 0x21290001, 0xa0aa0000, 0x1560fffb, 0x20a50001, 0x00084040
+	.long 0x14b8ffe4, 0x20c6ffff, 0x03e00008, 0x00000000, 0x932b0000
+	.long 0x23390001, 0x1000fff2, 0x216b0012
 	.long 0
 	.globl hle_fn
-hle_fn:	.long 0, 0, hle_bzero, hle_bcopy, os_dispatch, os_yield	# by kind
+hle_fn:	.long 0, 0, hle_bzero, hle_bcopy, os_dispatch, os_yield, hle_yay0	# by kind
 	.globl hle_cyc
-hle_cyc:	.long 8, 8, 8, 8, 100, 170	# cycles charged per kind
+hle_cyc:	.long 8, 8, 8, 8, 100, 170, 8	# cycles charged per kind
 	.globl hle_host
-hle_host:	.long 0, 0, 40, 60, 500, 700	# host instructions a call costs
+hle_host:	.long 0, 0, 40, 60, 500, 700, 40	# host instructions a call costs
 					# (estimates; for the profile ratio)
 	.text
 
@@ -714,3 +724,210 @@ os_yield:
 	popl %esi
 	popl %ebx
 	ret
+
+# ------------------------------------------------------------------ Yay0
+# hle_yay0 -- the Yay0 decoder (a0 = compressed data, a1 = destination):
+# header { "Yay0", size, link offset, chunk offset }, then 32-bit mask words
+# (1: a literal byte from the chunk stream; 0: a 16-bit link from the link
+# stream, length (link >> 12) + 2 or, if 0, chunk byte + 18, copied from
+# dst - (link & 0xFFF) - 1).  Word-native memory: byte a at host a ^ 3.
+# Every access stays inside RDRAM (physical addresses are masked).
+	.globl yay0_rec
+	.bss
+yay0_rec:	.space 4		# profile builds: record counting its work
+y0_end:	.space 4
+y0_dst:	.space 4
+	.text
+	.ifdef YAY0_CHECK
+	.set DSTB, y0_shadow
+	.else
+	.set DSTB, rdram
+	.endif
+	.macro RB reg, dst		# \dst = byte at physical \reg (zero-extended)
+	movl \reg, %edx
+	andl $RDRAM_SIZE-1, %edx
+	xorl $3, %edx
+	movzbl rdram(%edx), \dst
+	.endm
+hle_yay0:
+	.ifdef YAY0_CHECK
+	call y0_compare			# the previous call's two results
+	.endif
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	pushl %ebp
+	movl gpr+4*8, %eax		# compressed data: the 16-byte header
+	movl $16, %ecx
+	call rd_range
+	jc 9f
+	movl %eax, %esi			# esi = src (physical)
+	movl rdram+4(%esi), %ecx	# size
+	movl gpr+5*8, %eax
+	call rd_range
+	jc 9f
+	movl %eax, %edi			# edi = dst (physical)
+	movl %ecx, %eax
+	addl %edi, %eax
+	movl %eax, y0_end
+	movl %edi, y0_dst
+	movl rdram+8(%esi), %ebx
+	addl %esi, %ebx			# ebx = link stream
+	movl rdram+12(%esi), %ebp
+	addl %esi, %ebp			# ebp = chunk stream
+	addl $16, %esi			# esi = mask words
+	xorl %ecx, %ecx			# ch = bits left; mask kept in y0 below
+	testl %eax, %eax
+	cmpl %edi, y0_end
+	je 8f
+1:	testb %cl, %cl			# a new mask word
+	jnz 2f
+	movl %esi, %eax
+	andl $RDRAM_SIZE-4, %eax
+	movl rdram(%eax), %eax
+	movl %eax, y0_mask
+	addl $4, %esi
+	movb $32, %cl
+2:	testl $0x80000000, y0_mask
+	jz 3f
+	RB %ebp, %eax			# literal
+	incl %ebp
+	movl %edi, %edx
+	andl $RDRAM_SIZE-1, %edx
+	xorl $3, %edx
+	movb %al, DSTB(%edx)
+	incl %edi
+	jmp 6f
+3:	movl %ebx, %edx			# link: 16 bits at physical ebx
+	andl $RDRAM_SIZE-2, %edx
+	xorl $2, %edx
+	movzwl rdram(%edx), %eax
+	addl $2, %ebx
+	pushl %ecx
+	movl %eax, %ecx
+	shrl $12, %ecx			# length code
+	andl $0xFFF, %eax
+	pushl %esi
+	movl %edi, %esi
+	subl %eax, %esi
+	decl %esi			# esi = source
+	testl %ecx, %ecx
+	jnz 4f
+	RB %ebp, %ecx			# long: chunk byte + 18
+	incl %ebp
+	addl $18, %ecx
+	jmp 5f
+4:	addl $2, %ecx
+5:	movl %esi, %edx			# copy (may overlap: byte by byte)
+	andl $RDRAM_SIZE-1, %edx
+	xorl $3, %edx
+	movzbl DSTB(%edx), %eax
+	incl %esi
+	movl %edi, %edx
+	andl $RDRAM_SIZE-1, %edx
+	xorl $3, %edx
+	movb %al, DSTB(%edx)
+	incl %edi
+	decl %ecx
+	jnz 5b
+	popl %esi
+	popl %ecx
+6:	shll $1, y0_mask
+	decb %cl
+	cmpl y0_end, %edi
+	jne 1b
+8:
+	.ifdef YAY0_CHECK		# decoded into the shadow: let the guest
+	movl %edi, y0_cend		# decode too, compare at the next call
+	movl $1, y0_pending
+	cmpl $10, y0_dumps		# and dump input / output for tools/yay0.py
+	jae 9f
+	movl y0_dumps, %eax		# (y0inN / y0outN)
+	addb $'0', %al
+	movb %al, n_y0in+4
+	movb %al, n_y0out+5
+	incl y0_dumps
+	movl gpr+4*8, %edx
+	andl $RDRAM_SIZE-1, %edx
+	addl $rdram, %edx
+	movl $0x10000, %ecx
+	movl $n_y0in, %eax
+	call dbg_blob
+	movl y0_dst, %edx		# (whole words around the output)
+	andl $RDRAM_SIZE-4, %edx
+	movl y0_cend, %ecx
+	addl $3, %ecx
+	andl $RDRAM_SIZE-4, %ecx
+	subl %edx, %ecx
+	addl $y0_shadow, %edx
+	movl $n_y0out, %eax
+	call dbg_blob
+	jmp 9f
+	.endif
+	movl y0_dst, %eax		# written range: code tracking, a charge
+	movl %edi, %ecx
+	subl %eax, %ecx
+	pushl %ecx
+	call code_range_written
+	popl %ecx
+	.ifdef PROFILE			# (about 8 host instructions per byte)
+	movl yay0_rec, %eax
+	testl %eax, %eax
+	jz 7f
+	leal (,%ecx,8), %edx
+	addl %edx, (%eax)
+7:
+	.endif
+	shrl $3, %ecx
+	subl %ecx, cyc_left
+	movl $1, %eax
+	jmp 10f
+9:	xorl %eax, %eax
+10:	popl %ebp
+	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+	.bss
+y0_mask:	.space 4
+	.text
+
+	.ifdef YAY0_CHECK
+	.bss
+y0_shadow:	.space RDRAM_SIZE
+y0_pending:	.space 4
+y0_cend:	.space 4
+y0_bad:		.space 4
+y0_dumps:	.space 4
+	.data
+n_y0in:	.asciz "y0in0.bin"
+n_y0out: .asciz "y0out0.bin"
+	.bss
+	.text
+y0_compare:
+	cmpl $0, y0_pending
+	je 9f
+	movl $0, y0_pending
+	pushl %esi
+	movl y0_dst, %esi
+	xorl %ecx, %ecx
+1:	cmpl y0_cend, %esi
+	jae 2f
+	movl %esi, %edx
+	andl $RDRAM_SIZE-1, %edx
+	movb rdram(%edx), %al
+	cmpb y0_shadow(%edx), %al
+	je 3f
+	incl %ecx
+3:	incl %esi
+	jmp 1b
+2:	DMSG "yay0 check: "
+	DHEX y0_dst
+	DMSG " .. "
+	DHEX y0_cend
+	DMSG " bad bytes "
+	DHEX %ecx
+	DNL
+	popl %esi
+9:	ret
+	.endif
