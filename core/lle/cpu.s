@@ -38,6 +38,7 @@ ds_next:	.space 4		# the next one will be
 fcr31:		.space 4
 fcr0:		.space 4
 llbit:		.space 4
+exc_keep_ce:	.space 4
 c0_latch:	.space 8		# last value written to COP0 (unused regs read it)
 cyc_lo:		.space 4		# CPU cycles since power-on
 cyc_hi:		.space 4
@@ -239,9 +240,12 @@ exc_raise:
 	.endif
 	movl cop0+C0_CAUSE*4, %ecx
 	cmpl $EXC_CPU, %eax		# CE is only meaningful (kept) for CpU
-	je 5f
+	je 5f				# (and for exc_ri_ce)
+	cmpl $0, exc_keep_ce
+	jne 5f
 	andl $~0x30000000, %ecx
-5:	shll $2, %eax
+5:	movl $0, exc_keep_ce
+	shll $2, %eax
 	andl $~(0x7C | CAUSE_BD), %ecx
 	orl %eax, %ecx
 	movl $0x180, %edx		# general vector offset
@@ -299,6 +303,18 @@ exc_cpu:
 	orl %eax, %edx
 	movl %edx, cop0+C0_CAUSE*4
 	movl $EXC_CPU, %eax
+	jmp exc_raise
+
+# exc_ri_ce(eax = coprocessor) -- Reserved Instruction with Cause.CE set
+	.globl exc_ri_ce
+exc_ri_ce:
+	shll $28, %eax
+	movl cop0+C0_CAUSE*4, %edx
+	andl $~0x30000000, %edx
+	orl %eax, %edx
+	movl %edx, cop0+C0_CAUSE*4
+	movl $1, exc_keep_ce
+	movl $EXC_RI, %eax
 	jmp exc_raise
 
 	.globl exc_ri
