@@ -1104,7 +1104,7 @@ draw_tri:
 	addl $V_RV, %edx
 	addl $V_RV, %ecx
 	TSCP_BEGIN1
-	call raster_tri
+	call *rk_tri
 	TSCP_END1 tscp_ras
 .Ldt_out:
 	popl %ebp
@@ -1202,7 +1202,7 @@ cull_test:
 	addl $V_RV, %edx
 	addl $V_RV, %ecx
 	TSCP_BEGIN1
-	call raster_tri
+	call *rk_tri
 	TSCP_END1 tscp_ras
 5:	popl %esi
 	incl %esi

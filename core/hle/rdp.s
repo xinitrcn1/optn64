@@ -283,6 +283,7 @@ rc_tilesize:
 # LOADBLOCK: (lrs-uls+1) texels from TIMG row ult, column uls, into TMEM at
 # tile.tmem; every 64-bit word w is on line (w*dxt)>>11, odd lines swapped.
 rc_loadblock:
+	call *rk_tload			# raster kernel: TMEM about to load from TIMG
 	pushl %ebx
 	pushl %esi
 	pushl %edi
@@ -428,6 +429,7 @@ put32:
 # LOADTILE: rectangle [uls..lrs] x [ult..lrt] of TIMG into TMEM rows of
 # tile.line bytes; odd rows word-swapped.
 rc_loadtile:
+	call *rk_tload
 	TILEPTR %edx
 	pushl %ebx
 	pushl %esi
@@ -551,6 +553,7 @@ rc_loadtile:
 # LOADTLUT: 16-bit entries uls..lrs of TIMG to TMEM at tile.tmem, one
 # entry per 64-bit word (the hardware quadruples them; we keep the first).
 rc_loadtlut:
+	call *rk_tload
 	TILEPTR %edx
 	pushl %ebx
 	pushl %esi
@@ -598,7 +601,7 @@ rc_fillrect:
 	andl $0x3FF, %edx		# uly
 	pushl %edx
 	TSCP_BEGIN1
-	call raster_fillrect		# (esp): uly ulx lry lrx
+	call *rk_fillrect		# (esp): uly ulx lry lrx
 	TSCP_END1 tscp_ras
 	addl $16, %esp
 	ret
@@ -627,7 +630,7 @@ rc_texrectflip:
 	andl $0xFFF, %edx
 	pushl %edx			# uly
 	TSCP_BEGIN1
-	call raster_texrect		# (esp): uly ulx lry lrx tile flip
+	call *rk_texrect		# (esp): uly ulx lry lrx tile flip
 	TSCP_END1 tscp_ras
 	addl $24, %esp
 	ret

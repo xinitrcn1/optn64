@@ -261,25 +261,25 @@ vi_field:
 	call stats_field
 	.endif
 	TSCP_BEGIN
-	call vi_present
+	call *rk_present		# raster kernel (raster.s): show the image
 	TSCP_END tscp_vi
 	movl $EV_VI, %eax
 	movl field_cyc, %edx
 	jmp ev_schedule
 
-# vi_present -- scale the current RDRAM image to fb_pixels and publish it
+# vi_geom -- the shown image's size in framebuffer pixels from the VI
+# registers: vp_w, vp_h; eax = vp_bpp = bytes per pixel (2, 4), or 0 when
+# the VI is blank (vp_bpp then unchanged).  Also used by the DOS presenters.
 	.bss
+	.globl vp_w, vp_h, vp_bpp
 vp_w:	.space 4
 vp_h:	.space 4
 vp_xs:	.space 4			# source x step, 2.10 fixed
 vp_ys:	.space 4
 vp_bpp:	.space 4
 	.text
-vi_present:
-	pushl %ebx
-	pushl %esi
-	pushl %edi
-	pushl %ebp
+	.globl vi_geom
+vi_geom:
 	# output width from H_VIDEO * X_SCALE, height from V_VIDEO * Y_SCALE
 	movl vi_regs+9*4, %eax		# H_VIDEO: start << 16 | end
 	movl %eax, %edx
@@ -325,11 +325,26 @@ vi_present:
 	movl vi_regs, %eax		# STATUS type: 2 = 16 bpp, 3 = 32 bpp
 	andl $3, %eax
 	cmpl $2, %eax
-	jb .Lblank
-	movl $2, %ecx
+	jb 8f
+	movl $2, %eax
 	je 7f
-	movl $4, %ecx
-7:	movl %ecx, vp_bpp
+	movl $4, %eax
+7:	movl %eax, vp_bpp
+	ret
+8:	xorl %eax, %eax
+	ret
+
+# vi_present -- the CPU kernel's presenter: scale the current RDRAM image
+# to fb_pixels and publish it
+	.globl vi_present
+vi_present:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	pushl %ebp
+	call vi_geom
+	testl %eax, %eax
+	jz .Lblank
 
 	movl $fb_pixels, %edi
 	xorl %ebp, %ebp			# output y

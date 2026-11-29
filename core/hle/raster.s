@@ -76,6 +76,27 @@ mem_c:		.space 4
 
 	.text
 
+# ------------------------------------------------------------------ kernel interface
+
+# The raster kernel: what gfx.s, rdp.s and rcp.s call to draw and to show
+# a frame.  The CPU kernel (this file, and vi_present in rcp.s) is the
+# default; the DOS core's 3dfx driver (core/dos/voodoo.s) points these at
+# its own kernel, which hands what the hardware cannot do back to the CPU
+# kernel's entries.  Dispatch is per primitive, per TMEM load or per VI
+# field, never per pixel.
+	.data
+	.balign 4
+	.globl rk_tri, rk_texrect, rk_fillrect, rk_tload, rk_present
+rk_tri:		.long raster_tri	# (eax, edx, ecx = RV_* vertices)
+rk_texrect:	.long raster_texrect	# ([esp+4] uly ulx lry lrx (10.2) tile flip)
+rk_fillrect:	.long raster_fillrect	# ([esp+4] uly ulx lry lrx, pixels)
+rk_tload:	.long rk_none		# a TMEM load from TIMG follows (all
+					# registers preserved)
+rk_present:	.long vi_present	# VI field: show the current image
+	.text
+rk_none:
+	ret
+
 # ------------------------------------------------------------------ init
 
 	.globl raster_init
