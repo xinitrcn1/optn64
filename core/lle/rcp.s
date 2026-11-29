@@ -107,10 +107,19 @@ io_w_cart:
 	shrl $2, %eax
 	.endm
 
+# RDRAM registers as IPL3 leaves them (read back on hardware, with or
+# without the expansion pack; n64-systemtest tests/rdram_regs), repeating
+# every 0x40 bytes
 rdreg_r:
 	andl $0x3C, %eax
-	movl rdram_regs(%eax), %eax
+	movl rdreg_vals(%eax), %eax
 	ret
+	.section .rodata
+	.balign 4
+rdreg_vals:
+	.long 0xB4190010, 0, 0x2B3B1A0B, 0, 0, 0, 0x101C0A04, 0
+	.long 0, 0, 0, 0, 0, 0, 0, 0
+	.text
 rdreg_w:
 	andl $0x3C, %eax
 	movl %edx, rdram_regs(%eax)
