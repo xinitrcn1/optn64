@@ -85,10 +85,19 @@ time_now:
 	ret
 
 # count_now() -> eax = COP0 Count
+# Count runs at half the CPU clock; a write to it restarts the half-cycle
+# phase (n64-systemtest "Timing: Half cycle calibration")
 count_now:
-	call time_now
+	movl cyc_lo, %eax
+	movl cyc_hi, %edx
+	addl count_ph, %eax
+	adcl $0, %edx
+	shrdl $1, %edx, %eax
 	addl count_off, %eax
 	ret
+	.bss
+count_ph:	.space 4
+	.text
 
 # ev_schedule(eax=event, edx=ticks from now)
 	.globl ev_schedule
@@ -230,18 +239,38 @@ cpu_run:
 	testl %edx, %edx		# rt against this instruction's raw rs
 	jz 2f				# and rt fields, used or not
 	movl $0, ld_dest		# (n64-systemtest "CPU register dependency")
+	movl %ebx, %eax			# COP1 moves: rs is a sub-opcode;
+	shrl $26, %eax			# LWC1/LDC1/SWC1/SDC1: rt is an FPR
+	movzbl il_fields(%eax), %eax
+	testl $1, %eax
+	jz 5f
+	pushl %eax
 	movl %ebx, %eax
 	shrl $21, %eax
 	andl $31, %eax
 	cmpl %edx, %eax
+	popl %eax
 	je 3f
+5:	testl $2, %eax
+	jz 2f
 	movl %ebx, %eax
 	shrl $16, %eax
 	andl $31, %eax
 	cmpl %edx, %eax
 	jne 2f
 3:	incl %ecx
-2:	addl %ecx, cyc_lo
+2:	movl %ebx, %eax			# (D)MTC0 to Random, EntryLo0/1, 7 and
+	andl $0xFFC00000, %eax		# EntryHi takes two cycles
+	cmpl $0x40800000, %eax
+	je 6f
+	cmpl $0x40A00000, %eax
+	jne 7f
+6:	movl %ebx, %eax
+	shrl $11, %eax
+	andl $31, %eax
+	btl %eax, mtc0_slow
+	adcl $0, %ecx
+7:	addl %ecx, cyc_lo
 	adcl $0, cyc_hi
 	incl icount
 	movl %ebx, %eax
@@ -261,6 +290,13 @@ cpu_run:
 	movl %eax, ld_dest
 	jmp .Lstep
 	.section .rodata
+il_fields:				# fields an interlock compares: 1 rs, 2 rt
+	.byte 3,3,3,3,3,3,3,3, 3,3,3,3,3,3,3,3
+	.byte 3,2,3,3,3,3,3,3, 3,3,3,3,3,3,3,3	# COP1: rt only
+	.byte 3,3,3,3,3,3,3,3, 3,3,3,3,3,3,3,3
+	.byte 3,1,3,3,3,1,3,3, 3,1,3,3,3,1,3,3	# LWC1 LDC1 SWC1 SDC1: rs only
+	.balign 4
+mtc0_slow:	.long 0x0000048E		# Random EntryLo0 EntryLo1 7 EntryHi
 ld_prod:				# primary opcodes that load into rt
 	.byte 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0
 	.byte 1,0,0,0,0,0,0,0, 0,0,1,1,0,0,0,0	# COP0 (MFC0), LDL, LDR
@@ -640,8 +676,12 @@ c0_write:
 	call fetch_flush
 	jmp fpu_mode			# FR may have changed (fpu.s)
 .Lw_count:
+	movl cyc_lo, %eax
+	andl $1, %eax
+	movl %eax, count_ph
+	movl $0, count_off
 	pushl %ecx
-	call time_now
+	call count_now
 	popl %ecx
 	subl %eax, %ecx
 	movl %ecx, count_off

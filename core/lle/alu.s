@@ -785,7 +785,9 @@ jump_to:				# npc = edx:eax
 	movl %ecx, trace_ring+65536*4
 	.endif
 	ret
-branch_skip:
+branch_skip:				# a likely branch not taken: the skipped
+	addl $1, cyc_lo			# delay slot still takes its cycle
+	adcl $0, cyc_hi
 	movl npc, %eax
 	movl npc_hi, %edx
 	movl %eax, pc
