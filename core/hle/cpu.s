@@ -506,46 +506,31 @@ fill_fields:
 	andl $31, %eax
 	leal gpr(,%eax,8), %eax
 	movl %eax, fv+K_RS*4
-	movl %ebx, %eax			# rt / ft
+	movl %ebx, %eax			# rt
 	shrl $16, %eax
 	andl $31, %eax
-	pushl %eax
 	leal gpr(,%eax,8), %eax
 	movl %eax, fv+K_RT*4
-	movl (%esp), %eax
-	xorl %edx, %edx
-	call fpr_addr
-	movl %eax, fv+K_FT*4
-	popl %eax
-	movl $1, %edx
-	call fpr_addr
-	movl %eax, fv+K_FTD*4
-	movl %ebx, %eax			# rd / fs
+	movl %ebx, %eax			# rd
 	shrl $11, %eax
 	andl $31, %eax
-	pushl %eax
 	leal gpr(,%eax,8), %eax
 	movl %eax, fv+K_RD*4
-	movl (%esp), %eax
-	xorl %edx, %edx
-	call fpr_addr
-	movl %eax, fv+K_FS*4
-	popl %eax
-	movl $1, %edx
-	call fpr_addr
-	movl %eax, fv+K_FSD*4
-	movl %ebx, %eax			# sa / fd
+	movl %ebx, %eax			# sa
 	shrl $6, %eax
 	andl $31, %eax
 	movl %eax, fv+K_SA*4
-	pushl %eax
-	xorl %edx, %edx
-	call fpr_addr
-	movl %eax, fv+K_FD*4
-	popl %eax
-	movl $1, %edx
-	call fpr_addr
-	movl %eax, fv+K_FDD*4
+	movl %ebx, %eax			# FPR fields only for COP1-class instructions
+	shrl $26, %eax
+	cmpl $0x11, %eax
+	je 7f
+	andl $0x37, %eax		# lwc1 ldc1 swc1 sdc1
+	cmpl $0x31, %eax
+	je 7f
+	cmpl $0x35, %eax
+	jne 6f
+7:	call fill_fpr
+6:
 	movswl %bx, %eax		# immediates
 	movl %eax, fv+K_SIMM*4
 	sarl $31, %eax
@@ -603,6 +588,43 @@ fill_fields:
 	xorl $1, %eax
 	movl %eax, fv+K_SIMMH*4
 	popl %ebx
+	ret
+
+# fill_fpr(ebx=insn) -- FPR address fields (ft, fs, fd; 32/64-bit views)
+fill_fpr:
+	movl %ebx, %eax
+	shrl $16, %eax
+	andl $31, %eax
+	pushl %eax
+	xorl %edx, %edx
+	call fpr_addr
+	movl %eax, fv+K_FT*4
+	popl %eax
+	movl $1, %edx
+	call fpr_addr
+	movl %eax, fv+K_FTD*4
+	movl %ebx, %eax
+	shrl $11, %eax
+	andl $31, %eax
+	pushl %eax
+	xorl %edx, %edx
+	call fpr_addr
+	movl %eax, fv+K_FS*4
+	popl %eax
+	movl $1, %edx
+	call fpr_addr
+	movl %eax, fv+K_FSD*4
+	movl %ebx, %eax
+	shrl $6, %eax
+	andl $31, %eax
+	pushl %eax
+	xorl %edx, %edx
+	call fpr_addr
+	movl %eax, fv+K_FD*4
+	popl %eax
+	movl $1, %edx
+	call fpr_addr
+	movl %eax, fv+K_FDD*4
 	ret
 
 # select_tpl() -> eax = template for the current instruction: the first

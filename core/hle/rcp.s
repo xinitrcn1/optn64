@@ -1223,6 +1223,15 @@ stats_field:
 	.ifdef HLE
 	DMSG " hle "
 	DHEX st_hle
+	DMSG " cc "
+	pushl %edx
+	movl st_cc, %eax		# compile cycles per guest instruction
+	movl st_cc+4, %edx
+	cmpl $0, st_ci
+	je 7f
+	divl st_ci
+7:	DHEX %eax
+	popl %edx
 	DMSG " fz "
 	DHEX fz_st_pro
 	DMSG "/"

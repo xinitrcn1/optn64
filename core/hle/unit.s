@@ -181,6 +181,9 @@ scan:
 1:	IN_RAM %esi
 	jae .Lscan_done
 	incl ninsn
+	.ifdef DEBUG
+	incl st_ci
+	.endif
 	cmpl $MAXINS, ninsn
 	ja .Lscan_done
 	movl %esi, %eax
@@ -535,8 +538,11 @@ hook_kind:	.space 4		# 0 none, 1 return at once
 unit_epc:	.space 4		# the unit's entry
 hp_cache:	.space 4
 	.ifdef DEBUG
-	.globl st_hle
+	.globl st_hle, st_cc, st_ci
 st_hle:		.space 4
+st_cc:		.space 8		# host cycles spent compiling units
+st_ci:		.space 4		# guest instructions they cover
+cc_t0:		.space 8
 	.endif
 	.text
 
@@ -2015,6 +2021,13 @@ unit_entry:
 	pushl %ebx
 	pushl %esi
 	movl %eax, %esi
+	.ifdef DEBUG			# compile time (rdtsc), for st_cc / st_ci
+	pushl %eax
+	rdtsc
+	movl %eax, cc_t0
+	movl %edx, cc_t0+4
+	popl %eax
+	.endif
 	cmpl $0, jit_full
 	jne 1f
 	movl jit_ptr, %eax
@@ -2049,6 +2062,13 @@ unit_entry:
 5:	call unit_compile
 	jmp 3b
 4:	movl $0, naot
+	.ifdef DEBUG
+	rdtsc
+	subl cc_t0, %eax
+	sbbl cc_t0+4, %edx
+	addl %eax, st_cc
+	adcl %edx, st_cc+4
+	.endif
 	leal -KSEG0(%esi), %edx
 	movl blk_tab(%edx), %eax
 	popl %esi
