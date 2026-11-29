@@ -1221,6 +1221,8 @@ stats_field:
 	DMSG " slowsw "
 	DHEX st_slow
 	.ifdef HLE
+	DMSG " hle "
+	DHEX st_hle
 	DMSG " fz "
 	DHEX fz_st_pro
 	DMSG "/"

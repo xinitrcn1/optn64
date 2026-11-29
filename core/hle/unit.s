@@ -311,7 +311,16 @@ emit_block:
 	HZERO
 	movl $0, c_cu1
 	call opt_block_start
-	movl cur, %eax			# what is live after each instruction
+	cmpl $0, hook_kind		# a hooked function's entry: native code
+	je 1f
+	cmpl $0, opt_fb
+	jne 1f
+	cmpl unit_epc, %esi
+	jne 1f
+	call hle_emit
+	addl $4, %esi
+	jmp .Leb_done
+1:	movl cur, %eax			# what is live after each instruction
 	call block_la
 	cmpl $0, opt_fb			# base checks (not in a fallback copy)
 	jne .Leb
@@ -512,6 +521,156 @@ block_prescan:
 9:	popl %esi
 	popl %ebx
 	ret
+
+# ------------------------------------------------------------------ OS HLE
+# A function that only runs cache instructions, ALU work on temporaries
+# ($at, $t0-$t9) and branches inside itself, and leaves only by jr $ra
+# (osInvalDCache, osInvalICache, osWritebackDCache[All] in every libultra
+# version) has no effect here: its entry returns at once.
+
+	.set TEMPS, (1 << 1) | (0xFF << 8) | (3 << 24)
+	.bss
+	.globl hook_kind, unit_epc
+hook_kind:	.space 4		# 0 none, 1 return at once
+unit_epc:	.space 4		# the unit's entry
+hp_cache:	.space 4
+	.ifdef DEBUG
+	.globl st_hle
+st_hle:		.space 4
+	.endif
+	.text
+
+# hle_probe -- after discovery: set hook_kind for the unit at unit_epc
+hle_probe:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	movl $0, hook_kind
+	movl $0, hp_cache
+	xorl %edi, %edi			# every block of the unit
+1:	cmpl nlead, %edi
+	jae 8f
+	movl lead(,%edi,4), %esi
+2:	cmpl lead(,%edi,4), %esi
+	je 3f
+	movl %esi, %eax			# next leader: block done
+	call lead_find
+	testl %eax, %eax
+	jns 7f
+3:	IN_RAM %esi
+	jae 9f
+	movl (%esi), %eax
+	call hp_plain
+	jnc 4f
+	addl $4, %esi
+	jmp 2b
+4:	movl (%esi), %eax		# a control transfer: its delay slot
+	call hp_ctl
+	jc 9f
+	leal 4(%esi), %ecx
+	IN_RAM %ecx
+	jae 9f
+	movl 4(%esi), %eax
+	call hp_plain
+	jnc 9f
+7:	incl %edi
+	jmp 1b
+8:	cmpl $0, hp_cache		# all fine, and it touches the caches
+	je 9f
+	movl $1, hook_kind
+	.ifdef DEBUG
+	incl st_hle
+	.endif
+9:
+	.ifdef HPDEBUG
+	cmpl $0x80062740, unit_epc
+	jne 10f
+	DMSG "probe "
+	DHEX unit_epc
+	DMSG " at "
+	DHEX %esi
+	DMSG " kind "
+	DHEX hook_kind
+	DMSG " nlead "
+	DHEX nlead
+	DNL
+10:
+	.endif
+	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+
+# hp_plain(eax=insn) -> CF set if allowed in a no-op function body
+hp_plain:
+	testl %eax, %eax		# nop
+	jz 8f
+	movl %eax, %ecx
+	shrl $26, %ecx
+	cmpl $0x2F, %ecx		# cache
+	jne 1f
+	movl $1, hp_cache
+	jmp 8f
+1:	pushl %eax
+	call ud_pure			# only writes its destination
+	popl %eax
+	jnc 9f
+	call insn_dest
+	testl %eax, %eax
+	jz 8f
+	btl %eax, tmp_mask
+	ret				# CF = a temporary
+8:	stc
+	ret
+9:	clc
+	ret
+
+# hp_ctl(eax=insn at esi) -> CF set if not acceptable: compare branches and
+# j must stay inside the unit, jr only $ra
+hp_ctl:
+	cmpl $0x03E00008, %eax		# jr $ra
+	je 8f
+	movl %eax, %ecx
+	shrl $26, %ecx
+	cmpl $2, %ecx			# j
+	jne 1f
+	andl $0x03FFFFFF, %eax
+	shll $2, %eax
+	leal 4(%esi), %edx
+	andl $0xF0000000, %edx
+	orl %edx, %eax
+	jmp 5f
+1:	pushl %eax
+	call br_kind_of			# beq bne blez bgtz bltz bgez (+ likely)
+	testl %eax, %eax
+	popl %eax
+	jz 9f
+	movswl %ax, %eax
+	leal 4(%esi,%eax,4), %eax
+	call lead_find
+	testl %eax, %eax
+	js 9f
+	leal 8(%esi), %eax		# fall-through inside too
+5:	call lead_find
+	testl %eax, %eax
+	js 9f
+8:	clc
+	ret
+9:	stc
+	ret
+
+	.section .rodata
+tmp_mask:	.long TEMPS
+	.text
+
+# hle_emit -- the hooked entry (cache written back): charge a token 8
+# cycles and return through the jr $ra path
+hle_emit:
+	movl $8, c_n
+	call opt_flush
+	movl $31, %eax
+	xorl %edx, %edx
+	jmp opt_jr
 
 # ------------------------------------------------------------------ liveness
 
@@ -1754,7 +1913,9 @@ unit_compile:
 	movl work(,%ecx,4), %eax
 	call scan
 	jmp 3b
-4:	call unit_liveness
+4:	movl %esi, unit_epc		# OS HLE: is the function a known no-op?
+	call hle_probe
+	call unit_liveness
 	call unit_weights
 	call opt_pick_homes
 	movl nlead, %eax		# emission
