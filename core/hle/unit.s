@@ -1267,7 +1267,14 @@ try_inline:
 	movl br_tgt, %eax		# a routine with a native replacement?
 	call inl_hook
 	testl %eax, %eax
-	jz 8f
+	jnz 10f
+	.ifndef NO_INL_LEAF
+	movl br_tgt, %eax		# a tiny leaf: its own instructions
+	call inl_leaf
+	testl %eax, %eax
+	jns inl_leaf_emit
+	.endif
+	jmp 8f
 10:	movl %eax, inl_kind
 	movl inl_nd, %ecx		# the unit depends on them
 	xorl %edx, %edx
@@ -1352,6 +1359,148 @@ try_inline:
 3:	movl $1, %eax
 	ret
 8:	xorl %eax, %eax
+	ret
+
+# inl_leaf(eax=target) -> eax = n (the leaf's instructions before its jr
+# ra), or -1: straight code the unit compiler handles in a block (no
+# branch, jump, COP0 write...), up to INL_LEAFN instructions, then jr ra
+# and its delay slot; nothing writes $fp or $ra, $sp only by addiu
+# $sp, $sp, imm summing to 0 (a trivial frame).  Its range is the
+# dependency (inl_range).
+	.set INL_LEAFN, 16
+inl_leaf:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	movl %eax, %esi
+	testl $3, %esi
+	jnz 8f
+	leal -KSEG0+4*INL_LEAFN+8(%esi), %eax
+	cmpl rdram_eff, %eax
+	ja 8f
+	xorl %edi, %edi			# $sp delta
+	xorl %ebx, %ebx			# i
+1:	movl (%esi,%ebx,4), %eax
+	cmpl $0x03E00008, %eax
+	je 2f
+	call inl_plain
+	jc 8f
+	incl %ebx
+	cmpl $INL_LEAFN, %ebx
+	jbe 1b
+	jmp 8f
+2:	movl 4(%esi,%ebx,4), %eax	# the delay slot
+	call inl_plain
+	jc 8f
+	testl %edi, %edi
+	jnz 8f
+	movl $0, inl_ng
+	movl %esi, %eax
+	leal 8(,%ebx,4), %edx
+	call inl_range
+	movl %ebx, %eax
+	jmp 9f
+8:	movl $-1, %eax
+9:	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+
+# inl_plain(eax=insn, edi=$sp delta) -> CF set if not fit for a leaf
+inl_plain:
+	pushl %eax
+	call rec_decode
+	shll $4, %eax
+	movzbl op_tab+8(%eax), %ecx
+	popl %eax
+	cmpl $OK_NORMAL, %ecx
+	jne 9f
+	movl %eax, %ecx
+	shrl $16, %ecx
+	cmpl $0x27BD, %ecx		# addiu $sp, $sp, imm
+	jne 1f
+	movswl %ax, %eax
+	addl %eax, %edi
+	clc
+	ret
+1:	call insn_ud			# writes $sp $fp $ra: no
+	testl $7 << 29, %edx
+	jnz 9f
+	clc
+	ret
+9:	stc
+	ret
+
+# inl_leaf_emit (from try_inline: eax = n, esi = the jal) -- link, delay
+# slot, the leaf's instructions with the register cache kept (EPC each
+# its own address, so a fault inside is the leaf's), jr ra counted, its
+# slot, the edge to the return point
+inl_leaf_emit:
+	pushl %eax
+	movl 4(%esi), %eax		# the jal's slot setting $ra: no
+	call insn_dest
+	cmpl $31, %eax
+	popl %eax
+	jne 5f
+	xorl %eax, %eax
+	ret
+5:	pushl %ebx
+	pushl %edi
+	movl %eax, %edi			# n
+	movl inl_nd, %ecx		# the unit depends on the leaf's words
+	movl inl_ga, %eax
+	movl %eax, inl_dl(,%ecx,4)
+	movl inl_gw, %eax
+	movl %eax, inl_dh(,%ecx,4)
+	incl inl_nd
+	.ifdef INLDEBUG
+	DMSG "inline leaf "
+	DHEX %edi
+	DMSG " at "
+	DHEX %esi
+	DMSG " -> "
+	DHEX br_tgt
+	DNL
+	.endif
+	call emit_tpl_insn		# the jal: link
+	leal 1(%esi), %eax
+	movl %eax, c_epc
+	leal 4(%esi), %eax
+	call decode_at
+	movl c_op, %ecx
+	cmpb $OK_NORMAL, 8(%ecx)
+	jne 1f
+	call emit_insn
+	jmp 2f
+1:	incl c_n
+2:
+	.ifdef INL_EDGE
+	call opt_flush
+	movl br_tgt, %eax
+	call opt_inl_edge
+	movl $0, c_n
+	.endif
+	movl br_tgt, %ebx		# the leaf
+3:	testl %edi, %edi
+	jz 4f
+	movl %ebx, c_epc
+	movl %ebx, %eax
+	call decode_at
+	call emit_insn
+	addl $4, %ebx
+	decl %edi
+	jmp 3b
+4:	incl c_n			# jr ra
+	leal 1(%ebx), %eax
+	movl %eax, c_epc
+	leal 4(%ebx), %eax
+	call decode_at
+	call emit_insn
+	popl %edi
+	popl %ebx
+	leal 8(%esi), %eax		# to the return point
+	call emit_to
+	movl $1, %eax
 	ret
 
 # ------------------------------------------------------------------ liveness
