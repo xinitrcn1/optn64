@@ -47,6 +47,11 @@ rdram_regs:	.space 16*4
 field_start:	.space 4
 field_cyc:	.space 4		# clock ticks per VI field
 pi_busy:	.space 4		# a cartridge DMA is in flight
+pd_len:		.space 4		# DMA block walk
+pd_dram:	.space 4
+pd_cart:	.space 4
+pd_first:	.space 4
+pd_stale:	.space 4
 pi_len:		.space 4		# its length in bytes
 field_no:	.space 4
 ai_busy:	.space 4		# buffers in the AI FIFO (0..2)
@@ -555,7 +560,13 @@ pi_w:
 	je 1f
 	cmpl $13, %eax
 	jae 2f
-	movl %edx, pi_regs(,%eax,4)
+	cmpl $0, %eax			# DRAM / cart address: bit 0 always clear
+	jne 3f
+	andl $0x00FFFFFE, %edx
+3:	cmpl $1, %eax
+	jne 4f
+	andl $~1, %edx
+4:	movl %edx, pi_regs(,%eax,4)
 2:	ret
 1:	testl $2, %edx			# clear interrupt
 	jz 2b
@@ -590,24 +601,98 @@ pi_done:
 	pushl %ebx
 	pushl %esi
 	pushl %edi
-	movl pi_len, %ebx		# ebx = length
-	movl pi_regs, %edi		# dram
-	andl $0x00FFFFFE, %edi
-	movl pi_regs+4, %esi		# cart
-	andl $0x1FFFFFFE, %esi
 	.ifdef DEBUG
 	incl st_pi
 	.endif
+	# The PI moves blocks of up to 128 bytes, less the RDRAM misalignment,
+	# never across a 2 KiB RDRAM page.  The first block loses its first
+	# `misalignment` bytes at the end (a hole), rounds a length one short
+	# of the block up, and when it is cut to under 8 bytes by the page end
+	# the next block is shortened by the misalignment too.  Odd lengths
+	# round up after the first block.  (n64-systemtest tests/cart_memory/
+	# dma.rs; model checked in work/pidma/model.py.)
+	movl pi_len, %eax
+	movl %eax, pd_len
+	movl pi_regs, %eax
+	andl $0x00FFFFFE, %eax
+	movl %eax, pd_dram
+	movl pi_regs+4, %eax
+	andl $0x1FFFFFFE, %eax
+	movl %eax, pd_cart
+	movl $1, pd_first
+	movl $-1, pd_stale
+1:	cmpl $0, pd_len
+	jle 9f
+	movl pd_dram, %edi
+	andl $7, %edi			# edi = misalignment
+	movl $128, %ecx			# ecx = nominal block
+	movl pd_stale, %eax
+	testl %eax, %eax
+	js 2f
+	subl %eax, %ecx
+	movl $-1, pd_stale
+	jmp 3f
+2:	subl %edi, %ecx
+3:	movl pd_len, %ebx		# ebx = cur = min(len, nominal)
+	cmpl %ecx, %ebx
+	jbe 4f
+	movl %ecx, %ebx
+4:	cmpl $0, pd_first
+	je 5f
+	decl %ecx
+	cmpl %ecx, %ebx
+	jne 5f
+	incl %ebx
+5:	movl pd_dram, %esi		# page end cut
+	andl $0x7FF, %esi
+	negl %esi
+	addl $0x800, %esi		# esi = bytes left in the page
+	xorl %edx, %edx			# edx = cut
+	cmpl %esi, %ebx
+	jbe 6f
+	movl %esi, %ebx
+	movl $1, %edx
+6:	subl %ebx, pd_len
+	testl $1, pd_len
+	jz 7f
+	incl pd_len
+7:	cmpl $0, pd_first		# first: cut to under 8 -> stale misalign
+	je 8f
+	testl %edx, %edx
+	jz 8f
+	cmpl $8, %esi
+	jae 8f
+	movl %edi, pd_stale
+8:	leal 1(%ebx), %eax		# cartridge bytes read
+	andl $~1, %eax
+	pushl %eax
+	cmpl $0, pd_first		# bytes written
+	je 10f
+	subl %edi, %ebx
+	jns 10f
+	xorl %ebx, %ebx
+10:	movl $0, pd_first
+	movl pd_cart, %esi
+	movl pd_dram, %edi
 	pushl %ebx
 	pushl %edi
 	call dma_from_cart
-	popl %eax			# invalidate compiled code in the range
+	popl %eax
 	popl %ecx
+	pushl %ecx
 	call code_range_written
-	movl pi_regs, %eax		# registers advance past the transfer
-	addl %ebx, %eax
+	popl %ebx
+	popl %eax
+	addl %eax, pd_cart
+	movl pd_dram, %eax
+	leal 7(%eax,%ebx), %eax
+	andl $~7, %eax
+	movl %eax, pd_dram
+	jmp 1b
+9:	movl pd_dram, %eax		# registers advance past the transfer
 	movl %eax, pi_regs
-	addl %ebx, pi_regs+4
+	movl pd_cart, %eax
+	movl %eax, pi_regs+4
 	movl $MI_PI, %eax
 	call mi_raise
 	popl %edi
