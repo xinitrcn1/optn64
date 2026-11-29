@@ -87,7 +87,7 @@ ev_on:		.space EV_N*4
 
 # compiler state
 	.balign 4
-	.globl fv
+	.globl fv, jit_ptr, c_n, c_epc, c_cu1, c_insn, c_op, c_pc
 fv:		.space K_COUNT*4	# hole values for emit_tpl
 jit_ptr:	.space 4
 c_pc:		.space 4		# address of the instruction being compiled
@@ -105,6 +105,7 @@ page_code:	.space RDRAM_SIZE/4096	# 1 if the RDRAM page holds compiled code
 
 	.section .jit, "awx", @nobits
 	.balign 64
+	.globl jit_end
 jit:		.space JIT_SIZE
 jit_end:
 
@@ -157,6 +158,15 @@ reschedule:
 	movl %edx, slice
 	movl %edx, cyc_left
 	popl %ebx
+	ret
+
+# slice_cut -- end the current slice now (time unchanged): chained code
+# yields at its next edge, e.g. so a raised interrupt is taken promptly
+	.globl slice_cut
+slice_cut:
+	movl cyc_left, %eax
+	subl %eax, slice
+	movl $0, cyc_left
 	ret
 
 # ev_schedule(eax=event, edx=delay) -- callable from guest code paths
@@ -267,14 +277,20 @@ cpu_run:
 	cmpl %eax, -4(%ecx)		# block was compiled for this vaddr?
 	jne .Lcompile
 	.ifdef DEBUG
+	incl st_disp
 	call trace_pc
 	.endif
 	call enter_code
 	jmp .Lloop
 
 .Lcompile:
-	call rec_block			# eax=vaddr edx=phys -> eax=code
-	movl %eax, %ecx
+	leal -0x80000000(%eax), %ecx	# KSEG0 RDRAM: compile the whole function
+	cmpl $RDRAM_SIZE, %ecx
+	jae 1f
+	call unit_entry
+	jmp 2f
+1:	call rec_block			# eax=vaddr edx=phys -> eax=code
+2:	movl %eax, %ecx
 	.ifdef DEBUG
 	movl pc, %eax
 	call trace_pc
@@ -405,7 +421,11 @@ emit_tpl:
 	jz 6f
 	andl $K_RELFLAG-1, %eax
 	movl fv(,%eax,4), %eax
-	addl (%edi), %eax
+	cmpl $0x10000, %eax		# a unit label: resolved when the unit is done
+	jae 7f
+	call fixup_add
+	jmp 5f
+7:	addl (%edi), %eax
 	subl %edi, %eax
 	movl %eax, (%edi)
 	jmp 5f
@@ -676,6 +696,7 @@ fetch:
 	jmp mem_r32
 
 # decode_at(eax=vaddr) -- fetch, decode, fill c_insn/c_op/fv
+	.globl decode_at, emit_cur
 decode_at:
 	movl %eax, c_pc
 	call fetch
@@ -756,8 +777,6 @@ rec_block:
 	movl %eax, jit_ptr
 	movl %eax, blk_tab(%edi)
 	movl %eax, %ebx			# ebx = entry
-	movl %edi, %eax
-	call code_protect
 	movl %esi, %eax			# block may not cross its page
 	andl $~0xFFF, %eax
 	addl $0x1000, %eax
@@ -863,6 +882,15 @@ rec_block:
 	call emit_exit
 
 .Ldone:
+	movl c_pc, %edx			# track the block's lines as a one-block unit
+	subl %esi, %edx
+	leal 8(%edi,%edx), %edx
+	movl %edi, %eax
+	pushl %edx
+	call mark_lines
+	popl %edx
+	movl %edi, %eax
+	call unit_register
 	movl %ebx, %eax
 	popl %edi
 	popl %esi
@@ -888,24 +916,8 @@ jit_flush:
 2:	incl %eax
 	cmpl $RDRAM_SIZE/4096, %eax
 	jb 1b
+	call unit_reset
 	movl $jit, jit_ptr
-	popl %edi
-	ret
-
-# code_invalidate(eax=phys) -- forget the blocks of an RDRAM page.  Their
-# code stays in the cache until the next flush, so a running block that
-# writes its own page returns safely.
-	.globl code_invalidate
-code_invalidate:
-	pushl %edi
-	andl $~0xFFF, %eax
-	pushl %eax
-	leal blk_tab(%eax), %edi
-	movl $1024, %ecx
-	xorl %eax, %eax
-	rep stosl
-	popl %eax
-	call code_unprotect
 	popl %edi
 	ret
 
@@ -1057,6 +1069,11 @@ jit_flush_req:	.space 4
 exc_logged:	.space 4
 	.globl st_irq
 st_irq:		.space 4
+	.globl st_disp, st_units, st_inval, st_slow
+st_disp:	.space 4
+st_units:	.space 4
+st_inval:	.space 4
+st_slow:	.space 4
 	.endif
 tlb_refill:	.space 4
 

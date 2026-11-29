@@ -130,7 +130,7 @@ mi_update:
 	jz 1f
 	orl $0x400, cop0+13*4		# Cause.IP2
 	movl $1, irq_check
-	ret
+	jmp slice_cut			# chained code yields at its next edge
 1:	andl $~0x400, cop0+13*4
 	ret
 
@@ -659,33 +659,6 @@ pi_dma_to_cart:
 	call mi_raise
 	popl %edi
 	popl %esi
-	popl %ebx
-	ret
-
-# code_range_written(eax=dram start, ecx=length) -- invalidate code pages
-	.globl code_range_written
-code_range_written:
-	pushl %ebx
-	pushl %esi
-	testl %ecx, %ecx
-	jz 3f
-	leal -1(%eax,%ecx), %esi
-	cmpl $RDRAM_SIZE, %esi
-	jb 0f
-	movl $RDRAM_SIZE-1, %esi
-0:	shrl $12, %esi			# last page
-	movl %eax, %ebx
-	shrl $12, %ebx			# first page
-1:	cmpl %esi, %ebx
-	ja 3f
-	cmpb $0, page_code(%ebx)
-	je 2f
-	movl %ebx, %eax
-	shll $12, %eax
-	call code_invalidate
-2:	incl %ebx
-	jmp 1b
-3:	popl %esi
 	popl %ebx
 	ret
 
@@ -1229,6 +1202,14 @@ stats_field:
 	DHEX mi_regs+12
 	DMSG " sp "
 	DHEX sp_regs+16
+	DMSG " disp "
+	DHEX st_disp
+	DMSG " units "
+	DHEX st_units
+	DMSG " inval "
+	DHEX st_inval
+	DMSG " slowsw "
+	DHEX st_slow
 	DMSG " si "
 	DHEX st_si
 	DMSG " joy "

@@ -445,9 +445,7 @@ phys_ptr_w:
 	shrl $12, %edx
 	cmpb $0, page_code(%edx)
 	je 2f
-	pushl %eax
-	call code_invalidate
-	popl %eax
+	call code_write			# line-level: only code lines invalidate
 2:	addl $rdram, %eax
 	ret
 1:	leal -0x10000000(%eax), %edx	# cartridge domain 1: drop
@@ -513,6 +511,9 @@ mem_r64:
 
 	.globl mem_w8, mem_w16, mem_w32, mem_w64
 mem_w32:
+	.ifdef DEBUG
+	incl st_slow
+	.endif
 	pushl %ebx
 	pushl %edx
 	movl $1, %edx
