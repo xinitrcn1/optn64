@@ -2029,6 +2029,9 @@ raster_fillrect:
 	movl prim_z, %eax
 	movl %eax, pix_z
 	call tp_prep_all
+	call fr_fast			# a whole rectangle of one colour?
+	testl %eax, %eax
+	jnz 9b
 	movl rc_y0, %ebp
 1:	cmpl rc_y1, %ebp
 	jge 9b
@@ -2044,6 +2047,198 @@ raster_fillrect:
 	jmp 2b
 3:	incl %ebp
 	jmp 1b
+
+# fr_fast -- a 1-cycle shaded fill rectangle into a 16-bit image without
+# depth, alpha compare or coverage: every pixel's inputs are the same
+# (shade 0, s = t = 0, constants), and the combiner reads no COMBINED, so
+# COMB is computed once (pp_comb).  Without blending the rectangle is one
+# RGBA5551 value; with a 1-A blend of a constant P and alpha with memory
+# each output channel depends on the memory's 5-bit channel only: three
+# 32-entry tables of the blended, packed channel, so a pixel is a read,
+# three lookups and a write.  -> eax = 1 drawn, 0 not handled.
+	.bss
+	.balign 4
+ff_tab:		.space 3*32*4		# R << 11, G << 6, B << 1 per 5-bit M
+ff_p:		.space 4
+ff_a:		.space 4
+	.text
+fr_fast:
+	.ifdef DEBUG
+	cmpl $0, gfx_dbg_flags
+	jne .Lff_no
+	.endif
+	cmpl $2, cimg_size
+	jne .Lff_no
+	cmpl $0, pp_two
+	jne .Lff_no
+	movl pp_zcmp, %eax
+	orl pp_zupd, %eax
+	orl pp_astg, %eax
+	jnz .Lff_no
+	btl $S_COMB, pp_cxuse		# (the previous pixel's)
+	jc .Lff_no
+	cmpl $0, pp_nbl
+	je .Lff_const
+	cmpl $bx_inv, pp_bx+BX_CODE
+	jne .Lff_no
+	cmpl $mem_c, pp_bx+BX_M
+	jne .Lff_no
+	cmpl $mem_c, pp_bx+BX_P
+	je .Lff_no
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	pushl %ebp
+	call pp_comb
+	movl pp_bx+BX_P, %eax		# P: IN is COMB
+	cmpl $bl_in, %eax
+	jne 1f
+	movl $px+S_COMB*4, %eax
+1:	movl (%eax), %eax
+	movl %eax, ff_p
+	movl pp_bx+BX_A, %eax
+	movzbl (%eax), %eax
+	movl %eax, ff_a
+	xorl %edi, %edi			# tables: channel edi, 5-bit m in ebx
+2:	xorl %ebx, %ebx
+3:	movl %ebx, %eax			# m = m5 << 3 | m5 >> 2
+	shll $3, %eax
+	movl %ebx, %edx
+	shrl $2, %edx
+	orl %edx, %eax
+	movzbl ff_p(%edi), %ecx		# x = (P - m) * a + 255 * m
+	subl %eax, %ecx
+	imull ff_a, %ecx
+	movl %eax, %edx
+	shll $8, %edx
+	subl %eax, %edx
+	addl %edx, %ecx
+	movl %ecx, %eax			# x / 255, as bx_inv
+	shrl $8, %eax
+	leal 1(%ecx,%eax), %eax
+	shrl $8, %eax
+	shrl $3, %eax			# packed as fb_write16
+	movb ff_sh(%edi), %cl
+	shll %cl, %eax
+	movl %edi, %edx
+	shll $5, %edx
+	addl %ebx, %edx
+	movl %eax, ff_tab(,%edx,4)
+	incl %ebx
+	cmpl $32, %ebx
+	jb 3b
+	incl %edi
+	cmpl $3, %edi
+	jb 2b
+	movl rc_y0, %ebp
+4:	cmpl rc_y1, %ebp
+	jge 8f
+	movl rc_x1, %edi
+	movl rc_x0, %eax
+	subl %eax, %edi
+	jle 7f
+	movl %ebp, %edx
+	call pix_at
+	movl pix_addr, %edx
+5:	movl %edx, %eax
+	xorl $2, %eax
+	andl $RDRAM_MASK, %eax
+	movzwl rdram(%eax), %ecx
+	movl %ecx, %ebx			# R
+	shrl $11, %ebx
+	movl ff_tab(,%ebx,4), %esi
+	movl %ecx, %ebx			# G
+	shrl $6, %ebx
+	andl $31, %ebx
+	orl ff_tab+32*4(,%ebx,4), %esi
+	shrl $1, %ecx			# B
+	andl $31, %ecx
+	orl ff_tab+64*4(,%ecx,4), %esi
+	orl $1, %esi
+	movw %si, rdram(%eax)
+	.ifdef DEBUG
+	incl st_px
+	.endif
+	addl $2, %edx
+	decl %edi
+	jnz 5b
+7:	incl %ebp
+	jmp 4b
+8:	popl %ebp
+	popl %edi
+	popl %esi
+	popl %ebx
+	movl $1, %eax
+	ret
+.Lff_const:				# no blend: COMB packed, everywhere
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	pushl %ebp
+	call pp_comb
+	movl px+S_COMB*4, %eax		# as fb_write16
+	andl $0x00F8F8F8, %eax
+	movl %eax, %esi
+	shll $8, %esi
+	andl $0xF800, %esi
+	movl %eax, %ecx
+	shrl $5, %ecx
+	andl $0x07C0, %ecx
+	orl %ecx, %esi
+	shrl $18, %eax
+	orl %eax, %esi
+	orl $1, %esi
+	movl rc_y0, %ebp
+4:	cmpl rc_y1, %ebp
+	jge 8b
+	movl rc_x1, %edi
+	movl rc_x0, %eax
+	subl %eax, %edi
+	jle 7f
+	movl %ebp, %edx
+	call pix_at
+	movl pix_addr, %edx
+5:	movl %edx, %eax
+	xorl $2, %eax
+	andl $RDRAM_MASK, %eax
+	movw %si, rdram(%eax)
+	.ifdef DEBUG
+	incl st_px
+	.endif
+	addl $2, %edx
+	decl %edi
+	jnz 5b
+7:	incl %ebp
+	jmp 4b
+.Lff_no:
+	xorl %eax, %eax
+	ret
+
+	.section .rodata
+ff_sh:	.byte 11, 6, 1
+	.text
+
+# pp_comb -- texels and the (1-cycle) combiner for pixel inputs pix_*
+pp_comb:
+	pushl %esi
+	cmpl $0, pp_smp0
+	je 1f
+	movl $tp0, %esi
+	movl pix_s, %eax
+	movl pix_t, %edx
+	call ts_run
+	movl %eax, px+S_T0*4
+1:	cmpl $0, pp_smp1
+	je 2f
+	movl $tp1, %esi
+	movl pix_s, %eax
+	movl pix_t, %edx
+	call ts_run
+	movl %eax, px+S_T1*4
+2:	movl $pp_cx, %esi
+	call cc_run
+	popl %esi
+	ret
 
 clear_zrect:				# one multiply per row, rep stosw
 	pushl %edi
