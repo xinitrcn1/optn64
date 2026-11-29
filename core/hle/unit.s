@@ -730,6 +730,9 @@ hle_emit:
 	xorl %eax, %eax
 	ret
 1:	movl hook_kind, %eax		# a native routine: call it, return if done
+	movl hle_host(,%eax,4), %ecx	# (its own host instructions, estimated)
+	addl %ecx, c_host
+	addl %ecx, c_cat+12
 	movl hle_fn(,%eax,4), %eax
 	call opt_hle_call		# -> eax = rel32 of its "declined" jz
 	pushl %eax

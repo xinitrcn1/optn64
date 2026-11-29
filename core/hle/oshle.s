@@ -37,6 +37,9 @@ hle_sigs:
 hle_fn:	.long 0, 0, hle_bzero, hle_bcopy, os_dispatch, os_yield	# by kind
 	.globl hle_cyc
 hle_cyc:	.long 8, 8, 8, 8, 100, 170	# cycles charged per kind
+	.globl hle_host
+hle_host:	.long 0, 0, 40, 60, 500, 700	# host instructions a call costs
+					# (estimates; for the profile ratio)
 	.text
 
 # hle_thunk(eax=routine) -- like the helper thunks: off the guest stack, at
