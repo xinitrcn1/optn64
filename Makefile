@@ -45,6 +45,9 @@ CFLAGS+=	-O2 -DNDEBUG
 CORE_LDFLAGS+=	-s
 .endif
 
+# OPTDEFS: --defsym's for debugging/measuring the compiler (work/*.sh)
+ASFLAGS+=	${OPTDEFS}
+
 GEN=		${B}/gen
 INCS=		core/common/defs.inc core/hle/rdp.inc ${GEN}/layout.inc
 

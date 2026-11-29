@@ -77,6 +77,9 @@ o_B:	.space 4
 o_P1:	.space 4
 o_P2:	.space 4
 o_kind:	.space 4
+	.globl o_fmask, o_liveout
+o_fmask:	.space 4	# registers an edge write-back keeps (liveness)
+o_liveout:	.space 4	# live at the end of the block being compiled
 o_fpd:	.space 4		# FPR destination of a load (lwc1), else 0
 o_fpv:	.space 4		# FPR value of a store (swc1), else 0
 o_skip:	.space 4
@@ -360,6 +363,7 @@ opt_reset:
 	movl $0, ohome
 	movl $0, hdef
 	movl $3, o_cat
+	movl $-2, o_fmask
 	movl $0, in_stub
 	movl $-1, o_skip
 	ret
@@ -495,6 +499,10 @@ h_evict:
 	js 9f
 	cmpl $0, hd(,%ebx,4)
 	je 1f
+	.ifndef NO_LMASK
+	btl %edx, o_fmask		# dead from here: no write-back
+	jnc 1f
+	.endif
 	pushl %edx
 	movl %ebx, %eax
 	call store_g
@@ -695,6 +703,10 @@ opt_flush_local:
 	jmp 6f
 5:	cmpl $0, gkd(,%ebx,4)
 	je 6f
+	.ifndef NO_LMASK
+	btl %ebx, o_fmask
+	jnc 6f
+	.endif
 	movl %ebx, %eax
 	movl gv(,%ebx,4), %edx
 	call storei_g
@@ -2253,7 +2265,10 @@ opt_goto_:
 	pushl %esi
 	movl %eax, %ebx
 	movl %edx, %esi
+	movl o_liveout, %eax
+	movl %eax, o_fmask
 	call opt_flush_local
+	movl $-2, o_fmask
 	cmpl $0, opt_fb			# (a fallback copy is not followed by its next)
 	jne 1f
 	movl cur, %eax			# next block: fall through
@@ -2810,3 +2825,189 @@ guarded:
 8:	clc
 9:	popl %edx
 	ret
+
+# ------------------------------------------------------------------ use/def
+# insn_ud(eax=insn) -> eax = GPRs read, edx = GPRs written (masks, r0 never);
+# unknown instructions read everything.  Keeps ebx, esi, edi.
+	.set U_RS, 1
+	.set U_RT, 2
+	.set D_RT, 4
+	.set D_RD, 8
+	.set D_31, 16
+	.set U_ALL, 32
+	.section .rodata
+ud_pri:	.byte 0,0,0,D_31, U_RS|U_RT,U_RS|U_RT,U_RS,U_RS		# special regimm j jal beq bne blez bgtz
+	.byte U_RS|D_RT,U_RS|D_RT,U_RS|D_RT,U_RS|D_RT,U_RS|D_RT,U_RS|D_RT,U_RS|D_RT,D_RT	# addi..lui
+	.byte 0,0,U_ALL,U_ALL, U_RS|U_RT,U_RS|U_RT,U_RS,U_RS	# cop0 cop1 cop2 - beql bnel blezl bgtzl
+	.byte U_RS|D_RT,U_RS|D_RT,U_RS|U_RT|D_RT,U_RS|U_RT|D_RT,U_ALL,U_ALL,U_ALL,U_ALL	# daddi daddiu ldl ldr
+	.byte U_RS|D_RT,U_RS|D_RT,U_RS|U_RT|D_RT,U_RS|D_RT,U_RS|D_RT,U_RS|D_RT,U_RS|U_RT|D_RT,U_RS|D_RT	# lb lh lwl lw lbu lhu lwr lwu
+	.byte U_RS|U_RT,U_RS|U_RT,U_RS|U_RT,U_RS|U_RT,U_RS|U_RT,U_RS|U_RT,U_RS|U_RT,U_RS	# sb sh swl sw sdl sdr swr cache
+	.byte U_RS|D_RT,U_RS,U_RS,U_ALL,U_RS|D_RT,U_RS,U_RS,U_RS|D_RT	# ll lwc1 lwc2 - lld ldc1 ldc2 ld
+	.byte U_RS|U_RT|D_RT,U_RS,U_RS,U_ALL,U_RS|U_RT|D_RT,U_RS,U_RS,U_RS|U_RT	# sc swc1 swc2 - scd sdc1 sdc2 sd
+ud_spc:	.byte U_RT|D_RD,U_ALL,U_RT|D_RD,U_RT|D_RD, U_RS|U_RT|D_RD,U_ALL,U_RS|U_RT|D_RD,U_RS|U_RT|D_RD	# sll - srl sra sllv - srlv srav
+	.byte U_RS,U_RS|D_RD,U_ALL,U_ALL,U_ALL,U_ALL,U_ALL,0	# jr jalr - - syscall break - sync
+	.byte D_RD,U_RS,D_RD,U_RS, U_RS|U_RT|D_RD,U_ALL,U_RS|U_RT|D_RD,U_RS|U_RT|D_RD	# mfhi mthi mflo mtlo dsllv - dsrlv dsrav
+	.byte U_RS|U_RT,U_RS|U_RT,U_RS|U_RT,U_RS|U_RT,U_RS|U_RT,U_RS|U_RT,U_RS|U_RT,U_RS|U_RT	# mult .. ddivu
+	.byte U_RS|U_RT|D_RD,U_RS|U_RT|D_RD,U_RS|U_RT|D_RD,U_RS|U_RT|D_RD,U_RS|U_RT|D_RD,U_RS|U_RT|D_RD,U_RS|U_RT|D_RD,U_RS|U_RT|D_RD
+	.byte U_ALL,U_ALL,U_RS|U_RT|D_RD,U_RS|U_RT|D_RD,U_RS|U_RT|D_RD,U_RS|U_RT|D_RD,U_RS|U_RT|D_RD,U_RS|U_RT|D_RD	# - - slt sltu dadd..dsubu
+	.byte U_RS|U_RT,U_RS|U_RT,U_RS|U_RT,U_RS|U_RT,U_RS|U_RT,U_ALL,U_RS|U_RT,U_ALL	# traps
+	.byte U_RT|D_RD,U_ALL,U_RT|D_RD,U_RT|D_RD,U_RT|D_RD,U_ALL,U_RT|D_RD,U_RT|D_RD	# dsll - dsrl dsra dsll32 - dsrl32 dsra32
+	.text
+	.globl insn_ud
+insn_ud:
+	pushl %ebx
+	movl %eax, %ebx
+	shrl $26, %eax
+	jz 1f
+	cmpl $1, %eax
+	je 2f
+	cmpl $0x10, %eax
+	je 3f
+	cmpl $0x11, %eax
+	je 4f
+	movzbl ud_pri(%eax), %ecx
+	jmp 8f
+1:	movl %ebx, %eax			# SPECIAL
+	andl $63, %eax
+	movzbl ud_spc(%eax), %ecx
+	jmp 8f
+2:	movl %ebx, %eax			# REGIMM by rt
+	shrl $16, %eax
+	andl $31, %eax
+	movl $U_RS, %ecx
+	cmpl $0x0E, %eax
+	jbe 8f
+	movl $U_ALL, %ecx
+	cmpl $0x10, %eax
+	jb 8f
+	cmpl $0x13, %eax
+	ja 8f
+	movl $U_RS|D_31, %ecx
+	jmp 8f
+3:	movl %ebx, %eax			# COP0 by rs: mfc0 / mtc0; CO ops none
+	shrl $21, %eax
+	andl $31, %eax
+	jmp 5f
+4:	movl %ebx, %eax			# COP1 by rs: mfc1 cfc1 / mtc1 ctc1; rest none
+	shrl $21, %eax
+	andl $31, %eax
+	xorl %ecx, %ecx
+	cmpl $8, %eax
+	jae 8f
+5:	xorl %ecx, %ecx
+	testl $16, %eax
+	jnz 8f
+	movl $D_RT, %ecx
+	cmpl $3, %eax
+	jb 8f
+	movl $U_RT, %ecx
+	cmpl $4, %eax
+	jb 9f
+	cmpl $7, %eax
+	jb 8f
+9:	movl $U_ALL, %ecx
+8:	xorl %eax, %eax			# masks from the flags
+	xorl %edx, %edx
+	testl $U_ALL, %ecx
+	jz 10f
+	movl $-2, %eax
+	popl %ebx
+	ret
+10:	pushl %esi
+	movl %ebx, %esi
+	shrl $21, %esi
+	andl $31, %esi			# rs
+	testl $U_RS, %ecx
+	jz 11f
+	btsl %esi, %eax
+11:	movl %ebx, %esi
+	shrl $16, %esi
+	andl $31, %esi			# rt
+	testl $U_RT, %ecx
+	jz 12f
+	btsl %esi, %eax
+12:	testl $D_RT, %ecx
+	jz 13f
+	btsl %esi, %edx
+13:	testl $D_RD, %ecx
+	jz 14f
+	movl %ebx, %esi
+	shrl $11, %esi
+	andl $31, %esi
+	btsl %esi, %edx
+14:	testl $D_31, %ecx
+	jz 15f
+	orl $0x80000000, %edx
+15:	andl $-2, %eax			# never r0
+	andl $-2, %edx
+	popl %esi
+	popl %ebx
+	ret
+
+# ud_pure(eax=insn) -> CF set if the instruction only computes its
+# destination register (no memory, traps or side effects)
+	.globl ud_pure
+ud_pure:
+	movl %eax, %ecx
+	shrl $26, %ecx
+	jz 1f
+	cmpl $0x08, %ecx		# addi..lui, daddi, daddiu
+	jb 8f
+	cmpl $0x0F, %ecx
+	jbe 9f
+	cmpl $0x18, %ecx
+	je 9f
+	cmpl $0x19, %ecx
+	je 9f
+8:	clc
+	ret
+9:	stc
+	ret
+1:	movl %eax, %ecx
+	andl $63, %ecx
+	btl %ecx, pure_spc
+	ret
+	.section .rodata
+	.balign 4
+	# SPECIAL functs that only write rd: sll srl sra sllv srlv srav (0-7),
+	# mfhi mflo dsllv dsrlv dsrav, add..nor slt sltu dadd..dsubu, dsll..dsra32
+pure_spc:	.long 0x00D500DD, 0xDD00FCFF
+	.text
+
+# live_at(eax=pc) -> eax = GPRs live after the instruction at pc (all if
+# outside the block walk)
+	.globl live_at
+live_at:
+	subl la_base, %eax
+	shrl $2, %eax
+	cmpl la_n, %eax
+	jae 1f
+	movl la_tab(,%eax,4), %eax
+	ret
+1:	movl $-2, %eax
+	ret
+
+# opt_dead -> CF set if the current instruction only writes a register
+# that is dead after it
+	.globl opt_dead
+opt_dead:
+	.ifdef NO_DEAD
+	clc
+	ret
+	.endif
+	movl c_insn, %eax
+	call ud_pure
+	jnc 9f
+	movl c_insn, %eax
+	call insn_dest
+	testl %eax, %eax
+	jz 8f				# writes $zero: emission skips it anyway
+	pushl %eax
+	movl c_pc, %eax
+	call live_at
+	popl %edx
+	btl %edx, %eax
+	cmc
+	ret
+8:	clc
+9:	ret

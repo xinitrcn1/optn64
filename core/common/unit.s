@@ -41,6 +41,23 @@ nwork:		.space 4
 lbl_code:	.space MAXLBL*4		# code address per leader / label
 ent_code:	.space MAXL*4		# entry stub per leader (blk_tab)
 fb_lead:	.space MAXL*4		# blocks needing a fallback copy
+	.globl blk_out, la_tab, la_n, la_base
+blk_in:		.space MAXL*4		# liveness: GPRs live at block entry / exit
+blk_out:	.space MAXL*4
+blk_gen:	.space MAXL*4
+blk_kill:	.space MAXL*4
+blk_s1:		.space MAXL*4		# successors: leader index, -1 exit, -2 none
+blk_s2:		.space MAXL*4
+	.set BWMAX, 1024
+bw_use:		.space BWMAX*4		# one block walk: per instruction
+bw_def:		.space BWMAX*4
+bw_n:		.space 4
+bw_s1:		.space 4
+bw_s2:		.space 4
+bw_kind:	.space 4
+la_tab:		.space BWMAX*4		# live after each instruction of the block
+la_n:		.space 4
+la_base:	.space 4
 fb_lbl:		.space MAXL*4		# and its label
 nfb:		.space 4
 nlbl:		.space 4
@@ -297,6 +314,8 @@ emit_block:
 	HZERO
 	movl $0, c_cu1
 	call opt_block_start
+	movl cur, %eax			# what is live after each instruction
+	call block_la
 	cmpl $0, opt_fb			# base checks (not in a fallback copy)
 	jne .Leb
 	call block_prescan
@@ -497,6 +516,199 @@ block_prescan:
 	popl %ebx
 	ret
 
+# ------------------------------------------------------------------ liveness
+
+# bwalk(eax=leader index) -- the block's instructions as emit_block will
+# take them: per instruction GPR use/def (bw_use/bw_def), successors
+# bw_s1/bw_s2 (leader index, -1 leaves the unit, -2 none).  A likely
+# branch's delay slot counts as using, never as defining (it may not run).
+bwalk:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	movl %eax, %edi
+	movl lead(,%edi,4), %esi
+	xorl %ebx, %ebx
+	movl $-2, bw_s1
+	movl $-2, bw_s2
+1:	cmpl lead(,%edi,4), %esi
+	je 2f
+	movl %esi, %eax			# falls into the next leader
+	call lead_find
+	testl %eax, %eax
+	js 2f
+	movl %eax, bw_s1
+	jmp 9f
+2:	IN_RAM %esi
+	jae 8f
+	cmpl $BWMAX-2, %ebx
+	jae 8f
+	movl (%esi), %eax
+	call bw_add
+	movl (%esi), %eax
+	call rec_decode
+	shll $4, %eax
+	movzbl op_tab+8(%eax), %ecx
+	cmpl $OK_NORMAL, %ecx
+	jne 3f
+	addl $4, %esi
+	jmp 1b
+3:	cmpl $OK_END, %ecx
+	jae 8f
+	movl %ecx, bw_kind
+	leal 4(%esi), %ecx		# delay slot
+	IN_RAM %ecx
+	jae 8f
+	movl 4(%esi), %eax
+	call rec_decode
+	shll $4, %eax
+	cmpb $OK_NORMAL, op_tab+8(%eax)
+	jne 4f
+	movl 4(%esi), %eax
+	call bw_add
+	cmpl $OK_BRL, bw_kind
+	jne 5f
+	movl $0, bw_def-4(,%ebx,4)	# likely: the slot may be skipped
+	jmp 5f
+4:	movl $0, bw_use(,%ebx,4)	# branch in a delay slot: a nop
+	movl $0, bw_def(,%ebx,4)
+	incl %ebx
+5:	movl (%esi), %edx		# successors
+	cmpl $OK_JR, bw_kind
+	je 8f
+	cmpl $OK_J, bw_kind
+	jne 6f
+	movl %edx, %eax			# j: in the unit; jal: leaves
+	shrl $26, %eax
+	cmpl $2, %eax
+	jne 8f
+	andl $0x03FFFFFF, %edx
+	shll $2, %edx
+	leal 4(%esi), %eax
+	andl $0xF0000000, %eax
+	orl %edx, %eax
+	call lead_find
+	movl %eax, bw_s1		# (-1 if outside)
+	jmp 9f
+6:	movswl %dx, %eax		# conditional: target and fall-through
+	leal 4(%esi,%eax,4), %eax
+	call lead_find
+	movl %eax, bw_s1
+	leal 8(%esi), %eax
+	call lead_find
+	movl %eax, bw_s2
+	jmp 9f
+8:	movl $-1, bw_s1			# leaves the unit
+9:	movl %ebx, bw_n
+	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+
+# bw_add(eax=insn) -- append its use/def to the walk (ebx = count)
+bw_add:
+	call insn_ud
+	movl %eax, bw_use(,%ebx,4)
+	movl %edx, bw_def(,%ebx,4)
+	incl %ebx
+	ret
+
+# succ_in(eax=successor) -> eax = what it needs live
+succ_in:
+	testl %eax, %eax
+	js 1f
+	movl blk_in(,%eax,4), %eax
+	ret
+1:	cmpl $-1, %eax
+	movl $-2, %eax			# leaving the unit: everything
+	je 2f
+	xorl %eax, %eax
+2:	ret
+
+# unit_liveness -- gen/kill and successors per block, then the usual
+# backward fixed point (blocks in reverse address order)
+unit_liveness:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	xorl %edi, %edi
+1:	cmpl nlead, %edi
+	jae 4f
+	movl %edi, %eax
+	call bwalk
+	xorl %ecx, %ecx			# gen
+	xorl %edx, %edx			# kill
+	xorl %ebx, %ebx
+2:	cmpl bw_n, %ebx
+	jae 3f
+	movl bw_use(,%ebx,4), %eax
+	notl %edx
+	andl %edx, %eax
+	notl %edx
+	orl %eax, %ecx
+	orl bw_def(,%ebx,4), %edx
+	incl %ebx
+	jmp 2b
+3:	movl %ecx, blk_gen(,%edi,4)
+	movl %edx, blk_kill(,%edi,4)
+	movl %ecx, blk_in(,%edi,4)
+	movl bw_s1, %eax
+	movl %eax, blk_s1(,%edi,4)
+	movl bw_s2, %eax
+	movl %eax, blk_s2(,%edi,4)
+	incl %edi
+	jmp 1b
+4:	xorl %esi, %esi			# changed
+	movl nlead, %edi
+5:	decl %edi
+	js 6f
+	movl blk_s1(,%edi,4), %eax
+	call succ_in
+	movl %eax, %ebx
+	movl blk_s2(,%edi,4), %eax
+	call succ_in
+	orl %eax, %ebx
+	movl %ebx, blk_out(,%edi,4)
+	movl blk_kill(,%edi,4), %eax
+	notl %eax
+	andl %ebx, %eax
+	orl blk_gen(,%edi,4), %eax
+	cmpl blk_in(,%edi,4), %eax
+	je 5b
+	movl %eax, blk_in(,%edi,4)
+	movl $1, %esi
+	jmp 5b
+6:	testl %esi, %esi
+	jnz 4b
+	popl %edi
+	popl %esi
+	popl %ebx
+	ret
+
+# block_la(eax=leader index) -- live-after set of each instruction
+block_la:
+	pushl %ebx
+	pushl %esi
+	movl %eax, %esi
+	call bwalk
+	movl lead(,%esi,4), %eax
+	movl %eax, la_base
+	movl blk_out(,%esi,4), %eax
+	movl %eax, o_liveout
+	movl bw_n, %ebx
+	movl %ebx, la_n
+1:	decl %ebx
+	js 2f
+	movl %eax, la_tab(,%ebx,4)
+	movl bw_def(,%ebx,4), %edx
+	notl %edx
+	andl %edx, %eax
+	orl bw_use(,%ebx,4), %eax
+	jmp 1b
+2:	popl %esi
+	popl %ebx
+	ret
+
 # ------------------------------------------------------------------ fused branches
 
 # try_fbranch(esi=branch pc, br_kind/br_tgt set, cache flushed) -> eax = 1
@@ -553,7 +765,11 @@ try_fbranch:
 	je .Lfb_no
 2:	incl c_n			# the branch
 	call fb_delay
+	movl o_liveout, %eax
+	call br_uses
+	movl %eax, o_fmask
 	call opt_flush_local
+	movl $-2, o_fmask
 	movl %ebx, %eax
 	movl %edi, %edx
 	movl br_tgt, %ecx
@@ -564,7 +780,12 @@ try_fbranch:
 	jmp .Lfb_yes
 .Lfb_likely:
 	incl c_n
+	movl %esi, %eax			# live after the branch (before its slot)
+	call live_at
+	call br_uses			# and what the compare itself reads
+	movl %eax, o_fmask
 	call opt_flush_local		# both paths start from this state
+	movl $-2, o_fmask
 	call opt_brl_test		# not taken: skip the delay slot
 	pushl %eax
 	HPUSH
@@ -609,6 +830,14 @@ try_fbranch:
 	xorl %eax, %eax
 	popl %edi
 	popl %ebx
+	ret
+
+# br_uses(eax=mask) -> eax = mask + the compare's operands (br_a, br_b)
+br_uses:
+	movl br_a, %ecx
+	btsl %ecx, %eax
+	movl br_b, %ecx
+	btsl %ecx, %eax
 	ret
 
 # fb_delay -- the delay slot of the branch at esi
@@ -1064,6 +1293,8 @@ fz_emit_ilv:
 # (cache written back) its template
 	.globl emit_insn
 emit_insn:
+	call opt_dead			# result never read: nothing to do
+	jc 1f
 	call opt_insn
 	testl %eax, %eax
 	jnz 1f
@@ -1385,6 +1616,7 @@ unit_compile:
 	call scan
 	jmp 3b
 4:	call opt_pick_homes
+	call unit_liveness
 	movl nlead, %eax		# emission
 	movl %eax, nlbl
 	movl $0, nfx
