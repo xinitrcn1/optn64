@@ -24,6 +24,9 @@
 	.include "voodoo.inc"
 
 	.set RDRAM_MASK, 0x007FFFFF
+	.ifndef VD_DBGF
+	.set VD_DBGF, 199		# debug cores: the field logged in detail
+	.endif
 
 	.bss
 	.balign 4
@@ -44,6 +47,7 @@ vd_front_addr:	.space 4		# RDRAM image in front (-1: none / RDRAM copy)
 vd_front_w:	.space 4
 vd_front_size:	.space 4
 vd_lfbmode:	.space 4		# lfbMode last written
+vd_seed:	.space 4		# back images still to seed from RDRAM
 vd_srow:	.space 4		# copy: source row address, row bytes
 vd_sstep:	.space 4
 vd_y:		.space 4
@@ -286,6 +290,27 @@ vd_present:
 	jz 8f
 	movl vi_regs+1*4, %ebx		# ORIGIN
 	andl $0x00FFFFFF, %ebx
+	.ifdef DEBUG
+	movl field_no, %eax
+	subl $VD_DBGF, %eax
+	cmpl $10, %eax
+	jae 7f
+	DMSG "present origin "
+	DHEX %ebx
+	DMSG " back "
+	DHEX vd_back_addr
+	DMSG " pend "
+	DHEX vd_pending
+	DMSG " front "
+	DHEX vd_front_addr
+	DMSG " cimg "
+	DHEX cimg_addr
+	DHEX cimg_w
+	DMSG " viw "
+	DHEX vi_regs+2*4
+	DNL
+7:
+	.endif
 	cmpl $0, vd_pending
 	je 1f
 	movl %ebx, %eax
@@ -304,7 +329,7 @@ vd_present:
 8:
 	.ifdef DEBUG
 	movl $0, vd_dbg			# log one frame's details
-	cmpl $199, field_no
+	cmpl $VD_DBGF, field_no
 	jne 7f
 	movl $1, vd_dbg
 7:	incl vd_nfield			# every 60 fields: primitive counts
@@ -363,13 +388,52 @@ vd_swap:
 # to the front buffer, scaled to fit 640x480 (x2 when it fits twice)
 vd_show_rdram:
 	movl $-1, vd_front_addr
-	movl $0, %eax			# 565, write front
-	call vd_setlfb
+	movl $3, vd_seed		# the next Voodoo images start from RDRAM
 	movl vi_regs+1*4, %eax		# ORIGIN
 	movl %eax, vd_srow
 	movl vi_regs+2*4, %eax		# WIDTH pixels per row
 	imull vp_bpp, %eax
 	movl %eax, vd_sstep
+	xorl %eax, %eax			# 565, write front
+	jmp vd_copyimg
+
+# vd_seed_back -- a screen image the Voodoo starts drawing just after the
+# CPU's frames were shown: its RDRAM contents (borders the game cleared
+# with the CPU, 2D drawn before) go to the back buffer first
+	.globl vd_seed_back
+vd_seed_back:
+	cmpl $0, vd_seed
+	je 9f
+	decl vd_seed
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	movl cimg_addr, %eax
+	movl %eax, vd_srow
+	movl cimg_size, %ecx		# 2 -> 2 bytes, 3 -> 4
+	decl %ecx
+	movl $1, %eax
+	shll %cl, %eax
+	movl %eax, vp_bpp
+	movl cimg_w, %eax
+	movl %eax, vp_w
+	imull vp_bpp, %eax
+	movl %eax, vd_sstep
+	movl cimg_w, %eax		# height: 3/4 of the width
+	imull $3, %eax
+	shrl $2, %eax
+	movl %eax, vp_h
+	movl $0x10, %eax		# 565, write back
+	call vd_copyimg
+	popl %edi
+	popl %esi
+	popl %ebx
+9:	ret
+
+# vd_copyimg(eax = lfbMode) -- vp_w x vp_h pixels (vp_bpp) from RDRAM
+# vd_srow (rows vd_sstep apart) to a buffer, x2 when it fits twice
+vd_copyimg:
+	call vd_setlfb
 	movl $1, %edi			# scale: 2 when it fits twice
 	movl vp_w, %eax
 	cmpl $VD_W / 2, %eax

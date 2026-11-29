@@ -119,6 +119,10 @@ cs_key1:	.space 4
 cs_exp:		.space 4*4		# expected RGBA per vector
 cs_c0:		.space 4*4		# color0 / color1 per vector
 cs_c1:		.space 4*4
+cs_sh:		.space 4*4		# the iterated colour per vector
+cs_zero:	.space 4		# second pass: unmappable constants 0
+cs_imod:	.space 4		# iterated = shade x: 0 1, 1/2 prim/env rgb, 3/4 rgba
+vs_imod:	.space 4
 cs_word:	.space 4
 cs_aok:		.space 6*4		# alpha configuration per (a_sel, alocal), or -1
 cs_pxsave:	.space S_COUNT*4
@@ -267,7 +271,8 @@ vd_target:
 	cmpl $0, vd_pending		# a finished image not shown yet: now
 	je 4f
 	call vd_swap
-4:	movl cimg_addr, %eax
+4:	call vd_seed_back		# (after CPU-shown frames)
+	movl cimg_addr, %eax
 	movl %eax, vd_back_addr
 	movl cimg_w, %eax
 	movl %eax, vd_back_w
@@ -320,6 +325,7 @@ vd_tri:
 	movl $vv+80, %ecx
 	movl %ebx, %eax
 	call vd_vertex
+	call vd_qnorm
 	call vd_planes			# -> pl_*, CF: degenerate
 	jc 9f
 	call vd_texplanes
@@ -368,12 +374,98 @@ vd_vertex:
 	fstps 20(%ecx)
 1:	movl RV_ATTR+A_A*4(%eax), %edx
 	movl %edx, 24(%ecx)
-	movl RV_ATTR+A_SQ*4(%eax), %edx
+	cmpl $0, vs_imod		# iterated = shade x prim / env
+	je 2f
+	call vd_vmod
+2:	movl RV_ATTR+A_SQ*4(%eax), %edx
 	movl %edx, 28(%ecx)
 	movl RV_ATTR+A_TQ*4(%eax), %edx
 	movl %edx, 32(%ecx)
 	movl RV_ATTR+A_Q*4(%eax), %edx
 	movl %edx, 36(%ecx)
+	ret
+
+# vd_vmod(ecx = vertex) -- R G B A times prim's (or env's) / 255
+	.section .rodata
+f_inv255: .float 0.00392156862745098
+	.text
+vd_vmod:
+	pushl %eax
+	movl $px+S_PRIM*4, %eax		# 1, 3 prim; 2, 4 env
+	testl $1, vs_imod
+	jnz 1f
+	movl $px+S_ENV*4, %eax
+1:	call 2f
+	popl %eax
+	ret
+2:	pushl %ebx
+	xorl %ebx, %ebx
+3:	movzbl (%eax,%ebx), %edx	# R G B A bytes; vertex: R G B (Z) A
+	movl %edx, vt_i
+	fildl vt_i
+	fmuls f_inv255
+	movzbl vd_vmodix(%ebx), %edx
+	fmuls (%ecx,%edx)
+	fstps (%ecx,%edx)
+	incl %ebx
+	cmpl $3, %ebx			# alpha too for 3, 4
+	jb 3b
+	cmpl $3, vs_imod
+	jb 4f
+	cmpl $4, %ebx
+	jb 3b
+4:	popl %ebx
+	ret
+	.section .rodata
+vd_vmodix: .byte 8, 12, 16, 24
+	.text
+
+# vd_qnorm -- S T W of the three vertices over the largest |W|, so W <= 1
+# (the TMU keeps W as a fixed-point fraction: large W lose precision)
+vd_qnorm:
+	flds vv+36
+	fabs
+	flds vv+40+36
+	fabs
+	fcom %st(1)
+	fnstsw %ax
+	sahf
+	jbe 1f
+	fxch
+1:	fstp %st(0)			# max of the first two
+	flds vv+80+36
+	fabs
+	fcom %st(1)
+	fnstsw %ax
+	sahf
+	jbe 2f
+	fxch
+2:	fstp %st(0)
+	fcoms f_tiny2
+	fnstsw %ax
+	sahf
+	jae 3f
+	fstp %st(0)
+	ret
+3:	fld1
+	fdivp				# 1 / max
+	movl $vv, %ecx
+	call 4f
+	movl $vv+40, %ecx
+	call 4f
+	movl $vv+80, %ecx
+	call 4f
+	fstp %st(0)
+	ret
+4:	flds 28(%ecx)
+	fmul %st(1), %st
+	fstps 28(%ecx)
+	flds 32(%ecx)
+	fmul %st(1), %st
+	fstps 32(%ecx)
+	flds 36(%ecx)
+	fmul %st(1), %st
+	fstps 36(%ecx)
 	ret
 
 # vd_planes -- pl_b / pl_x / pl_y for the 8 attributes of vv[0..2];
@@ -1526,6 +1618,21 @@ vd_prep:
 	DHEX vs_tmode
 	DMSG " copy "
 	DHEX vs_copy
+	DMSG " bake "
+	DHEX vs_bake
+	DMSG " imod "
+	DHEX vs_imod
+	DMSG " t0 "
+	movl pp_t0, %eax
+	DHEX (%eax)
+	DHEX 4(%eax)
+	DHEX T_SHIFTS(%eax)
+	DMSG " ks "
+	DHEX vs_ks
+	DMSG " mul "
+	DHEX vs_mul
+	DMSG " lod "
+	DHEX vs_tlod
 	DNL
 6:
 	.endif
@@ -1560,7 +1667,11 @@ vd_derive:
 	andl $0xFF, %ecx
 	movl %ecx, vs_asg
 	shrl $8, %edx
-	andl $0xFF, %edx
+	movl %edx, %ecx
+	shrl $2, %ecx
+	andl $7, %ecx
+	movl %ecx, vs_imod
+	andl $3, %edx
 	movl %edx, vs_bake
 	orl $CP_PARAMADJ, %eax
 	movl pp_tex0, %ecx
@@ -1841,16 +1952,16 @@ vd_ccfind:
 	movl %eax, cs_cache+8(%ebx)
 	orl $0x10000, %edx
 	movl %edx, cs_cache+12(%ebx)
-8:	testl $0x200, %edx		# statistics: native, baked, approximated
+8:	testl $0x2000, %edx		# statistics: native, baked, approximated
 	jz 2f
 	incl vd_stats+8
 	jmp 3f
-2:	testl $0xFF00, %edx
+2:	testl $0x0300, %edx
 	jz 4f
 	incl vd_stats+4
 	jmp 3f
 4:	incl vd_stats
-3:	andl $0x1FF, %edx
+3:	andl $0x3FFF, %edx
 	popl %ebx
 	ret
 
@@ -1863,6 +1974,8 @@ vd_ccsearch:
 	movl $cs_pxsave, %edi
 	movl $S_COUNT, %ecx
 	rep movsl
+	movl $0, cs_zero
+.Lpass:
 	movl $0, cs_mode		# 1. the whole pipeline
 	call cs_expect
 	call vd_vsearch
@@ -1892,14 +2005,48 @@ vd_ccsearch:
 	shll $8, %ebx
 	orl %ebx, %edx
 	jmp 1f
-3:	movl $1 | (1 << 2) | (1 << 10) | (1 << 13) | (1 << 19) | (1 << 22), %eax
+3:	cmpl $0, pp_two			# 2-cycle with no shade at all: bake
+	je 32f				# both cycles into the texture
+	movl $0, cs_mode
+	call cs_expect
+	movl $cs_exp, %esi
+	movl $cs_c0, %edi
+	movl $4, %ecx
+	rep movsl
+	movl $5, cs_mode
+	call cs_expect
+	movl $cs_exp, %esi
+	movl $cs_c0, %edi
+	movl $4, %ecx
+	repe cmpsl
+	jne 32f
+	movl $2, cs_mode
+	call cs_expect
+	call vd_vsearch
+	jc 32f
+	orl $3 << 8, %edx
+	jmp 1f
+32:	cmpl $0, cs_zero		# again with the constants the Voodoo
+	jne 31f				# cannot have (prim LOD fraction, K4 K5,
+	movl $1, cs_zero		# keys, noise) taken as 0
+	jmp .Lpass
+31:	movl $1 | (1 << 2) | (1 << 10) | (1 << 13) | (1 << 19) | (1 << 22), %eax
 	cmpl $0, pp_tex0		# approximate: texel * shade, or shade
 	jne 4f
 	cmpl $0, pp_tex1
 	jne 4f
 	xorl %eax, %eax
-4:	movl $0x200, %edx
-1:	pushl %eax
+4:	movl $0x2000, %edx
+	DMSG "vd: no map for cc "
+	DHEX cc_w0
+	DHEX cc_w1
+	DMSG " two "
+	DHEX pp_two
+	DNL
+1:	cmpl $0, cs_zero		# (an approximation: counted so)
+	je 11f
+	orl $0x2000, %edx
+11:	pushl %eax
 	pushl %edx
 	movl $cs_pxsave, %esi
 	movl $px, %edi
@@ -1914,7 +2061,7 @@ vd_ccsearch:
 
 # cs_expect -- cs_exp[v] = the N64 result for the 4 test vectors
 # (cs_mode 0 both cycles, 1 cycle 2 on COMB = texel, 2 the texel, 3 cycle
-# 1 alone, 4 cycle 1 alone with other shade)
+# 1 alone, 4 cycle 1 alone with other shade, 5 both with other shade)
 	.macro BCAST src, dst
 	movzbl \src+3, %eax
 	imull $0x01010101, %eax
@@ -1932,8 +2079,8 @@ cs_expect:
 	movl %eax, px+S_T0A*4
 	movl %eax, px+S_T1A*4
 	movl %ebx, %ecx
-	cmpl $4, cs_mode
-	jne 2f
+	cmpl $4, cs_mode		# 4, 5: other shade
+	jb 2f
 	incl %ecx
 	andl $3, %ecx
 2:	movl cv_sh(,%ecx,4), %eax
@@ -1972,6 +2119,16 @@ cs_expect:
 	movl cv_rn(,%ecx,4), %eax
 	movl %eax, px+S_KEYS*4
 	movl $0, px+S_LODF*4		# no mipmaps: LOD fraction 0
+	cmpl $0, cs_zero
+	je 9f
+	xorl %eax, %eax
+	movl %eax, px+S_PLODF*4
+	movl %eax, px+S_K4*4
+	movl %eax, px+S_K5*4
+	movl %eax, px+S_KEYC*4
+	movl %eax, px+S_KEYS*4
+	movl %eax, px+S_NOISE*4
+9:
 	movl cs_mode, %eax
 	cmpl $2, %eax
 	je 5f
@@ -1979,8 +2136,10 @@ cs_expect:
 	je 4f
 	movl $pp_cc, %esi		# cycle 1
 	call cc_eval
-	cmpl $3, cs_mode
-	jae 6f
+	cmpl $3, cs_mode		# 3, 4: cycle 1 alone
+	je 6f
+	cmpl $4, cs_mode
+	je 6f
 	cmpl $0, pp_two
 	je 6f
 	jmp 7f
@@ -2013,10 +2172,29 @@ vd_vsearch:
 	pushl %esi
 	pushl %edi
 	pushl %ebp
+	movl $0, cs_imod		# iterated colour: shade, shade x prim, x env
+.Limod:
+	xorl %ebx, %ebx
+0:	movl cv_sh(,%ebx,4), %eax
+	cmpl $0, cs_imod
+	je 3f
+	movl %ebx, %ecx			# x prim / env per channel (/ 255)
+	movl cv_pr(,%ebx,4), %edx
+	testl $1, cs_imod
+	jnz 1f
+	movl cv_en(,%ebx,4), %edx
+1:	cmpl $3, cs_imod		# 1, 2: colour only (alpha x 1)
+	jae 2f
+	orl $0xFF000000, %edx
+2:	call cs_mul4
+3:	movl %eax, cs_sh(,%ebx,4)
+	incl %ebx
+	cmpl $4, %ebx
+	jb 0b
 	xorl %ebp, %ebp			# assignment
 .Lasg:
 	cmpl $NASG, %ebp
-	jae .Lnotfound
+	jae .Lnext_imod
 	xorl %ebx, %ebx			# color0 / color1 per vector
 1:	movzbl cv_asg0(%ebp), %eax
 	call cs_asgv
@@ -2133,9 +2311,17 @@ vd_vsearch:
 .Lnext_asg:
 	incl %ebp
 	jmp .Lasg
+.Lnext_imod:
+	incl cs_imod
+	cmpl $5, cs_imod
+	jb .Limod
+	jmp .Lnotfound
 .Lfound:
 	movl %ebx, %eax
 	movl %ebp, %edx
+	movl cs_imod, %ecx
+	shll $10, %ecx
+	orl %ecx, %edx
 	popl %ebp
 	popl %edi
 	popl %esi
@@ -2148,6 +2334,37 @@ vd_vsearch:
 	popl %esi
 	popl %ebx
 	stc
+	ret
+
+# cs_mul4(eax, edx = R G B A bytes) -> eax = the products / 255
+cs_mul4:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	movl %eax, %esi
+	movl %edx, %edi
+	xorl %ebx, %ebx
+	movl $4, %ecx
+1:	rorl $8, %ebx
+	movl %esi, %eax
+	andl $0xFF, %eax
+	movl %edi, %edx
+	andl $0xFF, %edx
+	imull %edx, %eax
+	addl $127, %eax
+	movl $0x8081, %edx		# / 255: x * 0x8081 >> 23
+	imull %edx, %eax
+	shrl $23, %eax
+	orl %eax, %ebx
+	shrl $8, %esi
+	shrl $8, %edi
+	decl %ecx
+	jnz 1b
+	rorl $8, %ebx
+	movl %ebx, %eax
+	popl %edi
+	popl %esi
+	popl %ebx
 	ret
 
 # cs_asgv(eax = 0 black 1 prim 2 env 3 white, ebx = vector) -> R G B A
@@ -2223,7 +2440,7 @@ ve_aother:
 	je 2f
 	movzbl cs_c1+3(,%ecx,4), %eax
 	ret
-1:	movzbl cv_sh+3(,%ecx,4), %eax
+1:	movzbl cs_sh+3(,%ecx,4), %eax
 	ret
 2:	movzbl cv_t+3(,%ecx,4), %eax
 	ret
@@ -2232,7 +2449,7 @@ ve_alocal:
 	jz 1f
 	movzbl cs_c0+3(,%ecx,4), %eax
 	ret
-1:	movzbl cv_sh+3(,%ecx,4), %eax
+1:	movzbl cs_sh+3(,%ecx,4), %eax
 	ret
 
 # ve_a(ebx = word, ecx = vector) -> eax = the Voodoo's alpha (0..255)
@@ -2309,7 +2526,7 @@ ve_c:
 	je 2f
 	movzbl cs_c1(%edi), %eax
 	jmp 3f
-1:	movzbl cv_sh(%edi), %eax
+1:	movzbl cs_sh(%edi), %eax
 	jmp 3f
 2:	movzbl cv_t(%edi), %eax
 3:	movl %eax, ve_oth
@@ -2317,7 +2534,7 @@ ve_c:
 	jz 4f
 	movzbl cs_c0(%edi), %eax
 	jmp 5f
-4:	movzbl cv_sh(%edi), %eax
+4:	movzbl cs_sh(%edi), %eax
 5:	movl %eax, ve_loc
 	xorl %edx, %edx			# src
 	testl $1 << 8, %ebx
@@ -2740,7 +2957,11 @@ tx_make:
 	pushl %esi
 	movl $pp_cc, %esi
 	call cc_eval
-	popl %esi
+	cmpl $3, vs_bake		# both cycles
+	jne 34f
+	movl $pp_cc+32, %esi
+	call cc_eval
+34:	popl %esi
 	movl px+S_COMB*4, %eax
 3:	movl %eax, (%edi)
 	movl %eax, %edx			# grey? alpha 0 / 255 only?
