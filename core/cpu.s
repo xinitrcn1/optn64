@@ -59,9 +59,6 @@
 	.globl host_sp, thunk_ret
 	.globl irq_check, fpu_cw
 gpr:		.space 32*8
-gpr_tag:	.space 32*4		# high word valid while tag == low word
-host_sp:	.space 4		# host stack pointer while guest code runs
-thunk_ret:	.space 4		# return address of the running helper thunk
 r_hi:		.space 8
 r_lo:		.space 8
 fpr:		.space 32*8
@@ -74,6 +71,9 @@ fcr31:		.space 4
 fpu_cw:		.space 4		# x87 control word mirroring FCR31.RM
 irq_check:	.space 4		# nonzero: re-evaluate interrupts at next block
 disp_esp:	.space 4		# dispatcher stack pointer for exceptions
+gpr_tag:	.space 32*4		# high word valid while tag == low word
+host_sp:	.space 4		# host stack pointer while guest code runs
+thunk_ret:	.space 4		# return address of the running helper thunk
 
 # time: now = slice_start + slice - cyc_left (instruction count, mod 2^32)
 slice_start:	.space 4

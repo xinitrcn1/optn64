@@ -15,6 +15,8 @@ const MSG_INPUT     0x49            # 'I' payload: u32 controller word (also the
 const MSG_EXIT      0x58            # 'X' no payload: window closed
 const MSG_FLASH     0x4C            # 'L' both ways: 128 KiB FlashRAM image (save data)
 const FLASH_BYTES   0x20000
+const MSG_EEPROM    0x45            # 'E' both ways: EEPROM image (save data)
+const EEPROM_BYTES  0x800           # up to 16 Kbit
 # core -> shim
 const MSG_FRAME     0x46            # 'F' payload: u16 w, u16 h, w*h XRGB8888
 const MSG_AUDIO     0x41            # 'A' payload: s16 stereo frames

@@ -223,7 +223,18 @@ gfx_task:
 	decl gfx_capture
 1:
 	.endif
-	movl $0, dl_sp
+	call gfx_ucode_kind		# which graphics microcode?
+	cmpl $UC_S2DEX, %eax
+	jne 2f
+	.ifdef DEBUG
+	cmpl $0, uc_warned
+	jne 3f
+	movl $1, uc_warned
+	DMSG "gfx: S2DEX task (not implemented yet)\n"
+3:
+	.endif
+	jmp .Lgfx_out
+2:	movl $0, dl_sp
 	movl $0, mv_sp
 	movl $1, mvp_dirty
 	movl spmem+0xFF0, %eax		# data_ptr: the display list
@@ -260,6 +271,7 @@ gfx_task:
 1:
 	.endif
 	fldcw fpu_cw			# leave the guest's rounding mode
+.Lgfx_out:
 	popl %ebp
 	popl %edi
 	popl %esi
@@ -1203,3 +1215,73 @@ clip_edge:
 n_gfxr:	.asciz "gfxA_rdram.bin"
 n_gfxs:	.asciz "gfxA_spmem.bin"
 	.endif
+
+# ------------------------------------------------------------------ microcode id
+
+	.set UC_F3DEX2, 0
+	.set UC_S2DEX, 1
+	.set UC_L3DEX, 2
+	.bss
+uc_last:	.space 4		# ucode_data of the last identified task
+uc_kind:	.space 4
+uc_warned:	.space 4
+	.text
+
+# gfx_ucode_kind() -> eax = UC_*, from the "RSP Gfx ucode XXXXX" string in
+# the task's ucode_data (scanned once per ucode_data address)
+gfx_ucode_kind:
+	movl spmem+0xFD8, %eax
+	cmpl uc_last, %eax
+	je 9f
+	movl %eax, uc_last
+	pushl %ebx
+	pushl %esi
+	movl $UC_F3DEX2, uc_kind
+	andl $RDRAM_MASK, %eax
+	movl %eax, %esi
+	movl spmem+0xFDC, %ebx		# ucode_data_size
+	cmpl $0x1000, %ebx
+	jbe 1f
+	movl $0x1000, %ebx
+1:	subl $20, %ebx
+	jle 8f
+2:	movl %esi, %eax			# "ucode " then the name
+	call gbyte
+	cmpb $'u', %al
+	jne 3f
+	leal 1(%esi), %eax
+	call gbyte
+	cmpb $'c', %al
+	jne 3f
+	leal 6(%esi), %eax
+	call gbyte
+	cmpb $'S', %al
+	je 4f
+	cmpb $'L', %al
+	je 5f
+	jmp 8f
+4:	leal 7(%esi), %eax
+	call gbyte
+	cmpb $'2', %al
+	jne 8f
+	movl $UC_S2DEX, uc_kind
+	jmp 8f
+5:	leal 7(%esi), %eax
+	call gbyte
+	cmpb $'3', %al
+	jne 8f
+	movl $UC_L3DEX, uc_kind
+	jmp 8f
+3:	incl %esi
+	decl %ebx
+	jnz 2b
+8:	popl %esi
+	popl %ebx
+9:	movl uc_kind, %eax
+	ret
+
+gbyte:					# eax = guest RDRAM address -> al
+	xorl $3, %eax
+	andl $RDRAM_MASK, %eax
+	movb rdram(%eax), %al
+	ret

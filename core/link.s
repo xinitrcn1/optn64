@@ -167,7 +167,12 @@ wait_input:
 	movl %edx, %ecx
 	call flash_receive
 	jmp 1b
-7:
+7:	cmpl $MSG_EEPROM, %eax
+	jne 9f
+	movl %edx, %ecx
+	call eeprom_receive
+	jmp 1b
+9:
 	.ifdef DEBUG
 	cmpl $MSG_DBGREQ, %eax
 	jne 5f

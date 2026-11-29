@@ -27,6 +27,7 @@ Every message is an 8-byte header `{ u8 tag; u8 pad[3]; u32 len }`
 | `I` | shim → core | u32 controller word `buttons<<16 \| x<<8 \| y` (PIF format) |
 | `X` | shim → core | none: window closed, exit now |
 | `L` | both | 128 KiB FlashRAM image (save data) |
+| `E` | both | 2 KiB EEPROM image (save data) |
 | `d` | shim → core | debug builds: u32 request (1 state dump, 2 trace graphics tasks) |
 | `D` | core → shim | debug builds: `char name[16]` + data, written under `--dump` |
 | `S` | core → shim | u32 audio rate Hz, u32 VI rate Hz |
@@ -50,6 +51,8 @@ Core exit codes (`EXIT_*`): 0 ok, 2 link lost, 3 unusable ROM,
 ## Save data
 
 The core never touches files. The shim reads
-`$HOME/.optn64/<rom file name>.fla` (128 KiB) at start and sends it as
-`L`. The core sends `L` back after every FlashRAM erase or program, and
-the shim writes it atomically (`.tmp` + `rename`).
+`$HOME/.optn64/<rom file name>.fla` (128 KiB FlashRAM) and `.eep` (EEPROM)
+at start and sends them as `L` / `E`. The core sends them back after every
+FlashRAM erase/program or EEPROM block write, and the shim writes them
+atomically (`.tmp` + `rename`). EEPROM size (4 or 16 Kbit) comes from a
+small game-code table in `core/eeprom.s`.

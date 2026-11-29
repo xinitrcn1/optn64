@@ -40,6 +40,7 @@ au_w0:		.space 4
 au_w1:		.space 4
 au_out:		.space 0x40000		# AI buffer converted for the shim
 au_lastrate:	.space 4
+au_warned:	.space 4
 au_rate_msg:	.space 8
 
 	.text
@@ -81,7 +82,27 @@ wr16g:
 
 	.globl audio_task
 audio_task:
-	pushl %ebx
+	movl spmem+0xFD8, %eax		# ucode_data + 0x10 identifies the ABI
+	andl $RDMASK & ~3, %eax
+	cmpl $0x0000127C, rdram+0x10(%eax)	# naudio
+	je 0f
+	.ifdef DEBUG
+	cmpl $0, au_warned
+	jne 1f
+	movl $1, au_warned
+	DMSG "audio: unsupported audio ucode, ucode_data+0 "
+	DHEX rdram(%eax)
+	DMSG " +10 "
+	DHEX rdram+0x10(%eax)
+	DMSG " +28 "
+	DHEX rdram+0x28(%eax)
+	DMSG " +30 "
+	DHEX rdram+0x30(%eax)
+	DNL
+1:
+	.endif
+	ret
+0:	pushl %ebx
 	pushl %esi
 	pushl %edi
 	pushl %ebp

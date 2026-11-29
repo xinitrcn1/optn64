@@ -774,6 +774,8 @@ pif_joybus:
 	leal 2(%esi), %eax		# command byte
 	PB %ecx, %eax
 	leal 2(%esi,%ebx), %edx		# edx = index of the first rx byte
+	cmpl $4, %edi			# channel 4: cartridge EEPROM
+	je .Lpif_eeprom
 	testl %edi, %edi
 	jnz .Lpif_absent
 	cmpl $0x01, %ecx
@@ -806,6 +808,14 @@ pif_joybus:
 	call pif_put
 	movl input_word, %eax
 	call pif_put
+	jmp .Lpif_adv
+.Lpif_eeprom:				# ecx = command, edx = first rx byte
+	pushl %ebx
+	pushl %esi
+	leal 3(%esi), %eax		# first tx byte after the command
+	call eeprom_cmd			# eax = tx data index, ecx = cmd, edx = rx index
+	popl %esi
+	popl %ebx
 	jmp .Lpif_adv
 .Lpif_absent:
 	leal 1(%esi), %eax		# rx byte |= 0x80: no response

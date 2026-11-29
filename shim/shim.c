@@ -198,8 +198,9 @@ static void send_rom(const char *path)
 	free(buf);
 }
 
-/* Save data: $HOME/.optn64/<rom file name>.fla, 128 KiB FlashRAM image. */
-static char save_path[1024];
+/* Save data: $HOME/.optn64/<rom file name>.fla (128 KiB FlashRAM) and
+ * .eep (EEPROM), written atomically whenever the core sends an image. */
+static char save_path[1024], eep_path[1024];
 
 static void save_init(const char *rom)
 {
@@ -211,28 +212,35 @@ static void save_init(const char *rom)
 	snprintf(save_path, sizeof save_path, "%s/.optn64", home);
 	mkdir(save_path, 0755);
 	snprintf(save_path, sizeof save_path, "%s/.optn64/%s.fla", home, basename(tmp));
-	FILE *f = fopen(save_path, "rb");
-	if (!f)
-		return;
+	snprintf(eep_path, sizeof eep_path, "%s/.optn64/%s.eep", home, basename(tmp));
 	static uint8_t img[FLASH_BYTES];
-	if (fread(img, 1, sizeof img, f) == sizeof img && !send_msg(MSG_FLASH, img, sizeof img))
-		die("send save");
-	fclose(f);
+	FILE *f = fopen(save_path, "rb");
+	if (f) {
+		if (fread(img, 1, FLASH_BYTES, f) == FLASH_BYTES && !send_msg(MSG_FLASH, img, FLASH_BYTES))
+			die("send save");
+		fclose(f);
+	}
+	f = fopen(eep_path, "rb");
+	if (f) {
+		if (fread(img, 1, EEPROM_BYTES, f) == EEPROM_BYTES && !send_msg(MSG_EEPROM, img, EEPROM_BYTES))
+			die("send save");
+		fclose(f);
+	}
 }
 
-static void save_write(const uint8_t *img, uint32_t len)
+static void save_write(const char *path, const uint8_t *img, uint32_t len)
 {
-	if (!save_path[0] || len != FLASH_BYTES)
+	if (!path[0])
 		return;
 	char tmp[1100];
-	snprintf(tmp, sizeof tmp, "%s.tmp", save_path);
+	snprintf(tmp, sizeof tmp, "%s.tmp", path);
 	FILE *f = fopen(tmp, "wb");
 	if (!f)
 		return;
 	bool ok = fwrite(img, 1, len, f) == len;
 	ok = fclose(f) == 0 && ok;
 	if (ok)
-		rename(tmp, save_path);
+		rename(tmp, path);
 	else
 		unlink(tmp);
 }
@@ -412,8 +420,12 @@ int main(int argc, char **argv)
 				fprintf(stderr, "optn64: core stopped (code %d)\n", status);
 			break;
 		}
-		if (hdr[0] == MSG_FLASH) {
-			save_write(payload, len);
+		if (hdr[0] == MSG_FLASH && len == FLASH_BYTES) {
+			save_write(save_path, payload, len);
+			continue;
+		}
+		if (hdr[0] == MSG_EEPROM && len == EEPROM_BYTES) {
+			save_write(eep_path, payload, len);
 			continue;
 		}
 		if (hdr[0] == MSG_AUDIO) {

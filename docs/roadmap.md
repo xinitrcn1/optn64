@@ -1,7 +1,12 @@
 # Roadmap
 
-Target: `papermario.n64` (NMQP, PAL, v64 byte order, CIC-6103, entry
-`0x80125C00`).
+Targets, tested in parallel:
+
+- `papermario.n64` — Paper Mario (NMQP, PAL, v64, CIC-6103, entry
+  `0x80125C00`): F3DEX2, naudio, FlashRAM.
+- `marioparty.n64` — Mario Party 3 (NMVP, PAL, v64, CIC-6102, entry
+  `0x80000400`): F3DEX2 (also ships S2DEX/L3DEX, not seen in use yet),
+  naudio, 16 Kbit EEPROM. Boots through the intro to the title.
 
 | # | Milestone | State |
 |---|---|---|
@@ -16,7 +21,7 @@ Target: `papermario.n64` (NMQP, PAL, v64 byte order, CIC-6103, entry
 | M7 | libultra signature matching and native replacements (UltraHLE-style) | |
 | M8 | Audio HLE → SDL3 audio stream | done — naudio ABI, 32 kHz stereo |
 | M8b | Optional SSE template variants selected by CPUID | |
-| M9 | FlashRAM saves; in game, playable | saves done; in game (Mario's house) |
+| M9 | FlashRAM + EEPROM saves; in game, playable | PM in game (Peach's castle); MP3 intro |
 
 ## Speed
 
