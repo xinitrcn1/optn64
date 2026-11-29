@@ -362,6 +362,21 @@ fp_cost:
 1:	movl %ebx, %eax
 	andl $63, %eax
 	xorl %esi, %esi			# esi = extra cycles
+	cmpl $2, fmt			# W/L formats other than CVT.S/CVT.D are
+	jb 2f				# unimplemented: one cycle for the real
+	cmpl $32, %eax			# operations (0..15, CVT.W, CVT.L), none
+	je 2f				# for reserved functions
+	cmpl $33, %eax
+	je 2f
+	cmpl $16, %eax
+	jb 3f
+	cmpl $36, %eax
+	je 3f
+	cmpl $37, %eax
+	jne .Lfc_done
+3:	movl $1, %esi
+	jmp .Lfc_done
+2:
 	movl fc_sf, %edx
 	orl fc_st, %edx			# edx = either operand special
 	cmpl $1, %eax

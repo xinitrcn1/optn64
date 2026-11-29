@@ -78,9 +78,11 @@ ev_handler:
 
 # time_now() -> eax = ticks (cycles / 2), modulo 2^32
 	.globl time_now
-time_now:
-	movl cyc_lo, %eax
+time_now:				# ticks: half the CPU clock, in the
+	movl cyc_lo, %eax		# phase a Count write set
 	movl cyc_hi, %edx
+	addl count_ph, %eax
+	adcl $0, %edx
 	shrdl $1, %edx, %eax
 	ret
 
@@ -88,11 +90,7 @@ time_now:
 # Count runs at half the CPU clock; a write to it restarts the half-cycle
 # phase (n64-systemtest "Timing: Half cycle calibration")
 count_now:
-	movl cyc_lo, %eax
-	movl cyc_hi, %edx
-	addl count_ph, %eax
-	adcl $0, %edx
-	shrdl $1, %edx, %eax
+	call time_now
 	addl count_off, %eax
 	ret
 	.bss
@@ -136,9 +134,11 @@ ev_recompute:
 2:	incl %ecx
 	cmpl $EV_N, %ecx
 	jb 1b
-	addl %edx, %edx			# ticks -> cycles, from the last even cycle
+	addl %edx, %edx			# ticks -> cycles, from the last tick edge
 	movl cyc_lo, %eax
+	addl count_ph, %eax
 	andl $~1, %eax
+	subl count_ph, %eax
 	addl %edx, %eax
 	movl %eax, ev_dead
 	popl %ebx
@@ -333,6 +333,14 @@ exc_raise:
 	.ifdef DEBUG
 	call exc_log
 	.endif
+	movl $4, %ecx			# entry cost: 3 cycles from decode (BREAK,
+	cmpl $EXC_SYS, %eax		# SYSCALL, RI, CpU), 4 from execute
+	jb 6f				# (n64-systemtest "Timing: Exceptions")
+	cmpl $EXC_CPU, %eax
+	ja 6f
+	movl $3, %ecx
+6:	addl %ecx, cyc_lo
+	adcl $0, cyc_hi
 	movl cop0+C0_CAUSE*4, %ecx
 	cmpl $EXC_CPU, %eax		# CE is only meaningful (kept) for CpU
 	je 5f				# (and for exc_ri_ce)
@@ -679,9 +687,8 @@ c0_write:
 	movl cyc_lo, %eax
 	andl $1, %eax
 	movl %eax, count_ph
-	movl $0, count_off
 	pushl %ecx
-	call count_now
+	call time_now
 	popl %ecx
 	subl %eax, %ecx
 	movl %ecx, count_off
@@ -774,7 +781,9 @@ op_cop0:
 	je emux_ioctl
 	ret
 
-.Leret:					# ERET: no delay slot
+.Leret:					# ERET: no delay slot; it refills the
+	addl $2, cyc_lo			# pipeline: two more cycles (n64-systemtest
+	adcl $0, cyc_hi			# "Timing: Exceptions" round trips)
 	movl cop0+C0_STATUS*4, %eax
 	testl $ST_ERL, %eax
 	jz 1f
