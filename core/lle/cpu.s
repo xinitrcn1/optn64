@@ -33,6 +33,10 @@ pc:		.space 4		# next instruction to execute
 cop0_hi:	.space 32*4		# high words of the 64-bit registers
 npc:		.space 4		# the one after it
 cur_pc:		.space 4		# instruction executing now
+	.globl pc_hi, npc_hi, cur_hi
+pc_hi:		.space 4		# (the PC is 64-bit: high words)
+npc_hi:		.space 4
+cur_hi:		.space 4
 ds_cur:		.space 4		# it is in a branch delay slot
 ds_next:	.space 4		# the next one will be
 fcr31:		.space 4
@@ -174,8 +178,12 @@ timer_fire:
 cpu_run:
 	movl %esp, loop_esp
 	movl pc, %eax
+	cltd
+	movl %edx, pc_hi
 	addl $4, %eax
+	adcl $0, %edx
 	movl %eax, npc
+	movl %edx, npc_hi
 	movl $0, ds_next
 	movl $0x20000000, cop0+C0_ENTRYHI*4	# (anything; IPL3 leaves junk)
 	movl $0, cop0+C0_ENTRYHI*4
@@ -197,16 +205,23 @@ cpu_run:
 	testl $0xFF00, %eax
 	jnz .Linterrupt
 .Lfetch:
-	movl pc, %eax
-	movl %eax, cur_pc
 	movl ds_next, %edx
 	movl %edx, ds_cur
 	movl $0, ds_next
-	movl npc, %edx
-	movl %edx, pc
-	addl $4, %edx
-	movl %edx, npc
-	call fetch			# eax = cur_pc -> ebx = instruction
+	movl pc_hi, %edx		# cur = pc, pc = npc, npc += 4 (64-bit)
+	movl %edx, cur_hi
+	movl pc, %eax
+	movl %eax, cur_pc
+	movl npc, %ecx
+	movl %ecx, pc
+	movl npc_hi, %edx
+	movl %edx, pc_hi
+	addl $4, %ecx
+	adcl $0, %edx
+	movl %ecx, npc
+	movl %edx, npc_hi
+	movl cur_hi, %edx
+	call fetch			# edx:eax = cur -> instruction
 	movl %eax, %ebx
 	addl $1, cyc_lo			# one pipeline cycle per instruction
 	adcl $0, cyc_hi
@@ -223,6 +238,8 @@ cpu_run:
 .Linterrupt:				# taken before the instruction at pc
 	movl pc, %eax
 	movl %eax, cur_pc
+	movl pc_hi, %eax
+	movl %eax, cur_hi
 	movl ds_next, %eax
 	movl %eax, ds_cur
 	movl $EXC_INT, %eax
@@ -257,14 +274,15 @@ exc_raise:
 	decl %eax
 	shll $7, %eax
 	movl %eax, %edx
-1:	movl cur_pc, %eax
+1:	movl cur_pc, %eax		# EPC: the instruction, or its branch
+	movl cur_hi, %ebx
 	cmpl $0, ds_cur
 	je 3f
 	subl $4, %eax
+	sbbl $0, %ebx
 	orl $CAUSE_BD, %ecx
 3:	movl %eax, cop0+C0_EPC*4
-	sarl $31, %eax
-	movl %eax, cop0_hi+C0_EPC*4
+	movl %ebx, cop0_hi+C0_EPC*4
 	orl $ST_EXL, cop0+C0_STATUS*4
 2:	movl %ecx, cop0+C0_CAUSE*4
 	movl $0, tlb_refill
@@ -272,10 +290,12 @@ exc_raise:
 	testl $ST_BEV, cop0+C0_STATUS*4
 	jz 4f
 	movl $0xBFC00200, %eax
-4:	addl %edx, %eax
+4:	addl %edx, %eax			# (vectors are sign-extended KSEG0/1)
 	movl %eax, pc
+	movl $-1, pc_hi
 	addl $4, %eax
 	movl %eax, npc
+	movl $-1, npc_hi
 	movl $0, ds_next
 	call fetch_flush
 	jmp .Lstep
@@ -292,6 +312,8 @@ cpu_exception:
 	jz 1f
 	addl $4, %edx
 1:	movl %edx, cur_pc
+	sarl $31, %edx
+	movl %edx, cur_hi
 	jmp exc_raise
 
 # exc_cpu(eax=coprocessor) -- Coprocessor Unusable
@@ -332,24 +354,28 @@ fe_vpage:	.space 4		# vaddr >> 12 of the kept page, or -1
 fe_delta:	.space 4		# physical - virtual for that page
 fe_cached:	.space 4
 fe_re:		.space 4		# Reverse Endian fetch
+fe_vhi:		.space 4		# high word of the kept page's address
 	.text
 	.globl fetch_flush
 fetch_flush:
 	movl $-1, fe_vpage
 	ret
-fetch:
+fetch:					# (edx:eax = virtual address)
 	testb $3, %al
 	jnz 9f
-	movl %eax, %edx
-	shrl $12, %edx
-	cmpl fe_vpage, %edx
+	movl %eax, %ecx
+	shrl $12, %ecx
+	cmpl fe_vpage, %ecx
+	jne 8f
+	cmpl fe_vhi, %edx
 	je 1f
-	pushl %eax			# translate the page
-	movl %eax, %edx
-	sarl $31, %edx			# sign-extended 32-bit PC
+8:	pushl %eax			# translate the page
+	movl %edx, fe_vhi
+	movl %ecx, fe_vpage
 	movl $ACC_FETCH, %ecx
+	movl $-1, fe_vpage		# (in case xlat faults)
 	call xlat
-	popl %edx			# vaddr
+	popl %edx			# vaddr low
 	movl %eax, %ecx
 	subl %edx, %ecx
 	movl %ecx, fe_delta
@@ -360,10 +386,10 @@ fetch:
 	setnz %cl
 	movzbl %cl, %ecx
 	movl %ecx, fe_re
-	popl %edx
-	movl %edx, %eax
-	shrl $12, %edx
-	movl %edx, fe_vpage
+	popl %eax
+	movl %eax, %ecx
+	shrl $12, %ecx
+	movl %ecx, fe_vpage
 1:	movl %eax, %edx
 	addl fe_delta, %edx		# physical
 	cmpl $0, fe_re			# Reverse Endian: words of a doubleword
@@ -377,9 +403,7 @@ fetch:
 	call uc_charge
 	popl %eax
 	jmp rd32
-9:	movl %eax, %edx			# misaligned PC: AdEL, EPC = the PC
-	sarl $31, %edx
-	movl $ACC_FETCH, %ecx
+9:	movl $ACC_FETCH, %ecx		# misaligned PC: AdEL, EPC = the PC
 	jmp addr_error
 
 # ------------------------------------------------------------------ dispatch
@@ -681,13 +705,18 @@ op_cop0:
 	jz 1f
 	andl $~ST_ERL, %eax
 	movl cop0+C0_ERROREPC*4, %edx
+	movl cop0_hi+C0_ERROREPC*4, %ecx
 	jmp 2f
 1:	andl $~ST_EXL, %eax
 	movl cop0+C0_EPC*4, %edx
+	movl cop0_hi+C0_EPC*4, %ecx
 2:	movl %eax, cop0+C0_STATUS*4
 	movl %edx, pc
+	movl %ecx, pc_hi
 	addl $4, %edx
+	adcl $0, %ecx
 	movl %edx, npc
+	movl %ecx, npc_hi
 	movl $0, ds_next
 	movl $0, llbit
 	jmp fetch_flush
@@ -759,7 +788,7 @@ xlog_buf:	.space 4096
 
 # exc_log -- the first exceptions, for debugging (preserves eax)
 exc_log:
-	cmpl $64, exc_logged
+	cmpl $200000, exc_logged
 	jae 9f
 	cmpl $EXC_INT, %eax
 	je 9f
@@ -768,6 +797,10 @@ exc_log:
 	DHEX %eax
 	DMSG " at "
 	DHEX cur_pc
+	DMSG " insn "
+	DHEX %ebx
+	DMSG " ds "
+	DHEX ds_cur
 	DNL
 9:	ret
 	.bss

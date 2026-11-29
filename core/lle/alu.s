@@ -84,17 +84,24 @@ set_rd:
 	SETG %ecx
 	ret
 
-s_jr:	F_RS %eax
-	movl gpr(,%eax,8), %eax
+s_jr:	F_RS %ecx
+	movl gpr(,%ecx,8), %eax
+	movl gpr+4(,%ecx,8), %edx
 	jmp jump_to
-s_jalr:	F_RS %eax
-	movl gpr(,%eax,8), %eax		# read before rd may overwrite rs
-	pushl %eax
-	movl pc, %eax			# link: after this jump's delay slot
-	addl $4, %eax
-	call set_rd32
+s_jalr:	F_RS %ecx
+	pushl gpr+4(,%ecx,8)		# read before rd may overwrite rs
+	pushl gpr(,%ecx,8)
+	call link64			# link: after this jump's delay slot
+	call set_rd
 	popl %eax
+	popl %edx
 	jmp jump_to
+# link64 -> edx:eax = pc + 4 (64-bit)
+link64:	movl pc, %eax
+	movl pc_hi, %edx
+	addl $4, %eax
+	adcl $0, %edx
+	ret
 
 s_syscall:
 	movl $EXC_SYS, %eax
@@ -708,9 +715,7 @@ r_bgezall:
 link_ra:
 	F_RS %ecx
 	pushl gpr+4(,%ecx,8)
-	movl pc, %eax
-	addl $4, %eax
-	cltd
+	call link64
 	movl %eax, gpr+31*8
 	movl %edx, gpr+31*8+4
 	popl %eax
@@ -762,13 +767,17 @@ eq_rs_imm:
 # branch_taken: npc = cur_pc + 4 + (imm << 2); the next instruction is the
 # delay slot.  branch_skip (likely, not taken): the delay slot is skipped.
 	.globl branch_taken, branch_skip, jump_to
-branch_taken:
+branch_taken:				# cur + 4 + (imm << 2), 64-bit
 	F_IMM %eax
 	shll $2, %eax
-	addl cur_pc, %eax
+	cltd
 	addl $4, %eax
-jump_to:
+	adcl $0, %edx
+	addl cur_pc, %eax
+	adcl cur_hi, %edx
+jump_to:				# npc = edx:eax
 	movl %eax, npc
+	movl %edx, npc_hi
 	movl $1, ds_next
 	.ifdef DEBUG
 	movl trace_ring+65536*4, %ecx	# record the target
@@ -780,9 +789,13 @@ jump_to:
 	ret
 branch_skip:
 	movl npc, %eax
+	movl npc_hi, %edx
 	movl %eax, pc
+	movl %edx, pc_hi
 	addl $4, %eax
+	adcl $0, %edx
 	movl %eax, npc
+	movl %edx, npc_hi
 	ret
 not_taken:
 	movl $1, ds_next
@@ -792,13 +805,12 @@ not_taken:
 op_j:	movl %ebx, %eax
 	andl $0x03FFFFFF, %eax
 	shll $2, %eax
-	movl pc, %edx			# region of the delay slot
+	movl pc, %edx			# region of the delay slot (64-bit)
 	andl $0xF0000000, %edx
 	orl %edx, %eax
+	movl pc_hi, %edx
 	jmp jump_to
-op_jal:	movl pc, %eax			# (pc+4: right even in a delay slot)
-	addl $4, %eax
-	cltd
+op_jal:	call link64			# (pc+4: right even in a delay slot)
 	movl %eax, gpr+31*8
 	movl %edx, gpr+31*8+4
 	jmp op_j
