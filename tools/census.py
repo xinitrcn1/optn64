@@ -15,6 +15,14 @@ def load(pre):
     p = b''.join(open(f, 'rb').read() for f in sorted(glob.glob(pre + 'prof??.bin')))
     return [struct.unpack_from('<IIIIi', p, k) for k in range(0, len(p), 32)]
 n = int(sys.argv[1]) if len(sys.argv) > 1 else 40
+def ctl(v):                 # a branch or jump (its delay slot follows)
+    op = v >> 26
+    return op in (1, 2, 3, 4, 5, 6, 7, 0x14, 0x15, 0x16, 0x17) or \
+        (op == 0 and (v & 0x3E) == 8) or (op == 0x11 and (v >> 21) & 31 == 8)
+def span(w, x):             # words of the block (a hooked entry charges more)
+    for k in range(x[2]):
+        if ctl(w[((x[1] + 4 * k) & 0x7FFFFF) // 4]): return min(k + 2, x[2])
+    return x[2]
 W = {}
 for g in G:
     r = open(f'work/prof/{g}/s001500_rdram.bin', 'rb').read()
@@ -35,7 +43,7 @@ for g in G:
         c = x[0] - (b[i][0] if i < len(b) and b[i][1] == x[1] else 0)
         if c <= 0 or not (0x80000000 <= x[1] < 0x80800000): continue
         tot += c * x[2]; ex.append((x[1], c * x[2], c * x[3]))
-        for k in range(x[2]):
+        for k in range(span(w, x)):
             v = w[((x[1] + 4 * k) & 0x7FFFFF) // 4]
             if v >> 26 == 3:
                 calls[(x[1] & 0xF0000000) | ((v & 0x03FFFFFF) << 2)] += c
