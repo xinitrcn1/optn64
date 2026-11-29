@@ -163,17 +163,37 @@ hle_sigs:
 	.long 0x954a0000, 0x3c010000, 0xac2a0000, 0x3088ff01, 0x3169ff00
 	.long 0x01094024, 0x3c010000, 0x34210000, 0x01816024, 0x01886025
 	.long 0x408c6000, 0x00000000, 0x00000000, 0x03e00008, 0x00000000
+	.long 0x8000000E	# guRotateF (PM / MP3), masked
+	.long 88	# words
+	.long 0x27bd0000, 0xafb00000, 0x00808021, 0x27a40000, 0xf7b40000
+	.long 0x4485a000, 0x27a50000, 0xafa60000, 0x27a60000, 0xafbf0000
+	.long 0xf7be0000, 0xf7bc0000, 0xf7ba0000, 0xf7b80000, 0xf7b60000
+	.long 0x0c000000, 0xafa70000, 0x3c010000, 0xc4200000, 0x4600a502
+	.long 0x0c000000, 0x4600a306, 0x4600a306, 0x0c000000, 0x46000786
+	.long 0xc7a20000, 0xc7b60000, 0x46161702, 0xc7b40000, 0x4614b582
+	.long 0x3c010000, 0x4481d000, 0x4602a502, 0x46000606, 0x4618d301
+	.long 0x460ce702, 0x00000000, 0x460cb582, 0x00000000, 0x460ca502
+	.long 0x0c000000, 0x02002021, 0xc7a20000, 0x46021302, 0x460cd001
+	.long 0x4600c002, 0xc7a40000, 0xc7a80000, 0x46006000, 0x461e2102
+	.long 0xe6000000, 0xc7a00000, 0x46000302, 0x00000000, 0x461e1082
+	.long 0x460cd181, 0x4604a000, 0x4606c182, 0x4602b281, 0xe6000000
+	.long 0xc7a00000, 0x46066180, 0x46000302, 0x4602b580, 0x4604a501
+	.long 0x461e4202, 0x460cd681, 0x4608e001, 0x461ac602, 0x4608e700
+	.long 0xe60a0000, 0xe6160000, 0xe6140000, 0x46186600, 0xe61c0000
+	.long 0xe6000000, 0xe6060000, 0xe6180000, 0x8fbf0000, 0x8fb00000
+	.long 0xd7be0000, 0xd7bc0000, 0xd7ba0000, 0xd7b80000, 0xd7b60000
+	.long 0xd7b40000, 0x03e00008, 0x27bd0000
 	.long 0
 	.globl hle_fn
 hle_fn:	.long 0, 0, hle_bzero, hle_bcopy, os_dispatch, os_yield, hle_yay0, os_exc	# by kind
 	.long hle_v2p, hle_sendmesg, hle_recvmesg, hle_mtxcatf, hle_mtxf2l
-	.long hle_setintmask
+	.long hle_setintmask, hle_rotatef
 	.globl hle_cyc
 hle_cyc:	.long 8, 8, 8, 8, 100, 170, 8, 110	# cycles charged per kind
-	.long 14, 70, 70, 300, 180, 40
+	.long 14, 70, 70, 300, 180, 40, 260
 	.globl hle_host
 hle_host:	.long 0, 0, 40, 60, 500, 700, 40, 450	# host instructions a call costs
-	.long 12, 50, 50, 220, 140, 60
+	.long 12, 50, 50, 220, 140, 60, 120
 	.globl hle_epc_kinds
 hle_epc_kinds:	.long (1 << 9) | (1 << 10) | (1 << 13)	# store hle_epc, may return 2
 					# (estimates; for the profile ratio)
@@ -1896,4 +1916,110 @@ hle_setintmask:
 9:	popl %edi
 	popl %esi
 	popl %ebx
+	ret
+
+# hle_rotatef -- guRotateF(a0 = mf, a1 = angle in degrees, a2/a3 = x, y,
+# z at sp + 16; floats in integer registers, o32): libultra's rotation
+# about the normalised axis, in x87 precision with fsincos (not the
+# guest's sinf / cosf bit for bit), stored as singles
+	.section .rodata
+rot_dtor:	.double 0.017453292519943295
+rot_one:	.float 1.0
+	.bss
+	.balign 8
+rot_x:	.space 8
+rot_y:	.space 8
+rot_z:	.space 8
+rot_s:	.space 8
+rot_c:	.space 8
+rot_t:	.space 8
+	.text
+	# ROTD v, other -- mf[d][d] = v*v + c*(1 - v*v)
+	.macro ROTD v, off
+	fldl \v
+	fmull \v
+	fld1
+	fsub %st(1), %st
+	fmull rot_c
+	faddp
+	fstps \off(%edi)
+	.endm
+	# ROTO p, q, w, offm, offp -- (p*q*t) -/+ w*s into offm / offp
+	.macro ROTO p, q, w, offm, offp
+	fldl \p
+	fmull \q
+	fmull rot_t
+	fldl \w
+	fmull rot_s
+	fld %st(1)
+	fsub %st(1), %st
+	fstps \offm(%edi)
+	faddp
+	fstps \offp(%edi)
+	.endm
+hle_rotatef:
+	pushl %edi
+	movl gpr+4*8, %eax
+	movl $64, %ecx
+	call rd_range
+	jc 8f
+	leal rdram(%eax), %edi
+	movl gpr+29*8, %eax		# z: the fifth argument word
+	addl $16, %eax
+	movl $4, %ecx
+	call rd_range
+	jc 8f
+	flds gpr+6*8			# normalise (x, y, z)
+	fstpl rot_x
+	flds gpr+7*8
+	fstpl rot_y
+	flds rdram(%eax)
+	fstpl rot_z
+	fldl rot_x
+	fmul %st(0), %st
+	fldl rot_y
+	fmul %st(0), %st
+	faddp
+	fldl rot_z
+	fmul %st(0), %st
+	faddp
+	fsqrt
+	fld1				# 1 / |v| (forms without the AT&T
+	fdiv %st(1), %st		# fsubp / fdivp operand swap)
+	fstp %st(1)
+	fldl rot_x
+	fmul %st(1), %st
+	fstpl rot_x
+	fldl rot_y
+	fmul %st(1), %st
+	fstpl rot_y
+	fmull rot_z
+	fstpl rot_z
+	flds gpr+5*8			# angle -> sine, cosine, 1 - cosine
+	fmull rot_dtor
+	fsincos				# st0 cos, st1 sin
+	fstl rot_c
+	fld1
+	fsub %st(1), %st		# 1 - cos
+	fstpl rot_t
+	fstp %st(0)
+	fstpl rot_s
+	xorl %eax, %eax			# guMtxIdentF
+	movl $15, %ecx
+1:	movl %eax, (%edi,%ecx,4)
+	decl %ecx
+	jns 1b
+	movl rot_one, %eax
+	movl %eax, 60(%edi)
+	ROTD rot_x, 0
+	ROTD rot_y, 20
+	ROTD rot_z, 40
+	ROTO rot_y, rot_z, rot_x, 36, 24	# [2][1] = bc - xs, [1][2] = bc + xs
+	ROTO rot_z, rot_x, rot_y, 8, 32		# [0][2] = ca - ys, [2][0] = ca + ys
+	ROTO rot_x, rot_y, rot_z, 16, 4		# [1][0] = ab - zs, [0][1] = ab + zs
+	movl $1, %eax
+	popl %edi
+	ret
+8:	xorl %eax, %eax
+	popl %edi
 	ret
