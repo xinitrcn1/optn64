@@ -216,6 +216,8 @@ op_ld:	call need64
 
 # ld8 / ld16 (eax = physical) -> eax
 ld8:	movl %eax, %ecx
+	call cart_narrow
+	jc 9f
 	pushl %ecx
 	call mrd
 	popl %ecx
@@ -224,7 +226,13 @@ ld8:	movl %eax, %ecx
 	shll $3, %ecx
 	shrl %cl, %eax
 	ret
+9:	testl $1, %ecx			# cartridge: a byte of the upper half
+	jnz 1f
+	shrl $8, %eax
+1:	ret
 ld16:	movl %eax, %ecx
+	call cart_narrow
+	jc 9f
 	pushl %ecx
 	call mrd
 	popl %ecx
@@ -232,6 +240,32 @@ ld16:	movl %eax, %ecx
 	xorl $2, %ecx
 	shll $3, %ecx
 	shrl %cl, %eax
+	ret
+9:	ret
+
+# cart_narrow(ecx = physical): 8/16-bit reads from the cartridge (domain 1)
+# fetch the word at ((a & ~1) + 2) & ~3 and see its upper half, so every
+# other halfword is unreachable (n64-systemtest tests/cart_memory).
+# -> CF set and eax = that upper half; CF clear for other addresses
+cart_narrow:
+	cmpl $0, xa_cached
+	jne 8f
+	cmpl $0x10000000, %ecx
+	jb 8f
+	cmpl $0x1FC00000, %ecx
+	jae 8f
+	pushl %ecx
+	movl %ecx, %eax
+	andl $~1, %eax
+	addl $2, %eax
+	andl $~3, %eax
+	call uc_charge
+	call bus_r32
+	popl %ecx
+	shrl $16, %eax
+	stc
+	ret
+8:	clc
 	ret
 # ld64(eax = physical, 8-aligned) -> edx:eax
 ld64:	pushl %eax

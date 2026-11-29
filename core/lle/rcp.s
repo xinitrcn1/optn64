@@ -535,7 +535,12 @@ pi_r:
 	cmpl $0, pi_busy
 	je 3f
 	movl $3, %eax
-3:	testl $MI_PI, mi_regs+8
+3:	pushl %eax
+	call cart_latch_live		# a cartridge write still pending: IO busy
+	popl %eax
+	jz 4f
+	orl $2, %eax
+4:	testl $MI_PI, mi_regs+8
 	jz 2f
 	orl $8, %eax			# interrupt pending
 2:	ret
