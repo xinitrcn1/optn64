@@ -956,6 +956,14 @@ inl_dint2:	.long 0x3c0a0000, 0x254a0000, 0x8d4b0000, 0x316bff00, 0x40086000
 	.long 0x312aff00, 0x01485024, 0x3c010000, 0x34210000, 0x01214824
 	.long 0x012a4825, 0x24010000, 0x01214824, 0x40896000, 0x00000000
 	.long 0x00000000, 0x03e00008, 0x00000000
+	# PM's (GCC) sins, masked (j, the table's lui / lhu), and coss
+inl_sinp:	.long 0x3084ffff, 0x00042102, 0x30820400, 0x10400004, 0x00802821
+	.long 0x00041027, 0x08000000, 0x304203ff, 0x308203ff, 0x00021040
+	.long 0x3c030000, 0x00621821, 0x94630000, 0x30a20800, 0x14400003
+	.long 0x00031023, 0x08000000, 0x00031400, 0x00021400, 0x03e00008
+	.long 0x00021403
+inl_cosp:	.long 0x27bdffe8, 0xafbf0010, 0x24844000, 0x0c000000, 0x3084ffff
+	.long 0x00021400, 0x8fbf0010, 0x00021403, 0x03e00008, 0x27bd0018
 	# coss: sins (a0 + 0x4000) through a frame (exact words; 6 is the jal)
 inl_coss:	.long 0x27bdffe8, 0xafa40018, 0x00802825, 0x24a44000, 0xafbf0014
 	.long 0x308effff, 0x0c000000, 0x01c02025, 0x8fbf0014, 0x27bd0018
@@ -1023,6 +1031,54 @@ inl_sins_at:
 	movl %edx, inl_par
 	movl %esi, %eax
 	movl $28*4, %edx
+	call inl_range
+	clc
+	popl %edi
+	ret
+9:	stc
+	popl %edi
+	ret
+
+# inl_jtarget(eax=address, edx=j word at esi..) -> ZF set if it jumps there
+inl_jtarget:
+	andl $0x03FFFFFF, %edx
+	shll $2, %edx
+	movl %esi, %ecx
+	andl $0xF0000000, %ecx
+	orl %ecx, %edx
+	cmpl %eax, %edx
+	ret
+
+# inl_sinsp_at(esi=guest code) -> CF clear, inl_par = table (lui 10 +
+# lhu 12) if PM's sins is there; adds its range
+inl_sinsp_at:
+	pushl %edi
+	movl $inl_sinp, %edi
+	movl $21, %ecx
+	movl $1, %edx
+	call inl_words
+	jne 9f
+	leal 9*4(%esi), %eax		# its two j: inside it
+	movl 6*4(%esi), %edx
+	call inl_jtarget
+	jne 9f
+	leal 19*4(%esi), %eax
+	movl 16*4(%esi), %edx
+	call inl_jtarget
+	jne 9f
+	movl 10*4(%esi), %edx
+	movl 12*4(%esi), %ecx
+	shll $16, %edx
+	movswl %cx, %ecx
+	addl %ecx, %edx
+	testl $3, %edx
+	jnz 9f
+	leal -0x80000000+0x800(%edx), %eax
+	cmpl rdram_eff, %eax
+	jae 9f
+	movl %edx, inl_par
+	movl %esi, %eax
+	movl $21*4, %edx
 	call inl_range
 	clc
 	popl %edi
@@ -1149,7 +1205,49 @@ inl_match:
 	call inl_range
 	popl %eax
 	jmp 9f
-4:	movl %esi, %eax			# libultra sins
+4:	movl %esi, %eax			# PM's sins
+	call inl_sinsp_at
+	jc 41f
+	movl $17, inl_cyc
+	movl $12, %eax
+	jmp 9f
+41:	movl $inl_cosp, %edi		# PM's coss (exact but its jal)
+	movl $3, %ecx
+	xorl %edx, %edx
+	call inl_words
+	jne 42f
+	addl $4*4, %esi
+	addl $4*4, %edi
+	movl $6, %ecx
+	call inl_words
+	leal -4*4(%esi), %esi
+	jne 42f
+	movl 3*4(%esi), %eax
+	movl %eax, %edx
+	shrl $26, %edx
+	cmpl $3, %edx
+	jne 42f
+	andl $0x03FFFFFF, %eax
+	shll $2, %eax
+	movl %esi, %edx
+	andl $0xF0000000, %edx
+	orl %edx, %eax
+	leal -KSEG0+0x100(%eax), %edx
+	cmpl rdram_eff, %edx
+	jae 42f
+	pushl %esi
+	movl %eax, %esi
+	call inl_sinsp_at
+	popl %esi
+	jc 42f
+	movl %esi, %eax
+	movl $10*4, %edx
+	call inl_range
+	movl $27, inl_cyc
+	movl $13, %eax
+	jmp 9f
+42:	movl $0, inl_ng
+	movl %esi, %eax			# libultra sins (OoT's build)
 	call inl_sins_at
 	jc 5f
 	movl $17, inl_cyc

@@ -4554,7 +4554,9 @@ sn_tab:	.long 0, 0, 0, -1, -1, -1, 0, 0
 	.long sn_v2p, sn_dis, 8, -1, SN_V2P_J, -1, 0, 0	# 8 osVirtualToPhysical
 	.long sn_dis, sn_res, 7, -1, -1, -1, 0, 0		# 9 __osDisableInt
 	.long sn_dis, sn_res, 7, -1, -1, -1, 0, 0		# 10 (older SDK)
-	.long sn_res, sn_end, 12, -1, SN_RES_J, SN_RES_X, 0, 0	# 11 __osRestoreInt
+	.long sn_res, sn_sinp, 12, -1, SN_RES_J, SN_RES_X, 0, 0	# 11 __osRestoreInt
+	.long sn_sinp, sn_cosp, 14, SN_SINP_T, -1, -1, 0, 0	# 12 sins (PM's build)
+	.long sn_cosp, sn_end, 17, SN_COSP_T, -1, -1, 0, 0	# 13 coss (PM's build)
 	# sqrtf: jr ra ; sqrt.s f0, f12 (the SQRT.S template: blocks run at
 	# single precision)
 sn_sqrt:
@@ -4626,12 +4628,12 @@ sn_shl:	SHX 2
 1:	xorl $1, %edx
 	movswl 0x7FFFFFFC(,%edx,2), %edx
 	.endm
-	.macro SINS2
+	.macro SINS2 c800=2
 	testl $0x800, %eax
 	jz 2f
 	negl %edx
 	movswl %dx, %edx
-	subl $2, cyc_left
+	subl $\c800, cyc_left
 2:	movl %edx, gpr+2*8
 	.endm
 sn_sins:
@@ -4699,6 +4701,22 @@ sn_res:
 	jnz .+0x7FFFFFFF
 	.set SN_RES_X, . - 4 - sn_res
 1:
+	# PM's (GCC) sins: the same table walk (lhu, then sll / sra 16: the
+	# same s16), no store; its negated path is one instruction shorter
+sn_sinp:
+	movl gpr+4*8, %eax
+	SINS
+	.set SN_SINP_T, . - 4 - sn_sinp
+	SINS2 -1
+	# PM's coss: ra at 16(sp - 24), then sins (a0 + 0x4000)
+sn_cosp:
+	movl gpr+31*8, %edx
+	movl %edx, -8(%esp)
+	movl gpr+4*8, %eax
+	addl $0x4000, %eax
+	SINS
+	.set SN_COSP_T, . - 4 - sn_cosp
+	SINS2 -1
 sn_end:
 	.text
 
