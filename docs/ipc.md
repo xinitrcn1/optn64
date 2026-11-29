@@ -26,6 +26,9 @@ Every message is an 8-byte header `{ u8 tag; u8 pad[3]; u32 len }`
 | `R` | shim → core | cartridge image, any byte order (z64/v64/n64), ≤ 64 MiB |
 | `I` | shim → core | u32 controller word `buttons<<16 \| x<<8 \| y` (PIF format) |
 | `X` | shim → core | none: window closed, exit now |
+| `L` | both | 128 KiB FlashRAM image (save data) |
+| `d` | shim → core | debug builds: u32 request (1 state dump, 2 trace graphics tasks) |
+| `D` | core → shim | debug builds: `char name[16]` + data, written under `--dump` |
 | `S` | core → shim | u32 audio rate Hz, u32 VI rate Hz |
 | `F` | core → shim | u16 w, u16 h, w·h XRGB8888 pixels |
 | `A` | core → shim | s16 stereo audio frames |
@@ -34,7 +37,7 @@ Every message is an 8-byte header `{ u8 tag; u8 pad[3]; u32 len }`
 ## Sequence and pacing
 
 1. The shim spawns `optn64-core` with its end of a socketpair on fd 3,
-   then sends `R`.
+   then sends `R` and, if a save exists, `L`.
 2. The core normalises the ROM, sends `S`, and waits for the first `I`.
 3. On each VI field the core sends `F` and blocks until the next `I`.
    The shim shows the frame, waits out the field time at the VI rate, and
@@ -43,3 +46,10 @@ Every message is an 8-byte header `{ u8 tag; u8 pad[3]; u32 len }`
 
 Core exit codes (`EXIT_*`): 0 ok, 2 link lost, 3 unusable ROM,
 4 unhandled guest condition.
+
+## Save data
+
+The core never touches files. The shim reads
+`$HOME/.optn64/<rom file name>.fla` (128 KiB) at start and sends it as
+`L`. The core sends `L` back after every FlashRAM erase or program, and
+the shim writes it atomically (`.tmp` + `rename`).

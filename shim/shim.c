@@ -364,6 +364,12 @@ int main(int argc, char **argv)
 		while (SDL_PollEvent(&ev)) {
 			if (ev.type == SDL_EVENT_QUIT) {
 				running = false;
+#ifdef OPTN64_DEBUG
+			} else if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
+			    ev.key.scancode == SDL_SCANCODE_TAB) {
+				dbg.nopace = !dbg.nopace; /* debug key: uncap the frame rate */
+				SDL_SetWindowTitle(win, dbg.nopace ? "optn64 (uncapped)" : "optn64");
+#endif
 			} else if (ev.type == SDL_EVENT_GAMEPAD_ADDED && !pad) {
 				pad = SDL_OpenGamepad(ev.gdevice.which);
 			} else if (ev.type == SDL_EVENT_GAMEPAD_REMOVED && pad &&

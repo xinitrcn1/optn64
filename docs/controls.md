@@ -12,3 +12,6 @@
 | D-pad ↑ ↓ ← → | T G F H | d-pad |
 
 The map is in `shim/shim.c` (`keymap`, `poll_input`).
+
+Debug builds only: **Tab** toggles an uncapped frame rate (the shim stops
+pacing the core to the VI rate; the window title shows "uncapped").
