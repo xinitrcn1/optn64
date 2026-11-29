@@ -1,13 +1,25 @@
 # optn64
 
-A high-level-emulation Nintendo 64 emulator: an i686 assembly core (AT&T
-syntax, Pentium Pro baseline, three OS calls, no libc) driven by a small
-SDL3 shim in C23.
+A Nintendo 64 emulator in i386 assembly (AT&T syntax, three OS calls, no
+libc), with two cores:
 
-    make && build/release/optn64 game.n64
+- **HLE** — the dynarec core for slow machines: Pentium (P5) baseline,
+  target a Pentium with 64 MiB.
+- **LLE** — the accurate core: i686 baseline, target a Core 2 Duo with
+  512 MiB.
+
+Supported hosts:
+
+- **FreeBSD/32** (i386): a small SDL3 shim in C23 runs either core.
+- **DOS** via its own **DPMI32** loader (`dos/O64.COM`, FreeDOS + HIMEMX):
+  runs the HLE core.
+
+    make && build/release/optn64 game.n64        # FreeBSD
+    O64 CORE.ELF GAME.N64 FRAMES                 # DOS (docs/platforms.md)
 
 ## Documentation
 
+- [Platforms](docs/platforms.md) — targets, DOS loader, Pentium baseline and its downgrades
 - [Architecture](docs/architecture.md) — processes, components, data flow
 - [Building and running](docs/build.md) — toolchain, make targets, debug options
 - [Core ABI](docs/abi.md) — calling convention and register use inside the core
