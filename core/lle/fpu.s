@@ -1119,6 +1119,7 @@ op_sdc1:
 	movl fl_ph, %eax
 	addl $4, %eax
 	movl $-1, %ecx
+	movl $1, wb_merge		# one write-buffer entry for both words
 	jmp mwr
 
 # ------------------------------------------------------------------ COP2 / COP3

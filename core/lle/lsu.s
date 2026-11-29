@@ -104,6 +104,7 @@ mrd:	cmpl $0, xa_cached
 # mwr(eax = physical, edx = value in its lanes, ecx = lane mask)
 mwr:	cmpl $0, xa_cached
 	je 1f
+	movl $0, wb_merge
 	pushl %edi
 	movl %ecx, %edi
 	movl %edx, %ecx
@@ -113,11 +114,7 @@ mwr:	cmpl $0, xa_cached
 	popl %edi
 	ret
 1:	pushl %eax
-	pushl %ecx
-	pushl %edx
-	call uc_charge
-	popl %edx
-	popl %ecx
+	call wb_push			# uncached: through the write buffer
 	popl %eax
 	cmpl $RDRAM_SIZE, %eax
 	jae 2f
@@ -350,6 +347,7 @@ op_sd:	call need64
 	movl $-1, %ecx
 	movl ph, %eax
 	addl $4, %eax
+	movl $1, wb_merge		# one write-buffer entry for both words
 	jmp mwr
 2:	ret
 
