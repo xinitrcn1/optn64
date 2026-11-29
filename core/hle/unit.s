@@ -572,6 +572,13 @@ block_prescan:
 
 	.set TEMPS, (1 << 1) | (0xFF << 8) | (3 << 24)
 	.bss
+	.data				# code cache limits (the DOS core lowers
+	.globl jit_lim_res, cold_lim_res	# them to its memory)
+	.globl JIT_RESERVE_V
+jit_lim_res:	.long jit_end - JIT_RESERVE
+cold_lim_res:	.long jitc_end - JIT_RESERVE
+	.set JIT_RESERVE_V, JIT_RESERVE
+	.bss
 	.globl hook_kind, unit_epc
 hook_kind:	.space 4		# 0 none, 1 return at once
 blk_hook:	.space 4		# the hook of the block being compiled
@@ -2430,9 +2437,10 @@ unit_entry:
 	cmpl $0, jit_full
 	jne 1f
 	movl jit_ptr, %eax
-	cmpl $jit_end - JIT_RESERVE, %eax
+	cmpl jit_lim_res, %eax
 	jae 1f
-	cmpl $jitc_end - JIT_RESERVE, cold_ptr
+	movl cold_ptr, %eax
+	cmpl cold_lim_res, %eax
 	jb 2f
 1:	movl $0, jit_full
 	call jit_flush
@@ -2445,9 +2453,10 @@ unit_entry:
 	decl %ebx
 	js 4f
 	movl jit_ptr, %eax		# keep room; never flush ahead of time
-	cmpl $jit_end - JIT_RESERVE, %eax
+	cmpl jit_lim_res, %eax
 	jae 4f
-	cmpl $jitc_end - JIT_RESERVE, cold_ptr
+	movl cold_ptr, %eax
+	cmpl cold_lim_res, %eax
 	jae 4f
 	decl naot
 	movl naot, %ecx

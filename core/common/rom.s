@@ -27,6 +27,16 @@ rom_receive:
 	cmpl $0x1000, %edx		# at least the header and IPL3 (shorter
 	jb .Lbad			# homebrew is zero-padded: rom is static)
 	movl %edx, rom_size
+	.ifdef DOS			# the loader pages the file in, word-native
+	.ifndef NO_MAPROM
+	movl $O64_MAPROM, %eax		# (byte order converted): nothing to copy
+	movl $rom, %edx
+	movl $ROM_MAX, %ecx
+	call o64_call
+	DMSG "rom: mapped\n"
+	jmp .Ldone
+	.endif
+	.endif
 	movl %edx, %ecx
 	movl $rom, %edx
 	call link_payload

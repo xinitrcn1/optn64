@@ -30,6 +30,7 @@ spmem:		.space 0x2000		# host 0xA4000000: DMEM, then IMEM
 	.globl pifram, vtlb_r, vtlb_w, w64_hi, scratch64
 w64_hi:		.space 4		# high word for mem_w64 (generated code)
 scratch64:	.space 4		# template scratch
+	.balign 4096			# (whole pages: O64_REGION)
 vtlb_r:		.space 0x100000*4
 vtlb_w:		.space 0x100000*4
 pifram:		.space 64
@@ -64,6 +65,18 @@ map_range:
 	.globl mem_init
 mem_init:
 	pushl %edi
+	.ifdef DOS_REGION		# demand-paged: pages read as VSLOW (both page-aligned)
+	pushl $VSLOW			# until written (O64_REGION)
+	movl $O64_REGION, %eax
+	movl $vtlb_r, %edx
+	movl $0x100000*4, %ecx
+	call o64_call3
+	movl $O64_REGION, %eax
+	movl $vtlb_w, %edx
+	movl $0x100000*4, %ecx
+	call o64_call3
+	addl $4, %esp
+	.else
 	movl $VSLOW, %eax		# every page slow until mapped
 	movl $vtlb_r, %edi
 	movl $0x100000, %ecx
@@ -71,6 +84,7 @@ mem_init:
 	movl $vtlb_w, %edi
 	movl $0x100000, %ecx
 	rep stosl
+	.endif
 	popl %edi
 	pushl $1
 	movl $0x80000000, %eax

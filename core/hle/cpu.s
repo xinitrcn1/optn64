@@ -116,6 +116,11 @@ page_code:	.space RDRAM_SIZE/4096	# 1 if the RDRAM page holds compiled code
 	.section .jit, "awx", @nobits
 	.balign 64
 	.globl jit_end
+	.data
+	.globl jit_lim_slack
+jit_lim_slack:	.long jit_end - JIT_SLACK	# flush when jit_ptr reaches it
+	.section .jit, "awx", @nobits
+	.globl jit
 jit:		.space JIT_SIZE
 jit_end:
 
@@ -856,7 +861,7 @@ rec_block:
 	cmpl $0, jit_full		# range registry full (HLE: unit_entry checks)
 	jne 2f
 	.endif
-	cmpl $jit_end - JIT_SLACK, %eax
+	cmpl jit_lim_slack, %eax
 	jb 1f
 2:	movl $0, jit_full
 	call jit_flush
@@ -1009,10 +1014,29 @@ jit_flush:
 	DMSG " req "
 	DHEX jit_flush_req
 	DNL
+	.ifdef DOS			# demand-paged: give the pages back
+	movl $O64_DISCARD, %eax		# (they read as zeros again)
+	movl $blk_tab, %edx
+	movl $RDRAM_SIZE, %ecx
+	call o64_call
+	movl $O64_DISCARD, %eax		# the code caches' used pages
+	movl $jit, %edx
+	movl jit_ptr, %ecx
+	subl %edx, %ecx
+	call o64_call
+	.ifdef HLE
+	movl $O64_DISCARD, %eax
+	movl $jitc, %edx
+	movl cold_ptr, %ecx
+	subl %edx, %ecx
+	call o64_call
+	.endif
+	.else
 	movl $blk_tab, %edi
 	movl $RDRAM_SIZE/4, %ecx
 	xorl %eax, %eax
 	rep stosl
+	.endif
 	xorl %eax, %eax
 1:	cmpb $0, page_code(%eax)
 	je 2f

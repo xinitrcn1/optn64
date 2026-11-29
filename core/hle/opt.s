@@ -2492,6 +2492,7 @@ store_align:	.long 3, 1, 0
 	.set COLD_SIZE,		0x01000000
 	.section .jit, "awx", @nobits
 	.balign 64
+	.globl jitc
 jitc:		.space COLD_SIZE
 	.globl jitc_end
 jitc_end:

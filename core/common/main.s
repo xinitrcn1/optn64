@@ -8,6 +8,11 @@
 _start:
 	cld
 	call cpu_detect
+	.ifdef DOS
+	.ifndef NO_EARLY
+	call dos_early			# memory: code caches, RDRAM size
+	.endif
+	.endif
 	call rom_receive
 	call boot_hle
 	call mem_init

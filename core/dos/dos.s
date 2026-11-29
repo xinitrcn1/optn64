@@ -15,6 +15,67 @@ o64_call:
 	addl $12, %esp
 	ret
 
+# o64_call3(eax=O64_*, edx=arg0, ecx=arg1, [esp+4]=arg2) -> eax
+	.globl o64_call3
+o64_call3:
+	pushl 4(%esp)
+	pushl %ecx
+	pushl %edx
+	pushl $0
+	int $0x80
+	addl $16, %esp
+	ret
+
+# dos_early -- before the ROM and boot: size the code caches and RDRAM to
+# the machine (O64_MEMINFO: frames free or evictable).  What is left after
+# RDRAM and ~3 MiB of fixed tables is split: half to the code caches
+# (3/4 main, 1/4 cold; 512 KiB .. the full 16 + 16 MiB), half to the ROM's
+# page cache.  Under 24 MiB, the game is told 4 MiB of RDRAM (no Expansion
+# Pak: its pages are never touched).
+	.globl dos_early
+dos_early:
+	pushl %ebx
+	movl $O64_MEMINFO, %eax
+	call o64_call
+	shll $12, %eax			# bytes
+	movl $0x00800000, %ebx		# RDRAM the game sees
+	cmpl $24 << 20, %eax
+	jae 1f
+	movl $0x00400000, %ebx
+	movl %ebx, rdram_report
+1:	subl %ebx, %eax
+	subl $3 << 20, %eax
+	jae 2f
+	xorl %eax, %eax
+2:	shrl $1, %eax			# code caches
+	cmpl $512 << 10, %eax
+	jae 3f
+	movl $512 << 10, %eax
+3:	cmpl $32 << 20, %eax
+	jbe 4f
+	movl $32 << 20, %eax
+4:	movl %eax, %ebx			# main: 3/4, cold: 1/4 (each <= 16 MiB)
+	shrl $2, %ebx
+	subl %ebx, %eax
+	cmpl $16 << 20, %eax
+	jbe 5f
+	movl $16 << 20, %eax
+5:	addl $jit, %eax
+	movl %eax, %ecx
+	subl $JIT_RESERVE_V, %eax
+	movl %eax, jit_lim_res
+	movl %ecx, %eax
+	subl $0x10000, %eax		# (JIT_SLACK)
+	movl %eax, jit_lim_slack
+	cmpl $16 << 20, %ebx
+	jbe 6f
+	movl $16 << 20, %ebx
+6:	addl $jitc, %ebx
+	subl $JIT_RESERVE_V, %ebx
+	movl %ebx, cold_lim_res
+	popl %ebx
+	ret
+
 # dos_init -- called once from _start before emulation (drivers hook in here)
 	.globl dos_init
 dos_init:

@@ -125,18 +125,18 @@ DOS_SRCS!=	cd core/dos && ls *.s
 OBJS_dos=	${B}/dos/rec_gen.o
 ${B}/dos/rec_gen.o: ${GEN}/hle/rec_gen.s ${INCS}
 	@mkdir -p ${B}/dos
-	${AS_hle} ${ASFLAGS} --defsym HLE=1 --defsym DOS=1 -I core/common -I ${GEN} -I ${GEN}/hle -o ${.TARGET} ${GEN}/hle/rec_gen.s
+	${AS_hle} ${ASFLAGS} --defsym HLE=1 --defsym DOS=1 -I core/common -I core/dos -I ${GEN} -I ${GEN}/hle -o ${.TARGET} ${GEN}/hle/rec_gen.s
 .for s in ${COMMON_SRCS}
 OBJS_dos+=	${B}/dos/common_${s:.s=.o}
 ${B}/dos/common_${s:.s=.o}: core/common/${s} ${INCS} ${GEN}/hle/rec_kinds.inc
 	@mkdir -p ${B}/dos
-	${AS_hle} ${ASFLAGS} --defsym HLE=1 --defsym DOS=1 -I core/common -I ${GEN} -I ${GEN}/hle -o ${.TARGET} core/common/${s}
+	${AS_hle} ${ASFLAGS} --defsym HLE=1 --defsym DOS=1 -I core/common -I core/dos -I ${GEN} -I ${GEN}/hle -o ${.TARGET} core/common/${s}
 .endfor
 .for s in ${HLE_SRCS}
 OBJS_dos+=	${B}/dos/${s:.s=.o}
 ${B}/dos/${s:.s=.o}: core/hle/${s} ${INCS} ${GEN}/hle/rec_kinds.inc
 	@mkdir -p ${B}/dos
-	${AS_hle} ${ASFLAGS} --defsym HLE=1 --defsym DOS=1 -I core/common -I core/hle -I ${GEN} -I ${GEN}/hle -o ${.TARGET} core/hle/${s}
+	${AS_hle} ${ASFLAGS} --defsym HLE=1 --defsym DOS=1 -I core/common -I core/hle -I core/dos -I ${GEN} -I ${GEN}/hle -o ${.TARGET} core/hle/${s}
 .endfor
 .for s in ${DOS_SRCS}
 OBJS_dos+=	${B}/dos/dos_${s:.s=.o}

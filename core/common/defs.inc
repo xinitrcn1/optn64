@@ -132,3 +132,10 @@
 	popl %eax
 	.endif
 	.endm
+
+	.ifdef DOS
+	.include "dos.inc"		# the loader's calls (core/dos)
+	.ifndef NO_REGION
+	.set DOS_REGION, 1
+	.endif
+	.endif

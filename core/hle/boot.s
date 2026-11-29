@@ -140,7 +140,8 @@ boot_hle:
 	movl $0, rdram+0x30C		# osResetType: cold
 	movl $0, rdram+0x314		# osVersion
 	movl 12(%ebx), %eax
-	movl $0x00800000, rdram(%eax)	# osMemSize: 8 MiB
+	movl rdram_report, %ecx		# osMemSize: 8 MiB (the DOS core may
+	movl %ecx, rdram(%eax)		# say 4 MiB on a small machine)
 
 	# PI domain 1 timings from the ROM header's first word
 	movl rom, %eax
@@ -290,3 +291,7 @@ boot_libdragon:
 	popl %esi
 	popl %ebx
 	ret
+
+	.data
+	.globl rdram_report
+rdram_report:	.long 0x00800000
