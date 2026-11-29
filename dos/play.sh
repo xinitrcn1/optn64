@@ -61,7 +61,8 @@ I=$out/boot.img@@32256
   for b in $bats; do printf 'echo   %s\r\n' "$b"; done
   printf 'echo Keys: arrows stick, X A, C B, Z Z, Enter Start, Q/E L/R,\r\n'
   printf 'echo       IJKL C buttons, TFGH D-pad, F10 ends the game.\r\n'
-  printf 'echo EXIT powers the machine off.\r\necho.\r\nCOMMAND\r\n'; } > $out/run.bat
+  printf 'echo EXIT powers the machine off (the 486 board has no APM: close\r\n'
+  printf 'echo the window instead).\r\necho.\r\nCOMMAND\r\n'; } > $out/run.bat
 mcopy -o -i $I $out/run.bat ::/RUN/RUN.BAT
 for b in $bats; do mcopy -o -i $I $out/$b.BAT ::/RUN/$b.BAT; done
 C=$(cat $out/cache)
