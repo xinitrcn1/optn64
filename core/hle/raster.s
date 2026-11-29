@@ -2782,6 +2782,92 @@ raster_texrect:
 .Ltfpe\@:
 	.endm
 
+# TFC4P -- TFC4 when s steps one texel per pixel and a pixel pair (an
+# image word) is a texel pair (one TMEM byte: the first texel in the high
+# nibble)
+	.macro TFC4P
+	testl $2, %ebp			# to a word boundary
+	jz .Ltf4a\@
+	pushl %edi
+	movl $1, %edi
+	TFC4
+	popl %edi
+	decl %edi
+	jz .Ltf4e\@
+.Ltf4a\@:
+	cmpl $2, %edi
+	jb .Ltf4t\@
+.Ltf4l\@:
+	movl %ebx, %eax
+	sarl $16, %eax
+	xorl tf_xs, %eax
+	shrl $1, %eax
+	addl tf_row, %eax
+	andl $0xFFF, %eax
+	movzbl tmem(%eax), %eax
+	movl %eax, %edx
+	shrl $4, %eax
+	andl $15, %edx
+	orl tf_pal, %eax
+	orl tf_pal, %edx
+	movl %edx, tf_lidx
+	movl pal16(,%eax,4), %eax
+	movl pal16(,%edx,4), %edx
+	TFPAIRW
+	addl $4, %ebp
+	addl $0x20000, %ebx
+	subl $2, %edi
+	cmpl $2, %edi
+	jae .Ltf4l\@
+.Ltf4t\@:
+	testl %edi, %edi		# the last pixel
+	jz .Ltf4e\@
+	TFC4
+.Ltf4e\@:
+	.endm
+
+# TFPAIRW -- packed entries eax (first pixel), edx to the image word at ebp
+# with the alpha compare per pixel (ecx clobbered)
+	.macro TFPAIRW
+	movl tf_thr24, %ecx
+	cmpl %ecx, %eax
+	jb .Ltpw1\@
+	cmpl %ecx, %edx
+	jb .Ltpw1\@
+	.ifdef DEBUG
+	addl $2, st_px
+	.endif
+	shll $16, %eax
+	movw %dx, %ax
+	movl %ebp, %ecx
+	andl $RDRAM_MASK, %ecx
+	movl %eax, rdram(%ecx)
+	jmp .Ltpwe\@
+.Ltpw1\@:
+	cmpl %ecx, %eax
+	jb .Ltpw2\@
+	.ifdef DEBUG
+	incl st_px
+	.endif
+	movl %ebp, %ecx
+	xorl $2, %ecx
+	andl $RDRAM_MASK, %ecx
+	movw %ax, rdram(%ecx)
+	movl tf_thr24, %ecx
+.Ltpw2\@:
+	cmpl %ecx, %edx
+	jb .Ltpwe\@
+	.ifdef DEBUG
+	incl st_px
+	.endif
+	movl %ebp, %ecx
+	addl $2, %ecx
+	xorl $2, %ecx
+	andl $RDRAM_MASK, %ecx
+	movw %dx, rdram(%ecx)
+.Ltpwe\@:
+	.endm
+
 # TFQPAIR off -- the indices in al, ah to the image word at ebp + off (the
 # alpha compare per pixel; esi, edx, ecx clobbered)
 	.macro TFQPAIR off
@@ -2968,7 +3054,11 @@ raster_texrect:
 	jmp 5f
 7:	TFC8P
 	jmp 5f
-4:	TFC4
+4:	call tf4_ok			# texel pairs in one byte?
+	jc 8f
+	TFC4P
+	jmp 5f
+8:	TFC4
 5:	movl tf_lidx, %eax		# the last texel, decoded
 	movl pal_tab(,%eax,4), %eax
 	movl %eax, tf_last
@@ -3448,6 +3538,23 @@ tfb_build:
 	.section .rodata
 tfb_sh:	.byte 11, 6, 1
 	.text
+
+# tf4_ok(ebx=s 16.16, ebp=image address) -> CF clear for TFC4P: one texel
+# per pixel, and the pixel that starts an image word has an even s
+tf4_ok:
+	cmpl $0x10000, tr_sx
+	jne 8f
+	movl %ebx, %eax
+	sarl $16, %eax
+	testl $2, %ebp			# (a first pixel alone: s + 1)
+	jz 1f
+	incl %eax
+1:	testl $1, %eax
+	jnz 8f
+	clc
+	ret
+8:	stc
+	ret
 
 # tfq_ok(ebx=s 16.16, edi=pixels, ebp=image address) -> CF clear when the
 # row can go four texels at a time (TFC8Q): one texel per pixel, the pixel
