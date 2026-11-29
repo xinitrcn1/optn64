@@ -2,34 +2,44 @@
 ;
 ;   O64 CORE ROM FRAMES
 ;
-; Runs the unmodified FreeBSD/i386 core (build/*/optn64-core) on a bare
-; Pentium-class PC to measure it: the core's only OS contact is int $0x80
+; Runs the i386 ELF core (the DOS core: build/*/optn64-core-dos) on a PC
+; from an i486 with 16 MiB up: the core's only OS contact is int $0x80
 ; read/write/exit (core/common/plat.s, docs/ipc.md), which this loader
-; serves in place of the shim.
+; serves in place of the shim, plus a few private calls (docs/platforms.md).
 ;
-; Real mode: XMS memory (HIMEMX, locked: physical addresses), unreal mode to
-; fill it, page tables with 4 MiB pages giving the core its own layout
-; (0x00400000 code/data/jit, 0x7FFF0000 RDRAM, 0xA4000000 SP memory).  Then
-; 32-bit protected mode with paging, interrupts off, and a jump to the
-; core's entry.  The int $0x80 handler feeds the link: reads get the 'R'
-; message (ROM) and then an 'I' message per request; writes are parsed as
-; messages, every 'F' header is timestamped (rdtsc), frame FRAMES is kept.
-; Exceptions are recorded.  Private syscalls (eax = O64_*, args as for
-; read/write) give drivers what a DOS extender would:
-;   O64_MAPPHYS(phys, len) -> eax = virtual address of [phys, phys+len),
-;     uncached 4 MiB pages from 0xF0000000 (PCI MMIO: Voodoo, VESA LFB)
-;   O64_DMABUF() -> eax = 64 KiB buffer, 64 KiB aligned, below 1 MiB, the
-;     same address physical and virtual (ISA DMA, 8 or 16 bit); 0 if none
-;   O64_TSCHZ() -> eax = TSC rate in Hz (calibrated against the PIT)
-;   O64_ATEXIT(fn) -- fn (flat, near ret, core segments) is called once when
-;     the run ends, still in protected mode: drivers silence their hardware
+; Memory is demand-paged with 4 KiB pages (no PSE: a 486 has none).  The
+; page directory maps itself at PD[1023] (page tables at 0xFFC00000); the
+; low 4 MiB are identity-mapped (this loader, its buffers, BIOS data).  A
+; region table says what a first touch of a page gets: zeros, a 32-bit
+; pattern, or file contents (the core's ELF segments; the ROM, byte order
+; converted, its pages evictable when frames run out).  Frames come from
+; one locked XMS block.  File pages are read by dropping to real mode for
+; DOS (rm_call) and coming back.  Without a TSC, IRQ0 (the master PIC moved
+; to 0x20) counts ticks for the clock; with one, interrupts stay off.
+;
+; The core runs flat in ring 3 with IOPL 3 (port I/O, cli/sti): every
+; interrupt and exception switches to this loader's stack (TSS), so a page
+; fault on the core's own stack (or below a guest $sp) is just a page-in.  Exceptions other than page-ins end the run
+; with a report.  int $0x80: read (the 'R' header, the ROM streamed from
+; the file unless O64_MAPROM took it, then an 'I' message per request),
+; write (messages parsed, every 'F' header timestamped, frame FRAMES kept;
+; fd 2 to a log), exit, and:
+;   O64_MAPPHYS(phys, len) -> eax = virtual address (uncached, 0xF0000000+)
+;   O64_DMABUF() -> eax = 64 KiB ISA DMA buffer below 1 MiB (phys = virt)
+;   O64_TSCHZ() -> eax = TSC Hz (0: no TSC)
+;   O64_CLOCK() -> eax = &u64 IRQ0 tick count (no TSC; PIT 65536 per tick)
+;   O64_MAPROM(virt, max) -> eax = ROM size: the ROM file, word-native
+;     (byte order converted), paged in at virt; the 'R' payload is skipped
+;   O64_REGION(virt, len, pattern) -> 0: untouched pages there read as the
+;     pattern (present ones are discarded first)
+;   O64_DISCARD(virt, len) -> 0: drop the pages (frames freed; the next
+;     touch gets the region's contents again)
+;   O64_MEMINFO() -> eax = 4 KiB frames free or evictable
+;   O64_ATEXIT(fn) -- fn is called once at the end, still in protected mode
 ;   O64_DUMP(virt, lenp) -- at the end, DUMP.BIN gets [virt, virt + *lenp)
 ;   O64_ENV() -> eax = linear address of the DOS environment block
-; IRQs stay masked (cli) while the core runs: drivers poll.
-; Back in real mode the loader prints a report
-; and writes TIMES.BIN (u64 rdtsc per frame), FRAME.RAW (the 'F' payload:
-; u16 w, u16 h, XRGB8888), LOG.TXT (fd 2 text, debug cores) and DUMP.BIN
-; (O64_DUMP, when set).
+; Back in real mode: RESULT.TXT (stdout), TIMES.BIN (u64 clock per frame),
+; FRAME.RAW, LOG.TXT, DUMP.BIN.
 ;
 ; nasm -f bin -o O64.COM o64.asm
 
@@ -43,23 +53,47 @@ SEL_FC		equ 0x18		; flat code
 SEL_FD		equ 0x20		; flat data
 SEL_C16		equ 0x28		; 16-bit code, base = load segment
 SEL_D16		equ 0x30		; 16-bit flat data (unreal mode)
+SEL_UC		equ 0x38 | 3		; the core: flat code, ring 3
+SEL_UD		equ 0x40 | 3		; the core: flat data, ring 3
+SEL_TSS		equ 0x48		; ring 0 stack for every interrupt
 
-V_ROM		equ 0xC0000000		; the 'R' message: header + ROM
 V_CAP		equ 0xD0000000		; frame FRAMES' payload (<= 1.25 MiB)
 V_LOG		equ 0xD0140000		; fd 2 text, up to 768 KiB
 LOG_MAX		equ 0x000C0000
-V_TIMES		equ 0xD0200000		; u64 rdtsc per 'F' header
-TIMES_MAX	equ 0x00040000		; (2 MiB of them)
-V_STK		equ 0xE0400000		; the core's stack top
-V_MMIO		equ 0xF0000000		; O64_MAPPHYS windows (to 0xFFC00000)
+V_TIMES		equ 0xD0200000		; u64 clock per 'F' header
+TIMES_MAX	equ 0x00040000
+V_STK		equ 0xE0400000		; the core's stack top (4 MiB below)
+V_MMIO		equ 0xF0000000		; O64_MAPPHYS windows (to 0xFF800000)
+V_SCR		equ 0xFFBFF000		; scratch page (free-list links)
+V_PT		equ 0xFFC00000		; page tables (PD[1023] = PD)
+V_PD		equ 0xFFFFF000
 O64_MAPPHYS	equ 0x6F360001
 O64_DMABUF	equ 0x6F360002
 O64_TSCHZ	equ 0x6F360003
+O64_CLOCK	equ 0x6F360004
+O64_MAPROM	equ 0x6F360005
+O64_REGION	equ 0x6F360006
+O64_DISCARD	equ 0x6F360007
+O64_MEMINFO	equ 0x6F360008
 O64_ATEXIT	equ 0x6F360010
 O64_DUMP	equ 0x6F360011
 O64_ENV		equ 0x6F360012
-PG		equ 0x400000
-PDE		equ 0x83		; present, writable, 4 MiB
+
+; regions: 32 bytes each
+RG_START	equ 0
+RG_END		equ 4
+RG_KIND		equ 8			; K_ZERO, K_PAT, K_FILE
+RG_PAT		equ 12			; pattern / file: number (0 core, 1 ROM)
+RG_FOFF		equ 16			; file offset of RG_START
+RG_FLEN		equ 20			; file bytes from there (then zeros)
+RG_CONV		equ 24			; 0 none, 1 bswap (z64), 2 rol 16 (v64)
+RG_EVICT	equ 28			; 1: clean, may be dropped (ROM)
+RG_SIZE		equ 32
+NREG		equ 32
+K_ZERO		equ 1
+K_PAT		equ 2
+K_FILE		equ 3
+FIFO_N		equ 16384		; evictable pages tracked (64 MiB)
 
 ; report reasons
 R_DONE		equ 1			; frame FRAMES captured
@@ -67,6 +101,29 @@ R_QUIT		equ 2			; 'Q' message
 R_EXC		equ 3			; CPU exception
 R_SYS		equ 4			; unknown syscall
 R_EXIT		equ 5			; exit()
+R_OOM		equ 6			; no frame for a page
+
+; MARKR col, ch (real mode, FS = 0) / MARKP col, ch (PM, ES flat): a
+; progress mark on the bottom text row (-DO64DBG; -DWATCHDOG: IRQ0 always
+; on, the interrupted EIP shown; -DRING0: the core in ring 0, to compare)
+%ifdef O64DBG
+%macro MARKR 2
+	mov byte [fs:dword 0xB8000 + 24 * 160 + %1 * 2], %2
+%endmacro
+%macro MARKP 2
+	mov byte [es:0xB8000 + 24 * 160 + %1 * 2], %2
+%endmacro
+%macro SPINP 1
+	inc byte [es:0xB8000 + 24 * 160 + %1 * 2]
+%endmacro
+%else
+%macro MARKR 2
+%endmacro
+%macro MARKP 2
+%endmacro
+%macro SPINP 1
+%endmacro
+%endif
 
 start:
 	cld
@@ -76,6 +133,7 @@ start:
 	rep stosb
 	mov ax, cs
 	mov [back_seg], ax
+	mov [..@rmc_seg], ax
 	movzx eax, ax
 	shl eax, 4
 	mov [seg_lin], eax
@@ -95,43 +153,33 @@ start:
 	add eax, 0xFFFF
 	and eax, ~0xFFFF
 	mov [dma_phys], eax
-.nodma:
+.nodma:	mov ah, 0x48			; the evictable-page FIFO (64 KiB)
+	mov bx, FIFO_N * 4 / 16
+	int 0x21
+	jc err_mem
+	movzx eax, ax
+	shl eax, 4
+	mov [fifo_lin], eax
 	smsw ax				; V86 (EMM386/JEMM): no raw switch
 	test al, 1
 	jnz err_v86
-	mov eax, 1
-	cpuid
-	test edx, 1 << 3		; PSE
-	jz err_cpu
-	test edx, 1 << 4		; TSC
-	jz err_cpu
+	call cpu_check
 	call xms_init
 	call unreal
-	; page directory: 4 KiB aligned inside pd_area, zeroed; 0-4 MiB identity
-	mov eax, [seg_lin]
-	add eax, pd_area + 4095
-	and eax, ~4095
-	mov [pd_phys], eax
-	sub eax, [seg_lin]
-	mov [pd_off], ax
-	mov di, ax
-	mov cx, 1024
-	xor eax, eax
-	rep stosd
-	mov di, [pd_off]
-	mov dword [di], PDE		; virtual 0-4 MiB = physical 0-4 MiB
+	MARKR 0, 'b'
+	call pg_init
+	MARKR 1, 'c'
 	call load_core
-	call load_rom
-	mov eax, V_CAP			; capture / log / times
-	lea edx, [eax + PG]
-	call map_range
-	mov eax, V_STK - PG
-	mov edx, V_STK
-	call map_range
+	MARKR 2, 'd'
+	call open_rom
+	MARKR 3, 'e'
 	mov dx, msg_loaded
 	call print
+	call unreal
 	call calibrate
+	MARKR 4, 'f'
 	call build_idt
+	MARKR 5, 'g'
 	jmp go
 
 ; ------------------------------------------------------------ arguments
@@ -180,6 +228,53 @@ parse_args:
 	mov [want], eax
 	ret
 
+; ------------------------------------------------------------ CPU
+
+; cpu_check -- a 486 (EFLAGS.AC toggles: invlpg, bswap) with an FPU; CPUID
+; if EFLAGS.ID toggles, TSC from it
+cpu_check:
+	pushfd
+	pop eax
+	mov ecx, eax
+	xor eax, 1 << 18		; AC
+	push eax
+	popfd
+	pushfd
+	pop eax
+	push ecx
+	popfd
+	xor eax, ecx
+	test eax, 1 << 18
+	jz err_cpu
+	fninit				; an FPU leaves a zero status word
+	mov word [fpu_sw], 0x5A5A
+	fnstsw [fpu_sw]
+	cmp word [fpu_sw], 0
+	jne err_fpu
+	pushfd
+	pop eax
+	mov ecx, eax
+	xor eax, 1 << 21		; ID: CPUID
+	push eax
+	popfd
+	pushfd
+	pop eax
+	push ecx
+	popfd
+	xor eax, ecx
+	test eax, 1 << 21
+	jz .r
+	xor eax, eax
+	cpuid
+	test eax, eax
+	jz .r
+	mov eax, 1
+	cpuid
+	shr edx, 4
+	and edx, 1
+	mov [has_tsc], dl
+.r:	ret
+
 ; ------------------------------------------------------------ memory
 
 xms_init:
@@ -217,10 +312,12 @@ xms_init:
 	mov eax, [xms_kb]
 	shl eax, 10
 	add eax, edx
+	and eax, ~0xFFF
 	mov [phys_end], eax
-	add edx, PG - 1
-	and edx, ~(PG - 1)
+	add edx, 0xFFF
+	and edx, ~0xFFF
 	mov [phys_next], edx
+	mov [phys_lo], edx
 	ret
 
 xms_free:
@@ -272,6 +369,11 @@ fill_gdt:
 	mov bx, gdt + SEL_C16
 	call set_base
 	mov eax, [seg_lin]
+	add eax, tss
+	mov bx, gdt + SEL_TSS
+	call set_base
+	mov byte [gdt + SEL_TSS + 5], 0x89	; (not busy: ltr follows)
+	mov eax, [seg_lin]
 	add eax, gdt
 	mov [gdtr + 2], eax
 	mov eax, [seg_lin]
@@ -287,138 +389,75 @@ set_base:
 	pop eax
 	ret
 
-; pd_entry(eax=virtual) -> ebx = &PD[virtual >> 22] (an offset here)
-pd_entry:
-	mov ebx, eax
-	shr ebx, 22
-	shl ebx, 2
-	movzx edx, word [pd_off]
-	add ebx, edx
-	ret
-
-; map_range(eax=start, edx=end) -- back [start, end) with zeroed 4 MiB frames
-map_range:
-	pushad
-	and eax, ~(PG - 1)
-	mov esi, edx
-.pg:	cmp eax, esi
-	jae .done
-	push eax
-	call pd_entry
-	pop eax
-	cmp dword [ebx], 0
-	jne .have
-	mov edi, [phys_next]
-	lea ecx, [edi + PG]
+; rm_frame -> eax = a zeroed frame from the XMS block (setup, real mode)
+rm_frame:
+	mov eax, [phys_next]
+	lea ecx, [eax + 0x1000]
 	cmp ecx, [phys_end]
 	ja err_mem
 	mov [phys_next], ecx
-	mov ecx, edi
-	or ecx, PDE
-	mov [ebx], ecx
+	push edi
 	push eax
-	push es
-	xor cx, cx
-	mov es, cx
-	mov ecx, PG / 4
-	xor eax, eax
-	a32 rep stosd
-	pop es
-	pop eax
-.have:	add eax, PG
-	jnz .pg				; (stops at the 4 GiB wrap)
-.done:	popad
-	ret
-
-; v2p(eax=virtual) -> eax = physical, ecx = bytes left in its frame
-v2p:
-	push ebx
-	push edx
-	push eax
-	call pd_entry
-	mov ebx, [ebx]
-	pop eax
-	test ebx, 1
-	jz err_map
-	mov ecx, eax
-	and ecx, PG - 1
-	and ebx, ~(PG - 1)
-	add ebx, ecx
-	neg ecx
-	add ecx, PG
-	mov eax, ebx
-	pop edx
-	pop ebx
-	ret
-
-; copy_hi(si=buffer here, edi=virtual, ecx=bytes)
-copy_hi:
-	pushad
-	call unreal
-	movzx esi, si
-	add esi, [seg_lin]		; source as a physical address
-	mov edx, ecx
-.lp:	test edx, edx
-	jz .done
-	mov eax, edi
-	push ecx
-	call v2p			; eax physical, ecx room
-	mov ebx, ecx
-	pop ecx
-	cmp ebx, edx
-	jbe .n
-	mov ebx, edx
-.n:	push edi
-	push es
-	push ds
-	xor cx, cx
-	mov es, cx
-	mov ds, cx
 	mov edi, eax
-	mov ecx, ebx
-	a32 rep movsb
-	pop ds
-	pop es
+	xor eax, eax
+	mov ecx, 1024
+.z:	mov [fs:edi], eax
+	add edi, 4
+	loop .z
+	pop eax
 	pop edi
-	add edi, ebx
-	sub edx, ebx
-	jmp .lp
-.done:	popad
 	ret
 
-; copy_lo(esi=virtual, di=buffer here, ecx=bytes)
-copy_lo:
-	pushad
-	call unreal
-	movzx edi, di
-	add edi, [seg_lin]
-	mov edx, ecx
-.lp:	test edx, edx
-	jz .done
-	mov eax, esi
-	push ecx
-	call v2p
-	mov ebx, ecx
-	pop ecx
-	cmp ebx, edx
-	jbe .n
-	mov ebx, edx
-.n:	push esi
-	push es
-	push ds
-	xor cx, cx
-	mov es, cx
-	mov ds, cx
-	mov esi, eax
-	mov ecx, ebx
-	a32 rep movsb
-	pop ds
-	pop es
-	pop esi
-	add esi, ebx
-	sub edx, ebx
-	jmp .lp
-.done:	popad
+; pg_init -- page directory (itself at PD[1023]), the low 4 MiB identity,
+; the scratch page's table; the core's stack and the loader's areas zero
+; regions
+pg_init:
+	call rm_frame
+	mov [pd_phys], eax
+	mov ebx, eax
+	or eax, 3
+	mov [fs:ebx + 1023 * 4], eax	; recursive
+	call rm_frame			; 0-4 MiB identity (user: the core reads
+	mov edi, eax			; the tick count, drivers the DMA buffer)
+	or eax, 7
+	mov [fs:ebx], eax
+	xor ecx, ecx
+	mov eax, 7
+.id:	mov [fs:edi + ecx * 4], eax
+	add eax, 0x1000
+	inc ecx
+	cmp ecx, 1024
+	jb .id
+	call rm_frame			; the table of 0xFF800000 (scratch)
+	or eax, 3
+	mov [fs:ebx + 1022 * 4], eax
+	mov eax, V_CAP			; loader areas, the core's stack: zeros
+	mov edx, V_CAP + 0x400000
+	mov ecx, K_ZERO
+	call rg_add
+	mov eax, V_STK - 0x400000
+	mov edx, V_STK
+	mov ecx, K_ZERO
+	call rg_add
+	ret
+
+; rg_add(eax=start, edx=end, ecx=kind) -> bx = the entry (other fields 0)
+rg_add:
+	movzx ebx, word [nreg]
+	cmp bx, NREG
+	jae err_reg
+	inc word [nreg]
+	shl bx, 5
+	add bx, regions
+	mov [bx + RG_START], eax
+	mov [bx + RG_END], edx
+	mov [bx + RG_KIND], ecx
+	xor ecx, ecx
+	mov [bx + RG_PAT], ecx
+	mov [bx + RG_FOFF], ecx
+	mov [bx + RG_FLEN], ecx
+	mov [bx + RG_CONV], ecx
+	mov [bx + RG_EVICT], ecx
 	ret
 
 ; ------------------------------------------------------------ files
@@ -443,40 +482,11 @@ seek:
 	jc err_file
 	ret
 
-; read_hi(bx=handle, edi=virtual, ecx=bytes) -- through iobuf
-read_hi:
-	pushad
-.lp:	test ecx, ecx
-	jz .done
-	mov edx, ecx
-	cmp edx, IOSZ
-	jbe .n
-	mov edx, IOSZ
-.n:	push ecx
-	push edx
-	mov cx, dx
-	mov dx, iobuf
-	mov ah, 0x3F
-	int 0x21
-	jc err_file
-	pop edx
-	cmp ax, dx
-	jne err_short
-	mov ecx, edx
-	mov si, iobuf
-	call copy_hi
-	pop ecx
-	add edi, edx
-	sub ecx, edx
-	jmp .lp
-.done:	popad
-	ret
-
-; load_core -- the ELF's PT_LOAD segments at their virtual addresses
+; load_core -- the ELF's PT_LOAD segments as file regions (paged in)
 load_core:
 	mov dx, [args]
 	call open
-	mov [fh], bx
+	mov [fhs], bx
 	mov cx, 52
 	mov dx, iobuf
 	mov ah, 0x3F
@@ -503,33 +513,35 @@ load_core:
 	mov si, phbuf
 	mov cx, [phnum]
 .ph:	push cx
-	push si
 	cmp dword [si], 1		; PT_LOAD
 	jne .skip
-	mov eax, [si + 8]		; vaddr
+	mov eax, [si + 8]		; vaddr (page aligned in the core.ld)
 	mov edx, eax
 	add edx, [si + 20]		; + memsz
-	call map_range
-	mov eax, [si + 4]		; file offset
-	mov bx, [fh]
-	call seek
-	mov edi, [si + 8]
-	mov ecx, [si + 16]		; filesz
-	call read_hi
-.skip:	pop si
-	pop cx
+	add edx, 0xFFF
+	and edx, ~0xFFF
+	mov ecx, K_FILE
+	call rg_add
+	mov dword [bx + RG_PAT], 0	; the core file
+	mov eax, [si + 4]
+	mov edi, [si + 8]		; (an offset into the first page)
+	and edi, 0xFFF
+	sub eax, edi
+	mov [bx + RG_FOFF], eax
+	mov eax, [si + 16]		; filesz
+	add eax, edi
+	mov [bx + RG_FLEN], eax
+	and dword [bx + RG_START], ~0xFFF
+.skip:	pop cx
 	add si, 32
 	loop .ph
-	mov bx, [fh]
-	mov ah, 0x3E
-	int 0x21
 	ret
 
-; load_rom -- 'R' header + the file at V_ROM
-load_rom:
+; open_rom -- size and byte order (the core may map it or read it)
+open_rom:
 	mov dx, [args + 2]
 	call open
-	mov [fh], bx
+	mov [fhs + 2], bx
 	mov ax, 0x4202			; size
 	xor cx, cx
 	xor dx, dx
@@ -540,31 +552,31 @@ load_rom:
 	mov [rom_size], edx
 	lea eax, [edx + 8]
 	mov [rd_len], eax
-	mov eax, V_ROM
-	mov edx, [rd_len]
-	add edx, eax
-	call map_range
-	mov dword [iobuf], 'R'
-	mov eax, [rom_size]
-	mov [iobuf + 4], eax
-	mov si, iobuf
-	mov edi, V_ROM
-	mov ecx, 8
-	call copy_hi
 	xor eax, eax
-	mov bx, [fh]
 	call seek
-	mov edi, V_ROM + 8
-	mov ecx, [rom_size]
-	call read_hi
-	mov bx, [fh]
-	mov ah, 0x3E
+	mov cx, 4
+	mov dx, iobuf
+	mov ah, 0x3F
 	int 0x21
-	ret
+	jc err_file
+	mov eax, [iobuf]		; first word, file order
+	mov dword [rom_conv], 1
+	cmp eax, 0x40123780		; z64: 80 37 12 40
+	je .r
+	mov dword [rom_conv], 2
+	cmp eax, 0x12408037		; v64: 37 80 40 12
+	je .r
+	mov dword [rom_conv], 0		; n64 (or unknown: as is)
+.r:	ret
 
-; calibrate -- rdtsc across 18 BIOS ticks (18 * 65536 / 1193182 s)
+; calibrate -- the TSC across 18 BIOS ticks; without one the clock is the
+; PIT: cal1 - cal0 = 18 * 65536 says 1193182 Hz
 calibrate:
-	sti
+	cmp byte [has_tsc], 0
+	jne .tsc
+	mov dword [cal1], 18 * 65536
+	ret
+.tsc:	sti
 	mov eax, [fs:0x46C]
 .w0:	cmp eax, [fs:0x46C]
 	je .w0
@@ -586,19 +598,29 @@ calibrate:
 	mov [tsc_hz], eax
 	ret
 
-; build_idt -- every vector to its stub; 0x80 to the syscall handler
+; build_idt -- exception stubs; #PF, the syscall, IRQ0 / IRQ7 (at 0x20)
 build_idt:
 	xor bx, bx
 	mov eax, idt_stubs
-.lp:	cmp bx, 0x80
-	jne .g
-	push eax
+.lp:	push eax
+	cmp bx, 0x0E
+	jne .1
+	mov eax, pf_entry
+.1:	cmp bx, 0x80
+	jne .2
 	mov eax, sys80
-	call .gate
-	pop eax
-	jmp .nx
-.g:	call .gate
-.nx:	add eax, 16
+.2:	cmp bx, 0x20
+	jne .3
+	mov eax, irq0
+.3:	cmp bx, 0x27
+	jne .4
+	mov eax, irq_spur
+.4:	call .gate
+	cmp bx, 0x80			; int $0x80 from ring 3
+	jne .5
+	mov word [di + 4], 0xEE00
+.5:	pop eax
+	add eax, 16
 	inc bx
 	cmp bx, 256
 	jb .lp
@@ -615,6 +637,46 @@ build_idt:
 	pop eax
 	ret
 
+; pic_init(bl=master base, bh=master mask) -- reprogram the master 8259
+pic_init:
+	mov al, 0x11			; ICW1: edge, cascade, ICW4
+	out 0x20, al
+	out 0x80, al
+	mov al, bl			; ICW2: vector base
+	out 0x21, al
+	out 0x80, al
+	mov al, 0x04			; ICW3: slave on IRQ2
+	out 0x21, al
+	out 0x80, al
+	mov al, 0x01			; ICW4: 8086
+	out 0x21, al
+	out 0x80, al
+	mov al, bh
+	out 0x21, al
+	ret
+
+; pic_pm -- protected mode: master at 0x20, IRQ0 only if the clock needs
+; it; the slave masked
+pic_pm:
+	mov al, 0xFF
+	out 0xA1, al
+	mov bx, 0xFF20
+%ifndef WATCHDOG
+	cmp byte [has_tsc], 0
+	jne .m
+%endif
+	mov bh, 0xFE
+.m:	jmp pic_init
+
+; pic_rm -- back to the BIOS: master at 0x08, the masks found at start
+pic_rm:
+	mov bl, 0x08
+	mov bh, [pic1]
+	call pic_init
+	mov al, [pic2]
+	out 0xA1, al
+	ret
+
 ; ------------------------------------------------------------ run
 
 go:
@@ -623,10 +685,9 @@ go:
 	mov [pic1], al
 	in al, 0xA1
 	mov [pic2], al
-	mov al, 0xFF
-	out 0xA1, al
-	out 0x21, al
 	mov [rm_sp], sp
+	call pic_pm
+	MARKR 6, 'h'
 	call fill_gdt
 	lgdt [gdtr]
 	lidt [idtr]
@@ -639,14 +700,12 @@ go:
 pm32:
 	mov ax, SEL_D32
 	mov ds, ax
-	mov es, ax
 	mov fs, ax
 	mov gs, ax
 	mov ss, ax
 	mov esp, pm_stack_top
-	mov eax, cr4
-	or eax, 0x10			; PSE
-	mov cr4, eax
+	mov ax, SEL_FD
+	mov es, ax
 	mov eax, [pd_phys]
 	mov cr3, eax
 	mov eax, cr0
@@ -654,11 +713,34 @@ pm32:
 	or eax, 0x80000022		; PG, NE, MP
 	mov cr0, eax
 	jmp short .pg
-.pg:	fninit
+.pg:	MARKP 7, 'i'
+	fninit
 	mov ebx, [entry]
-	rdtsc
+	movzx ecx, byte [has_tsc]
+	call clock_read
 	mov [tsc_go], eax
 	mov [tsc_go + 4], edx
+	mov dword [tss + 4], pm_stack_top	; esp0 / ss0
+	mov dword [tss + 8], SEL_D32
+	mov word [tss + 102], 104		; no I/O bitmap: IOPL rules
+	mov ax, SEL_TSS
+	ltr ax
+	MARKP 8, 'j'
+%ifdef RING0				; debug: the core in ring 0 (no stack
+	mov eax, V_STK - 0x10000	; switch: its stack and RDRAM mapped
+.pf0:	push eax			; up front)
+	call page_in
+	pop eax
+	add eax, 0x1000
+	cmp eax, V_STK
+	jb .pf0
+	mov eax, 0x7FFF0000
+.pf1:	push eax
+	call page_in
+	pop eax
+	add eax, 0x1000
+	cmp eax, 0x80800000
+	jb .pf1
 	mov ax, SEL_FD
 	mov ds, ax
 	mov es, ax
@@ -666,12 +748,605 @@ pm32:
 	mov gs, ax
 	mov ss, ax
 	mov esp, V_STK - 16
+	pushfd
+	pop eax
+	or eax, 0x3000
+	and eax, ~0x200
+%ifdef WATCHDOG
+	or eax, 0x200
+%endif
+	push eax
 	push dword SEL_FC
 	push ebx
-	retf
+	iretd
+%endif
+	mov ax, SEL_UD
+	mov ds, ax
+	mov es, ax
+	mov fs, ax
+	mov gs, ax
+	push dword SEL_UD		; ring 3: ss, esp, eflags, cs, eip
+	push dword V_STK - 16
+	pushfd
+	pop eax
+	or eax, 0x3000			; IOPL 3
+	and eax, ~0x200
+%ifndef WATCHDOG
+	test ecx, ecx
+	jnz .go
+%endif
+	or eax, 0x200			; no TSC: the IRQ0 clock runs
+.go:	push eax
+	push dword SEL_UC
+	push ebx
+	iretd
 
-; sys80 -- FreeBSD i386 syscall: eax number, args above a dummy return
-; (ebp+56 ...), result in eax, CF clear
+; ------------------------------------------------------------ clock
+
+; clock_read -> edx:eax: the TSC, or ticks * 65536 + the PIT's progress in
+; this tick (an IRQ0 pending on a just-wrapped counter counts)
+clock_read:
+	cmp byte [has_tsc], 0
+	je .pit
+	rdtsc
+	ret
+.pit:	push ecx
+	pushfd
+	cli
+	mov al, 0			; latch channel 0
+	out 0x43, al
+	in al, 0x40
+	mov ah, al
+	in al, 0x40
+	xchg al, ah
+	movzx ecx, ax
+	neg ecx
+	add ecx, 0x10000
+	and ecx, 0xFFFF			; elapsed in this tick
+	mov al, 0x0A			; IRR: IRQ0 pending?
+	out 0x20, al
+	in al, 0x20
+	mov eax, [ticks]
+	mov edx, [ticks + 4]
+	test al, 1
+	jz .np
+	cmp ecx, 0x8000			; pending and the counter just wrapped
+	jae .np
+	add eax, 1
+	adc edx, 0
+.np:	shld edx, eax, 16
+	shl eax, 16
+	add eax, ecx
+	adc edx, 0
+	popfd
+	pop ecx
+	ret
+
+irq0:
+	push eax
+	push ds
+	mov ax, SEL_D32
+	mov ds, ax
+	add dword [ticks], 1
+	adc dword [ticks + 4], 0
+%ifdef WATCHDOG				; debug: the interrupted EIP on screen
+	push es
+	push ecx
+	push edx
+	mov ax, SEL_FD
+	mov es, ax
+	mov edx, [esp + 20]		; eip
+	xor ecx, ecx
+.hx:	rol edx, 4
+	mov al, dl
+	and al, 15
+	add al, '0'
+	cmp al, '9'
+	jbe .d
+	add al, 7
+.d:	mov [es:0xB8000 + 24 * 160 + 40 + ecx * 2], al
+	inc ecx
+	cmp ecx, 8
+	jb .hx
+	pop edx
+	pop ecx
+	pop es
+%endif
+	mov al, 0x20
+	out 0x20, al
+	pop ds
+	pop eax
+	iretd
+
+irq_spur:
+	iretd
+
+; ------------------------------------------------------------ paging (PM)
+; DS = loader data, ES = flat; interrupts off
+
+; FLUSH_TLB -- after a PTE change: CR3 reloaded (whole TLB).  invlpg with a
+; segment override is not honoured by every emulator (86Box), and DS here
+; is not flat
+%macro FLUSH_TLB 0
+	push eax
+	mov eax, cr3
+	mov cr3, eax
+	pop eax
+%endmacro
+
+; ensure_pt(eax=va) -- the page table of va present (CF: no frame)
+ensure_pt:
+	push eax
+	push ecx
+	push edi
+	mov edi, eax
+	shr edi, 22
+	test dword [es:V_PD + edi * 4], 1
+	jnz .ok
+	call frame_alloc
+	test eax, eax
+	jz .no
+	or eax, 7
+	mov [es:V_PD + edi * 4], eax
+	shl edi, 12
+	add edi, V_PT
+	FLUSH_TLB			; (edi)
+	xor eax, eax
+	mov ecx, 1024
+	rep stosd
+.ok:	clc
+	pop edi
+	pop ecx
+	pop eax
+	ret
+.no:	stc
+	pop edi
+	pop ecx
+	pop eax
+	ret
+
+; pte(eax=va) -> edx = flat address of its PTE (table present)
+%macro PTE 0
+	mov edx, eax
+	shr edx, 12
+	lea edx, [V_PT + edx * 4]
+%endmacro
+
+; map_scr(eax=phys) -- the scratch page onto a frame
+map_scr:
+	or eax, 3
+	mov [es:V_PT + (V_SCR >> 12) * 4], eax
+	FLUSH_TLB
+	ret
+
+; frame_alloc -> eax = a frame (free list, the XMS block, an evicted ROM
+; page), 0 if none
+frame_alloc:
+	mov eax, [free_head]
+	test eax, eax
+	jz .bump
+	push eax
+	call map_scr
+	mov eax, [es:V_SCR]
+	mov [free_head], eax
+	pop eax
+	dec dword [nfree]
+	ret
+.bump:	mov eax, [phys_next]
+	cmp eax, [phys_end]
+	jae .evict
+	add dword [phys_next], 0x1000
+	ret
+.evict:	push ebx
+	push ecx
+	push edx
+	mov ecx, [fifo_cnt]		; second chance: at most one lap
+	shl ecx, 1
+.ev:	cmp dword [fifo_cnt], 0
+	je .none
+	mov ebx, [fifo_head]
+	mov eax, [fifo_lin]
+	mov eax, [es:eax + ebx * 4]	; va
+	inc ebx
+	and ebx, FIFO_N - 1
+	mov [fifo_head], ebx
+	dec dword [fifo_cnt]
+	PTE
+	mov ebx, [es:edx]
+	test ebx, 1
+	jz .ev				; (gone already: discarded)
+	test ebx, 0x20			; accessed: once more around
+	jz .take
+	dec ecx
+	js .take
+	and dword [es:edx], ~0x20
+	FLUSH_TLB			; (eax)
+	call fifo_push
+	jmp .ev
+.take:	mov dword [es:edx], 0
+	FLUSH_TLB			; (eax)
+	and ebx, ~0xFFF
+	mov eax, ebx
+	inc dword [n_evict]
+	jmp .r
+.none:	xor eax, eax
+.r:	pop edx
+	pop ecx
+	pop ebx
+	ret
+
+; frame_free(eax=phys)
+frame_free:
+	push eax
+	call map_scr
+	mov eax, [free_head]
+	mov [es:V_SCR], eax
+	pop eax
+	mov [free_head], eax
+	inc dword [nfree]
+	ret
+
+; fifo_push(eax=va) -- an evictable page
+fifo_push:
+	push ebx
+	push ecx
+	cmp dword [fifo_cnt], FIFO_N
+	jae .r
+	mov ebx, [fifo_head]
+	add ebx, [fifo_cnt]
+	and ebx, FIFO_N - 1
+	mov ecx, [fifo_lin]
+	mov [es:ecx + ebx * 4], eax
+	inc dword [fifo_cnt]
+.r:	pop ecx
+	pop ebx
+	ret
+
+; rg_find(eax=va) -> ebx = region (newest first), CF if none
+rg_find:
+	push ecx
+	movzx ecx, word [nreg]
+	mov ebx, ecx
+	shl ebx, 5
+	add ebx, regions
+.lp:	sub ebx, RG_SIZE
+	dec ecx
+	js .no
+	cmp eax, [ebx + RG_START]
+	jb .lp
+	cmp eax, [ebx + RG_END]
+	jae .lp
+	clc
+	pop ecx
+	ret
+.no:	stc
+	pop ecx
+	ret
+
+; page_in(eax=va) -- map and fill the page (and, for files, the next ones
+; of the cluster while free frames last); CF: no region / no frame
+page_in:
+	pushad
+	and eax, ~0xFFF
+	call rg_find
+	jc .fail
+	call ensure_pt
+	jc .oom
+	PTE
+	test dword [es:edx], 1
+	jnz .done			; (a cluster brought it in)
+	cmp dword [ebx + RG_KIND], K_FILE
+	je .file
+	call frame_alloc
+	test eax, eax
+	jz .oom
+	or eax, 7
+	mov [es:edx], eax
+	mov eax, [esp + 28]		; va (pushad's eax)
+	and eax, ~0xFFF
+	FLUSH_TLB			; (eax)
+	mov edi, eax
+	xor eax, eax
+	cmp dword [ebx + RG_KIND], K_PAT
+	jne .z
+	mov eax, [ebx + RG_PAT]
+.z:	mov ecx, 1024
+	rep stosd
+	inc dword [n_anon]
+.done:	clc
+	popad
+	ret
+.oom:	mov dword [pf_oom], 1
+.fail:	stc
+	popad
+	ret
+
+	; a file page: read up to IOSZ from its offset, map the pages
+.file:	mov esi, eax			; va
+	sub eax, [ebx + RG_START]	; offset in the region
+	mov ecx, [ebx + RG_FLEN]
+	sub ecx, eax			; file bytes left (<= 0: zeros)
+	jg .rd
+	xor ecx, ecx
+	jmp .got
+.rd:	cmp ecx, IOSZ
+	jbe .r1
+	mov ecx, IOSZ
+.r1:	mov edx, [ebx + RG_FOFF]
+	add edx, eax
+	mov [rmc_off], edx
+	mov [rmc_len], ecx
+	mov eax, [ebx + RG_PAT]
+	mov ax, [fhs + eax * 2]
+	mov [rmc_fh], ax
+	mov eax, rm_read
+	call rm_call
+	mov ecx, [rmc_ret]		; bytes read
+.got:	mov [pi_have], ecx
+	mov dword [pi_off], 0
+.pg:	call frame_alloc		; the faulting page always, the others
+	test eax, eax			; only while frames last unevicted
+	jz .pgno
+	push eax
+	mov eax, esi
+	call ensure_pt
+	jc .oompop
+	PTE
+	pop eax
+	or eax, 7
+	mov [es:edx], eax
+	FLUSH_TLB			; (esi)
+	mov edi, esi			; copy 4 KiB (or what was read), zeros
+	mov eax, [pi_have]
+	sub eax, [pi_off]
+	jg .c1
+	xor eax, eax
+.c1:	cmp eax, 0x1000
+	jbe .c2
+	mov eax, 0x1000
+.c2:	mov ecx, eax
+	push esi
+	mov esi, iobuf
+	add esi, [pi_off]
+	rep movsb			; (DS = loader: iobuf)
+	pop esi
+	mov ecx, 0x1000
+	sub ecx, eax
+	xor eax, eax
+	rep stosb
+	mov eax, [ebx + RG_CONV]	; byte order, per word
+	test eax, eax
+	jz .cv9
+	mov edi, esi
+	mov ecx, 1024
+	cmp eax, 1
+	jne .cv2
+.cv1:	mov eax, [es:edi]
+	bswap eax
+	mov [es:edi], eax
+	add edi, 4
+	loop .cv1
+	jmp .cv9
+.cv2:	rol dword [es:edi], 16
+	add edi, 4
+	loop .cv2
+.cv9:	inc dword [n_filein]
+	cmp dword [ebx + RG_EVICT], 0
+	je .ne
+	mov eax, esi
+	call fifo_push
+.ne:	add dword [pi_off], 0x1000	; the next page of the cluster?
+	add esi, 0x1000
+	mov eax, [pi_off]
+	cmp eax, [pi_have]
+	jae .done
+	cmp esi, [ebx + RG_END]
+	jae .done
+	mov eax, [free_head]		; only from free frames
+	or eax, eax
+	jnz .nx
+	mov eax, [phys_next]
+	cmp eax, [phys_end]
+	jae .done
+.nx:	mov eax, esi
+	call ensure_pt
+	jc .done
+	PTE
+	test dword [es:edx], 1
+	jnz .done
+	jmp .pg
+.pgno:	cmp dword [pi_off], 0
+	je .oom
+	jmp .done
+.oompop: pop eax
+	jmp .oom
+
+; discard(eax=start, edx=end) -- drop present pages, frames freed
+discard:
+	pushad
+	and eax, ~0xFFF
+.lp:	cmp eax, edx
+	jae .r
+	mov ecx, eax
+	shr ecx, 22
+	test dword [es:V_PD + ecx * 4], 1
+	jz .next4m
+	push edx
+	PTE
+	mov ebx, [es:edx]
+	test ebx, 1
+	jz .np
+	mov dword [es:edx], 0
+	FLUSH_TLB			; (eax)
+	push eax
+	mov eax, ebx
+	and eax, ~0xFFF
+	call frame_free
+	pop eax
+.np:	pop edx
+	add eax, 0x1000
+	jmp .lp
+.next4m: add eax, 0x400000		; no table: the whole 4 MiB is empty
+	and eax, ~0x3FFFFF
+	jmp .lp
+.r:	popad
+	ret
+
+; pf_entry -- #PF: page in, or end the run as an exception
+pf_entry:
+	pushad
+	push ds
+	push es
+	mov ax, SEL_D32
+	mov ds, ax
+	mov ax, SEL_FD
+	mov es, ax
+	inc dword [n_pf]
+	SPINP 10
+	test byte [esp + 40], 1		; present: a protection fault
+	jnz .bad
+	mov eax, cr2
+	call page_in
+	jc .bad
+	pop es
+	pop ds
+	popad
+	add esp, 4			; the error code
+	iretd
+.bad:	mov eax, [esp + 40]
+	mov [r_err], eax
+	mov eax, [esp + 44]
+	mov [r_eip], eax
+	mov eax, cr2
+	mov [r_cr2], eax
+	mov dword [r_vec], 14
+	mov dword [r_reason], R_EXC
+	cmp dword [pf_oom], 0
+	je finish
+	mov dword [r_reason], R_OOM
+	jmp finish
+
+; ------------------------------------------------------------ real-mode calls
+
+; rm_call(eax = 16-bit routine) -- run it in real mode with the BIOS
+; interrupts back, then return here (PM, paging); interrupts off on entry
+	bits 32
+rm_call:
+	SPINP 14
+	MARKP 16, '0'
+	pushad
+	push ds
+	push es
+	push fs
+	push gs
+	mov [rmc_fn], ax
+	mov [rmc_esp], esp
+	mov [rmc_ss], ss
+	mov ax, SEL_D32
+	mov ss, ax
+	mov esp, rmc_stack_top
+	mov eax, cr0			; paging off (this code is identity-mapped)
+	and eax, 0x7FFFFFFF
+	mov cr0, eax
+	jmp SEL_C16:.p16
+	bits 16
+.p16:	mov ax, SEL_D16
+	mov ds, ax
+	mov es, ax
+	mov fs, ax
+	mov gs, ax
+	mov ss, ax
+	mov eax, cr0
+	and al, 0xFE
+	mov cr0, eax
+	db 0xEA
+	dw .real
+..@rmc_seg: dw 0
+.real:	mov ax, cs
+	mov ds, ax
+	mov es, ax
+	mov ss, ax
+	mov sp, [rm_sp]
+	xor ax, ax
+	mov fs, ax
+	mov gs, ax
+	lidt [rm_idtr]
+	MARKR 16, '1'
+	call pic_rm
+	MARKR 16, '2'
+	mov eax, [fs:0x46C]
+	mov [rmc_t0], eax
+	sti
+	call [rmc_fn]
+	mov ah, 0x03			; A20 on again (DOS / the BIOS may have
+	call far [xms_ptr]		; turned it off; paging needs it)
+	cli
+	MARKR 16, '3'
+	mov eax, [fs:0x46C]		; BIOS ticks meanwhile: the PM clock's
+	sub eax, [rmc_t0]
+	add [ticks], eax
+	adc dword [ticks + 4], 0
+	call pic_pm
+	MARKR 16, '4'
+	call fill_gdt
+	lgdt [gdtr]
+	lidt [idtr]
+	mov eax, cr0
+	or al, 1
+	mov cr0, eax
+	jmp dword SEL_C32:.p32
+	bits 32
+.p32:	mov ax, SEL_D32
+	mov ds, ax
+	mov ss, ax
+	mov esp, rmc_stack_top
+	mov eax, cr0
+	or eax, 0x80000000
+	mov cr0, eax
+	jmp short .pg
+.pg:	and byte [gdt + SEL_TSS + 5], ~2	; TR again (busy bit cleared)
+	mov ax, SEL_TSS
+	ltr ax
+	mov ax, SEL_FD			; (the saved ES comes back below)
+	mov es, ax
+	MARKP 16, '7'
+	lss esp, [rmc_esp]
+	pop gs
+	pop fs
+	pop es
+	pop ds
+	popad
+	ret
+
+	bits 16
+; rm_read -- seek rmc_fh to rmc_off, read rmc_len into iobuf: rmc_ret
+rm_read:
+	mov bx, [rmc_fh]
+	mov eax, [rmc_off]
+	mov dx, ax
+	shr eax, 16
+	mov cx, ax
+	mov ax, 0x4200
+	int 0x21
+	jc .e
+	mov bx, [rmc_fh]
+	mov cx, [rmc_len]
+	mov dx, iobuf
+	mov ah, 0x3F
+	int 0x21
+	jc .e
+	movzx eax, ax
+	mov [rmc_ret], eax
+	ret
+.e:	mov dword [rmc_ret], 0
+	ret
+
+	bits 32
+; ------------------------------------------------------------ syscalls
+
+; sys80 -- FreeBSD i386 syscall from ring 3: eax number, args above a
+; dummy return on the user stack (copied to sc_a0..2), result in eax, CF
+; clear (frame: ebp+36 eax, +40 eip, +48 eflags, +52 user esp)
 sys80:
 	pushad
 	push ds
@@ -681,6 +1356,18 @@ sys80:
 	mov ds, ax
 	mov ax, SEL_FD
 	mov es, ax
+	SPINP 12
+%ifdef RING0
+	lea esi, [ebp + 52]		; (same privilege: no esp pushed)
+%else
+	mov esi, [ebp + 52]		; user esp: dummy, a0, a1, a2
+%endif
+	mov eax, [es:esi + 4]
+	mov [sc_a0], eax
+	mov eax, [es:esi + 8]
+	mov [sc_a1], eax
+	mov eax, [es:esi + 12]
+	mov [sc_a2], eax
 	mov eax, [ebp + 36]
 	cmp eax, 3
 	je sys_read
@@ -694,6 +1381,16 @@ sys80:
 	je sys_dmabuf
 	cmp eax, O64_TSCHZ
 	je sys_tschz
+	cmp eax, O64_CLOCK
+	je sys_clock
+	cmp eax, O64_MAPROM
+	je sys_maprom
+	cmp eax, O64_REGION
+	je sys_region
+	cmp eax, O64_DISCARD
+	je sys_discard
+	cmp eax, O64_MEMINFO
+	je sys_meminfo
 	cmp eax, O64_ATEXIT
 	je sys_atexit
 	cmp eax, O64_DUMP
@@ -715,16 +1412,21 @@ sys_tschz:
 	mov eax, [tsc_hz]
 	jmp sys_ret
 
+sys_clock:
+	mov eax, [seg_lin]
+	add eax, ticks
+	jmp sys_ret
+
 sys_atexit:
-	mov eax, [ebp + 56]
+	mov eax, [sc_a0]
 	mov [atexit_fn], eax
 	xor eax, eax
 	jmp sys_ret
 
 sys_dump:
-	mov eax, [ebp + 56]
+	mov eax, [sc_a0]
 	mov [dump_virt], eax
-	mov eax, [ebp + 60]
+	mov eax, [sc_a1]
 	mov [dump_lenp], eax
 	xor eax, eax
 	jmp sys_ret
@@ -737,70 +1439,188 @@ sys_dmabuf:
 	mov eax, [dma_phys]
 	jmp sys_ret
 
-; sys_mapphys -- 4 MiB uncached pages (PCD | PWT) for [phys, phys + len)
+sys_meminfo:
+	mov eax, [phys_end]
+	sub eax, [phys_next]
+	shr eax, 12
+	add eax, [nfree]
+	add eax, [fifo_cnt]
+	jmp sys_ret
+
+; sys_maprom(virt, max) -- the ROM file as a converted, evictable region
+sys_maprom:
+	mov eax, [sc_a0]
+	mov edx, [rom_size]
+	cmp edx, [sc_a1]
+	jbe .s
+	mov edx, [sc_a1]
+.s:	add edx, 0xFFF
+	and edx, ~0xFFF
+	add edx, eax
+	push eax
+	call discard			; (nothing should be there)
+	pop eax
+	push ebx
+	call rg_add32
+	mov dword [ebx + RG_KIND], K_FILE
+	mov dword [ebx + RG_PAT], 1
+	mov dword [ebx + RG_FOFF], 0
+	mov eax, [rom_size]
+	mov [ebx + RG_FLEN], eax
+	mov eax, [rom_conv]
+	mov [ebx + RG_CONV], eax
+	mov dword [ebx + RG_EVICT], 1
+	pop ebx
+	mov eax, [rd_len]		; the 'R' payload: skipped
+	mov [rd_pos], eax
+	mov eax, [rom_size]
+	jmp sys_ret
+
+; sys_region(virt, len, pattern) -- the whole pages inside the range
+; (bytes of partial pages at its ends are not touched)
+sys_region:
+	mov eax, [sc_a0]
+	mov edx, eax
+	add edx, [sc_a1]
+	and edx, ~0xFFF
+	add eax, 0xFFF
+	and eax, ~0xFFF
+	call discard
+	push ebx
+	call rg_add32
+	mov dword [ebx + RG_KIND], K_PAT
+	mov ecx, [sc_a2]
+	mov [ebx + RG_PAT], ecx
+	pop ebx
+	xor eax, eax
+	jmp sys_ret
+
+; sys_discard(virt, len)
+sys_discard:
+	mov eax, [sc_a0]
+	mov edx, eax
+	add edx, [sc_a1]
+	add eax, 0xFFF			; whole pages inside the range only
+	and eax, ~0xFFF
+	and edx, ~0xFFF
+	call discard
+	xor eax, eax
+	jmp sys_ret
+
+; rg_add32(eax=start, edx=end) -> ebx = a new region (PM)
+rg_add32:
+	movzx ebx, word [nreg]
+	cmp bx, NREG
+	jae .full
+	inc word [nreg]
+	shl ebx, 5
+	add ebx, regions
+	mov [ebx + RG_START], eax
+	mov [ebx + RG_END], edx
+	xor eax, eax
+	mov [ebx + RG_KIND], eax
+	mov [ebx + RG_PAT], eax
+	mov [ebx + RG_FOFF], eax
+	mov [ebx + RG_FLEN], eax
+	mov [ebx + RG_CONV], eax
+	mov [ebx + RG_EVICT], eax
+	ret
+.full:	mov dword [r_reason], R_SYS
+	mov dword [r_sys], -1
+	jmp finish
+
+; sys_mapphys -- uncached 4 KiB pages (PCD | PWT) for [phys, phys + len)
 sys_mapphys:
-	mov esi, [ebp + 56]		; phys
-	mov ecx, [ebp + 60]		; len
+	mov esi, [sc_a0]		; phys
+	mov ecx, [sc_a1]		; len
 	mov eax, esi
-	and eax, PG - 1
-	add ecx, eax			; + offset in the first page
-	add ecx, PG - 1
-	shr ecx, 22			; pages
+	and eax, 0xFFF
+	add ecx, eax
+	add ecx, 0xFFF
+	shr ecx, 12			; pages
 	mov eax, [mmio_next]
-	lea edx, [ecx * 4]
-	shl edx, 20
+	mov edx, ecx
+	shl edx, 12
 	add edx, eax
 	jc .full
-	cmp edx, 0xFFC00000
+	cmp edx, V_SCR & ~0x3FFFFF
 	ja .full
 	mov [mmio_next], edx
 	push eax
-	mov edi, eax			; PD entries from the window
-	shr edi, 22
-	shl edi, 2
-	movzx edx, word [pd_off]
-	add edi, edx
-	mov edx, esi
-	and edx, ~(PG - 1)
-	or edx, PDE | 0x18
-.pg:	mov [edi], edx
-	add edi, 4
-	add edx, PG
+	mov edi, eax
+	and esi, ~0xFFF
+.pg:	mov eax, edi
+	call ensure_pt
+	jc .oom
+	PTE
+	mov eax, esi
+	or eax, 0x1F			; present, writable, user, PWT, PCD
+	mov [es:edx], eax
+	FLUSH_TLB			; (edi)
+	add edi, 0x1000
+	add esi, 0x1000
 	loop .pg
-	mov eax, cr3			; flush the TLB
-	mov cr3, eax
 	pop eax
-	and esi, PG - 1
-	add eax, esi
+	mov edx, [sc_a0]
+	and edx, 0xFFF
+	add eax, edx
 	jmp sys_ret
+.oom:	pop eax
 .full:	xor eax, eax
 	jmp sys_ret
 
 sys_exit:
-	mov eax, [ebp + 56]
+	mov eax, [sc_a0]
 	mov [r_code], eax
 	mov dword [r_reason], R_EXIT
 	jmp finish
 
+; sys_read -- the 'R' header, the ROM streamed from the file (unless
+; mapped), then 'I' messages
 sys_read:
-	mov edi, [ebp + 60]
-	mov ecx, [ebp + 64]
+	mov edi, [sc_a1]
+	mov ecx, [sc_a2]
 	mov eax, [rd_pos]
 	cmp eax, [rd_len]
 	jae .input
-	mov edx, [rd_len]		; the 'R' message
+	cmp eax, 8
+	jae .rom
+	mov edx, 8			; the header
+	sub edx, eax
+	cmp ecx, edx
+	jbe .h1
+	mov ecx, edx
+.h1:	lea esi, [rhdr + eax]
+	mov eax, [rom_size]
+	mov [rhdr + 4], eax
+	add [rd_pos], ecx
+	mov eax, ecx
+	rep movsb
+	jmp sys_ret
+.rom:	mov edx, [rd_len]		; ROM bytes, file order, through iobuf
 	sub edx, eax
 	cmp ecx, edx
 	jbe .r1
 	mov ecx, edx
-.r1:	lea esi, [eax + V_ROM]
+.r1:	cmp ecx, IOSZ
+	jbe .r2
+	mov ecx, IOSZ
+.r2:	sub eax, 8
+	mov [rmc_off], eax
+	mov [rmc_len], ecx
+	mov ax, [fhs + 2]
+	mov [rmc_fh], ax
+	mov eax, rm_read
+	call rm_call
+	mov ecx, [rmc_ret]
+	test ecx, ecx
+	jz .eof
 	add [rd_pos], ecx
 	mov eax, ecx
-	push ds
-	push es
-	pop ds
-	rep movsb
-	pop ds
+	mov esi, iobuf
+	rep movsb			; (may page the core's buffer in)
+	jmp sys_ret
+.eof:	xor eax, eax
 	jmp sys_ret
 .input:	cmp dword [im_pos], 12		; then 'I' messages, one per request
 	jb .i1
@@ -819,9 +1639,9 @@ sys_read:
 	jmp sys_ret
 
 sys_write:
-	mov esi, [ebp + 60]
-	mov ecx, [ebp + 64]
-	mov eax, [ebp + 56]
+	mov esi, [sc_a1]
+	mov ecx, [sc_a2]
+	mov eax, [sc_a0]
 	cmp eax, 2
 	je .log
 	cmp eax, 3
@@ -889,7 +1709,7 @@ sys_write:
 	pop ds
 	rep movsb
 	pop ds
-.ret:	mov eax, [ebp + 64]
+.ret:	mov eax, [sc_a2]
 	jmp sys_ret
 
 ; on_header -- a message header is complete (hdr)
@@ -900,7 +1720,7 @@ on_header:
 	push edx
 	mov ebx, [n_frames]
 	inc dword [n_frames]
-	rdtsc
+	call clock_read
 	cmp ebx, TIMES_MAX
 	jae .t
 	mov [es:V_TIMES + ebx * 8], eax
@@ -958,12 +1778,14 @@ atexit_tramp:
 ; finish -- back to real mode (from any 32-bit state; DS = loader data)
 finish:
 	cli
-	rdtsc
+	mov ax, SEL_D32
+	mov ds, ax
+	mov ax, SEL_FD
+	mov es, ax
+	call clock_read
 	mov [tsc_end], eax
 	mov [tsc_end + 4], edx
 	mov ax, SEL_D32
-	mov ds, ax
-	mov es, ax
 	mov ss, ax
 	mov esp, pm_stack_top
 	mov eax, [atexit_fn]		; O64_ATEXIT: once (a fault in it ends here)
@@ -976,27 +1798,24 @@ finish:
 	mov word [far_ptr + 4], SEL_FC
 	mov bx, SEL_FD			; on the bottom of the core's stack
 	mov ss, bx
-	mov esp, V_STK - PG + 0x10000
+	mov esp, V_STK - 0x400000 + 0x10000
 	call far [far_ptr]
 	mov ax, SEL_D32
 	mov ds, ax
-	mov es, ax
 	mov ss, ax
 	mov esp, pm_stack_top
+	mov ax, SEL_FD
+	mov es, ax
 .nx:	mov eax, [dump_lenp]		; O64_DUMP: the length, while paged
 	test eax, eax
 	jz .nd
-	push ds
-	mov bx, SEL_FD
-	mov ds, bx
-	mov eax, [eax]
-	pop ds
+	mov eax, [es:eax]
 	mov [dump_len], eax
-.nd:	mov eax, cr0
+.nd:	mov ax, SEL_D32
+	mov es, ax
+	mov eax, cr0
 	and eax, 0x7FFFFFFF
 	mov cr0, eax
-	xor eax, eax
-	mov cr3, eax
 	jmp SEL_C16:pm16
 
 	bits 16
@@ -1024,16 +1843,17 @@ rm_back:
 	mov fs, ax
 	mov gs, ax
 	lidt [rm_idtr]
-	mov al, [pic2]
-	out 0xA1, al
-	mov al, [pic1]
-	out 0x21, al
+	call pic_rm
 	sti
 	jmp report
 
 ; ------------------------------------------------------------ report
 
 report:
+	mov eax, [phys_next]		; frames ever taken from the block
+	sub eax, [phys_lo]
+	shr eax, 12
+	mov [n_frames_used], eax
 	mov dx, msg_rep
 	call print
 	mov si, rep_tab
@@ -1074,12 +1894,91 @@ report:
 	mov esi, [dump_virt]
 	call write_file
 .nodump:
+	mov bx, [fhs]
+	mov ah, 0x3E
+	int 0x21
+	mov bx, [fhs + 2]
+	mov ah, 0x3E
+	int 0x21
 	call xms_free
 	mov ax, 0x4C00
 	cmp dword [r_reason], R_DONE
 	je .x
 	mov al, 1
 .x:	int 0x21
+
+; v2p_rm(eax=virtual) -> eax = physical or 0 (not present), ecx = bytes
+; left in its page (real mode, after the run: walks the tables)
+v2p_rm:
+	push ebx
+	push edx
+	mov edx, eax
+	mov ebx, eax
+	shr ebx, 22
+	mov ecx, [pd_phys]
+	mov ebx, [fs:ecx + ebx * 4]
+	test ebx, 1
+	jz .no
+	and ebx, ~0xFFF
+	mov ecx, edx
+	shr ecx, 12
+	and ecx, 1023
+	mov ebx, [fs:ebx + ecx * 4]
+	test ebx, 1
+	jz .no
+	and ebx, ~0xFFF
+	mov eax, edx
+	and eax, 0xFFF
+	add eax, ebx
+	jmp .r
+.no:	xor eax, eax
+.r:	mov ecx, edx
+	and ecx, 0xFFF
+	neg ecx
+	add ecx, 0x1000
+	pop edx
+	pop ebx
+	ret
+
+; copy_lo(esi=virtual, di=buffer here, ecx=bytes) -- absent pages: zeros
+copy_lo:
+	pushad
+	call unreal
+	movzx edi, di
+	add edi, [seg_lin]
+	mov edx, ecx
+.lp:	test edx, edx
+	jz .done
+	mov eax, esi
+	push ecx
+	call v2p_rm
+	mov ebx, ecx
+	pop ecx
+	cmp ebx, edx
+	jbe .n
+	mov ebx, edx
+.n:	push esi
+	push es
+	push ds
+	xor cx, cx
+	mov es, cx
+	mov ds, cx
+	mov ecx, ebx
+	test eax, eax
+	jz .zero
+	mov esi, eax
+	a32 rep movsb
+	jmp .c
+.zero:	xor al, al
+	a32 rep stosb
+.c:	pop ds
+	pop es
+	pop esi
+	add esi, ebx
+	sub edx, ebx
+	jmp .lp
+.done:	popad
+	ret
 
 ; write_file(dx=name, esi=virtual, ecx=bytes)
 write_file:
@@ -1160,20 +2059,20 @@ err_v86:
 err_cpu:
 	mov dx, msg_cpu
 	jmp fail
+err_fpu:
+	mov dx, msg_fpu
+	jmp fail
 err_xms:
 	mov dx, msg_xms
 	jmp fail
 err_mem:
 	mov dx, msg_mem
 	jmp fail
-err_map:
-	mov dx, msg_map
+err_reg:
+	mov dx, msg_reg
 	jmp fail
 err_file:
 	mov dx, msg_file
-	jmp fail
-err_short:
-	mov dx, msg_short
 	jmp fail
 err_elf:
 	mov dx, msg_elf
@@ -1183,12 +2082,12 @@ err_elf:
 
 msg_usage:	db 'usage: O64 CORE ROM FRAMES', 13, 10, '$'
 msg_v86:	db 'O64: the CPU is in V86 mode (remove EMM386/JEMM)', 13, 10, '$'
-msg_cpu:	db 'O64: needs a CPU with PSE and TSC', 13, 10, '$'
+msg_cpu:	db 'O64: needs an i486 or later', 13, 10, '$'
+msg_fpu:	db 'O64: needs an FPU (486DX, or SX with a 487)', 13, 10, '$'
 msg_xms:	db 'O64: no usable XMS (HIMEMX)', 13, 10, '$'
-msg_mem:	db 'O64: not enough extended memory', 13, 10, '$'
-msg_map:	db 'O64: internal: unmapped address', 13, 10, '$'
+msg_mem:	db 'O64: not enough memory', 13, 10, '$'
+msg_reg:	db 'O64: too many regions', 13, 10, '$'
 msg_file:	db 'O64: file error', 13, 10, '$'
-msg_short:	db 'O64: short read', 13, 10, '$'
 msg_elf:	db 'O64: not an i386 ELF', 13, 10, '$'
 msg_loaded:	db 'O64: loaded, running', 13, 10, '$'
 msg_rep:	db 'O64 report', 13, 10, '$'
@@ -1214,8 +2113,13 @@ rep_tab:
 	dw .l, r_cr2, 4
 	dw .m, r_sys, 4
 	dw .n, cap_pos, 4
-	dw .o, phys_next, 4
-	dw .p, phys_end, 4
+	dw .o, n_frames_used, 4
+	dw .p, xms_kb, 4
+	dw .q, n_pf, 4
+	dw .r, n_filein, 4
+	dw .s, n_anon, 4
+	dw .t, n_evict, 4
+	dw .u, has_tsc4, 4
 	dw 0
 .a:	db 'reason=$'
 .b:	db 'code=$'
@@ -1231,12 +2135,19 @@ rep_tab:
 .l:	db 'cr2=$'
 .m:	db 'sys=$'
 .n:	db 'capture=$'
-.o:	db 'phys_next=$'
-.p:	db 'phys_end=$'
+.o:	db 'pages_used=$'
+.p:	db 'xms_kb=$'
+.q:	db 'faults=$'
+.r:	db 'file_pages=$'
+.s:	db 'anon_pages=$'
+.t:	db 'evictions=$'
+.u:	db 'tsc=$'
 
 im_msg:		db 'I', 0, 0, 0
 		dd 4, 0			; header, then controller word 0
 im_pos:		dd 12
+rhdr:		db 'R', 0, 0, 0
+		dd 0
 mmio_next:	dd V_MMIO
 
 	align 8
@@ -1253,6 +2164,12 @@ gdt:	dq 0
 	db 0, 0x9A, 0x00, 0
 	dw 0xFFFF, 0			; 0x30 flat data 16 (unreal)
 	db 0, 0x92, 0x8F, 0
+	dw 0xFFFF, 0			; 0x38 flat code 32, ring 3
+	db 0, 0xFA, 0xCF, 0
+	dw 0xFFFF, 0			; 0x40 flat data 32, ring 3
+	db 0, 0xF2, 0xCF, 0
+	dw 103, 0			; 0x48 TSS (base set at run time)
+	db 0, 0x89, 0x00, 0
 gdt_end:
 gdtr:	dw gdt_end - gdt - 1
 	dd 0
@@ -1289,18 +2206,30 @@ want:		resd 1
 xms_ptr:	resd 1
 xms_kb:		resd 1
 xms_h:		resw 1
+phys_lo:	resd 1
 phys_next:	resd 1
 phys_end:	resd 1
 pd_phys:	resd 1
-pd_off:		resw 1
+free_head:	resd 1
+nfree:		resd 1
+fifo_lin:	resd 1
+fifo_head:	resd 1
+fifo_cnt:	resd 1
 dma_phys:	resd 1
 tsc_hz:		resd 1
-fh:		resw 1
+has_tsc:	resb 1
+		resb 3
+has_tsc4	equ has_tsc
+fpu_sw:		resw 1
+fhs:		resw 2			; core, ROM
 phnum:		resw 1
 entry:		resd 1
 rom_size:	resd 1
+rom_conv:	resd 1
 rd_len:		resd 1
 rd_pos:		resd 1
+	alignb 8
+ticks:		resq 1
 cal0:		resq 1
 cal1:		resq 1
 tsc_go:		resq 1
@@ -1308,6 +2237,22 @@ tsc_end:	resq 1
 pic1:		resb 1
 pic2:		resb 1
 rm_sp:		resw 1
+rmc_fn:		resw 1
+rmc_fh:		resw 1
+rmc_esp:	resd 1
+rmc_ss:		resw 1
+rmc_off:	resd 1
+rmc_len:	resd 1
+rmc_ret:	resd 1
+rmc_t0:		resd 1
+pi_have:	resd 1
+pi_off:		resd 1
+pf_oom:		resd 1
+n_pf:		resd 1
+n_filein:	resd 1
+n_anon:		resd 1
+n_evict:	resd 1
+n_frames_used:	resd 1
 hdr:		resb 8
 h_have:		resd 1
 p_left:		resd 1
@@ -1330,12 +2275,20 @@ far_ptr:	resd 2
 dump_virt:	resd 1
 dump_lenp:	resd 1
 dump_len:	resd 1
+nreg:		resw 1
+sc_a0:		resd 1
+sc_a1:		resd 1
+sc_a2:		resd 1
+	alignb 4
+tss:		resb 104
 	alignb 8
+regions:	resb NREG * RG_SIZE
 idt:		resb 256 * 8
 phbuf:		resb 16 * 32
 		resb 2048
 pm_stack_top:
+		resb 1024
+rmc_stack_top:
 	alignb 16
 iobuf:		resb IOSZ
-pd_area:	resb 8192
 bss_end:
