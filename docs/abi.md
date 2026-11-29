@@ -11,17 +11,16 @@ The core is free of any C ABI. Its own convention:
 | direction flag | always clear |
 | FP | SSE/SSE2 only; the x87 unit is never used |
 
-Errors from system-call wrappers come back as `-errno` (the kernel's
-carry-flag convention is folded in `core/sys.s`).
+## Platform layer
 
-## FreeBSD i386 system calls
-
-`int $0x80`, number in `%eax`, arguments on the stack above a dummy return
-address, 64-bit `off_t` as two dwords (low first). Result in `%eax`
-(`%edx:%eax` for `lseek`), CF set on error.
+`core/plat.s` holds the only three OS entry points (`plat_read`,
+`plat_write`, `plat_exit`); see [ipc.md](ipc.md). Errors come back as
+negative values. On FreeBSD i386 they are `int $0x80` with the number in
+`%eax`, arguments on the stack above a dummy return address, and CF set
+on error.
 
 ## Inside generated code
 
-While guest code runs, `%ebp` points 128 bytes into the CPU context so the
-32 GPRs (8 bytes each) are reachable with 8-bit displacements. Details
-will be in `cpu.md` when the dynarec lands.
+The core is static and not position-independent, so guest state (GPRs,
+HI/LO, FPRs, COP0) lives at absolute addresses. Generated code refers to it
+directly and needs no base register. Details: [cpu.md](cpu.md).

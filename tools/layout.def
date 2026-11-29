@@ -1,36 +1,29 @@
-# Shared-memory layout between the SDL3 shim (amd64) and the core (i386).
+# Shim <-> core protocol constants.
 # Single source of truth: tools/genlayout.py turns this into
 #   build/gen/layout.h   (C23, for the shim)
 #   build/gen/layout.inc (GNU as, for the core)
 #
-# const NAME VALUE          -- a constant
-# field NAME OFFSET SIZE    -- a field of the shared header (bytes)
+# const NAME VALUE
 
-const SHM_MAGIC     0x34364E4F      # "ON64" little-endian
-const SHM_VERSION   1
-const SHM_SIZE      0x00400000      # 4 MiB, whole mapping
+const LINK_FD       3               # the one fd the core talks through
 
-const SHM_FD        3               # fds the shim hands to the core
-const SOCK_FD       4
+# Every message: 8-byte header { u8 tag; u8 pad[3]; u32 len } + len bytes.
+const MSG_HDR       8
+# shim -> core
+const MSG_ROM       0x52            # 'R' payload: cartridge image, any byte order
+const MSG_INPUT     0x49            # 'I' payload: u32 controller word (also the frame ack)
+const MSG_EXIT      0x58            # 'X' no payload: window closed
+# core -> shim
+const MSG_FRAME     0x46            # 'F' payload: u16 w, u16 h, w*h XRGB8888
+const MSG_AUDIO     0x41            # 'A' payload: s16 stereo frames
+const MSG_RATE      0x53            # 'S' payload: u32 audio rate Hz, u32 VI rate Hz
+const MSG_QUIT      0x51            # 'Q' payload: u32 exit code
 
-# framebuffers: two XRGB8888 buffers, max 640x480
+const ROM_MAX       0x04000000      # 64 MiB
 const FB_MAX_W      640
 const FB_MAX_H      480
-const FB_OFF0       0x00001000
-const FB_OFF1       0x00134000      # FB_OFF0 + 640*480*4, page aligned
-const FB_BYTES      0x0012C000
 
-# audio ring: signed 16-bit stereo frames
-const AUD_OFF       0x00268000
-const AUD_BYTES     0x00010000
-
-# messages on the socketpair, one byte each (+ payload byte for FRAME)
-const MSG_FRAME     0x46            # 'F' core->shim, followed by buffer index
-const MSG_QUIT      0x51            # 'Q' core->shim, followed by exit code
-const MSG_ACK       0x41            # 'A' shim->core, frame shown
-const MSG_EXIT      0x58            # 'X' shim->core, user closed window
-
-# controller button bits (N64 order, matches PIF high halfword)
+# controller word: buttons << 16 | (u8)stick_x << 8 | (u8)stick_y  (PIF format)
 const BTN_A         0x8000
 const BTN_B         0x4000
 const BTN_Z         0x2000
@@ -46,16 +39,8 @@ const BTN_CD        0x0004
 const BTN_CL        0x0002
 const BTN_CR        0x0001
 
-field H_MAGIC       0x00 4
-field H_VERSION     0x04 4
-field H_FB_W        0x08 4          # current output size, set by core
-field H_FB_H        0x0C 4
-field H_FRAME       0x10 4          # frames produced
-field H_BUTTONS     0x14 4          # BTN_* bits, written by shim
-field H_STICK_X     0x18 4          # signed, -80..80
-field H_STICK_Y     0x1C 4
-field H_AUD_RATE    0x20 4          # Hz, set by core
-field H_AUD_HEAD    0x24 4          # byte index, written by core
-field H_AUD_TAIL    0x28 4          # byte index, written by shim
-field H_VI_HZ       0x2C 4          # 50 or 60, set by core
-field H_DEBUG       0x30 4          # debug builds only: flag bits from shim
+# core exit codes
+const EXIT_OK       0
+const EXIT_LINK     2               # protocol error / shim gone
+const EXIT_ROM      3               # unusable ROM
+const EXIT_CPU      4               # unhandled guest condition

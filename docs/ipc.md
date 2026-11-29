@@ -1,42 +1,45 @@
 # Shim ↔ core link
 
-The layout has one source, `tools/layout.def`. `tools/genlayout.py` makes
-`layout.h` for the shim and `layout.inc` for the core at build time.
+The core must run later under an MS-DOS 32-bit loader, so its contact
+with any OS is kept to three calls in one file, `core/plat.s`:
 
-## Startup
-
-1. The shim makes an anonymous shared memory object (`SHM_SIZE`, 4 MiB),
-   writes `H_MAGIC`/`H_VERSION`, and creates a `socketpair`.
-2. It `posix_spawn`s `optn64-core <game>` with the mapping on fd 3 and its
-   socket end on fd 4.
-3. The core maps fd 3, checks the magic and loads the ROM. If anything
-   fails it sends `Q <code>` and exits.
-
-## Mapping
-
-| Offset | Contents |
+| Call | Use |
 |---|---|
-| `0x000000` | header (fields `H_*`) |
-| `FB_OFF0` | framebuffer 0, XRGB8888, up to 640×480 |
-| `FB_OFF1` | framebuffer 1 |
-| `AUD_OFF` | audio ring, s16 stereo, `H_AUD_HEAD` (core) / `H_AUD_TAIL` (shim) |
+| `plat_read(fd, buf, len)` | receive messages on `LINK_FD` (3) |
+| `plat_write(fd, buf, len)` | send messages; debug text on fd 2 (debug builds only) |
+| `plat_exit(code)` | terminate |
 
-The shim writes input words (`H_BUTTONS`, `H_STICK_X/Y`) every loop pass.
-The core reads them when the game polls the PIF.
+There is no `open`, `mmap`, clock or shared memory: the ROM, frames,
+audio and input all travel as messages, and every buffer is static
+`.bss`. A port replaces `core/plat.s` only.
 
-## Messages (one byte, some with a one-byte payload)
+Protocol constants come from `tools/layout.def`. `tools/genlayout.py`
+makes `layout.h` (shim) and `layout.inc` (core) at build time.
 
-| Byte | Direction | Meaning |
+## Framing
+
+Every message is an 8-byte header `{ u8 tag; u8 pad[3]; u32 len }`
+(little-endian) and `len` payload bytes.
+
+| Tag | Direction | Payload |
 |---|---|---|
-| `F i` | core → shim | buffer *i* holds frame `H_FRAME`, size `H_FB_W`×`H_FB_H` |
-| `A` | shim → core | frame shown, its buffer can be reused |
-| `Q c` | core → shim | core is exiting with code *c* |
-| `X` | shim → core | window closed, exit now |
+| `R` | shim → core | cartridge image, any byte order (z64/v64/n64), ≤ 64 MiB |
+| `I` | shim → core | u32 controller word `buttons<<16 \| x<<8 \| y` (PIF format) |
+| `X` | shim → core | none: window closed, exit now |
+| `S` | core → shim | u32 audio rate Hz, u32 VI rate Hz |
+| `F` | core → shim | u16 w, u16 h, w·h XRGB8888 pixels |
+| `A` | core → shim | s16 stereo audio frames |
+| `Q` | core → shim | u32 exit code |
 
-The core draws into one buffer while the shim shows the other. Before
-publishing the next frame it blocks until the `A` for the previous one
-arrives. The shim sends `A` only after waiting out the frame time at
-`H_VI_HZ`, so the core is paced by the shim.
+## Sequence and pacing
 
-Core exit codes: 2 bad arguments, 3 ROM could not be loaded, 4 not
-started by the shim.
+1. The shim spawns `optn64-core` with its end of a socketpair on fd 3,
+   then sends `R`.
+2. The core normalises the ROM, sends `S`, and waits for the first `I`.
+3. On each VI field the core sends `F` and blocks until the next `I`.
+   The shim shows the frame, waits out the field time at the VI rate, and
+   only then replies with `I` holding the current input. The shim paces
+   the core, and the core needs no clock.
+
+Core exit codes (`EXIT_*`): 0 ok, 2 link lost, 3 unusable ROM,
+4 unhandled guest condition.

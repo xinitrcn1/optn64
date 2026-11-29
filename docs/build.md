@@ -26,7 +26,6 @@ Debug builds add stderr diagnostics in the core (`DMSG`/`DHEX` macros in
 | `--dump DIR` | write each frame as `DIR/fNNNNNN.ppm` |
 | `--every N` | dump only every Nth frame |
 | `--nopace` | do not throttle to the VI rate |
-| `--trace HEX` | flag bits passed to the core in `H_DEBUG` |
 
 Keep dumps and logs under `work/` (gitignored), e.g.
 

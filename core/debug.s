@@ -1,4 +1,4 @@
-# optn64 core: debug-only output to stderr.  Assembled into debug builds only.
+# optn64 core: debug-only output to fd 2.  Assembled into debug builds only.
 
 	.include "defs.inc"
 
@@ -14,7 +14,7 @@ dbg_puts:
 	incl %ecx
 	jmp 1b
 2:	movl $2, %eax
-	jmp sys_write
+	jmp plat_write
 
 # dbg_hex(eax=value) -- 8 hex digits
 	.globl dbg_hex
@@ -31,7 +31,7 @@ dbg_hex:
 	movl %esp, %edx
 	movl $8, %ecx
 	movl $2, %eax
-	call sys_write
+	call plat_write
 	addl $8, %esp
 	ret
 

@@ -1,9 +1,10 @@
 /*
  * optn64 shim: the amd64 SDL3 front end.
  *
- * It owns the window, audio device and input, and runs the i386 core
- * (optn64-core) as a child process.  Both share one mapping (layout in
- * tools/layout.def) and talk over a socketpair with one-byte messages.
+ * It owns the window, audio device, input and the ROM file, and runs the
+ * i386 core (optn64-core) as a child process.  The two talk only through a
+ * socketpair on the core's fd 3 with framed messages (docs/ipc.md), so the
+ * core needs no system calls beyond read, write and exit.
  *
  * Release builds accept exactly one argument: the path to a game.
  * Debug builds (-DOPTN64_DEBUG) also accept the options in usage().
@@ -20,8 +21,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -30,10 +31,6 @@
 
 extern char **environ;
 
-#define H32(off) (*(volatile uint32_t *)(shm + (off)))
-#define HS32(off) (*(volatile int32_t *)(shm + (off)))
-
-static uint8_t *shm;
 static int sock = -1;
 static pid_t core_pid = -1;
 
@@ -43,15 +40,14 @@ static struct {
 	long frames;     /* stop after this many frames, 0 = never */
 	const char *dump;/* directory for PPM dumps */
 	long every;      /* dump every Nth frame */
-	bool nopace;     /* do not throttle to VI rate */
-	uint32_t flags;  /* passed to the core in H_DEBUG */
+	bool nopace;     /* do not throttle to the VI rate */
 } dbg = { .every = 1 };
 
 static void usage(void)
 {
 	fprintf(stderr,
 	    "usage: optn64 [--headless] [--frames N] [--dump DIR] [--every N]\n"
-	    "              [--nopace] [--trace HEXFLAGS] game.n64\n");
+	    "              [--nopace] game.n64\n");
 	exit(2);
 }
 
@@ -77,6 +73,8 @@ static void dump_frame(uint32_t n, const uint8_t *fb, uint32_t w, uint32_t h)
 [[noreturn]] static void die(const char *what)
 {
 	fprintf(stderr, "optn64: %s: %s\n", what, strerror(errno));
+	if (core_pid > 0)
+		kill(core_pid, SIGKILL);
 	exit(1);
 }
 
@@ -95,71 +93,89 @@ static char *core_path(void)
 	return buf;
 }
 
-static void spawn_core(const char *rom)
+static void spawn_core(void)
 {
-	int shmfd = shm_open(SHM_ANON, O_RDWR, 0600);
-	if (shmfd < 0)
-		die("shm_open");
-	if (ftruncate(shmfd, SHM_SIZE) != 0)
-		die("ftruncate");
-	shm = mmap(nullptr, SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, shmfd, 0);
-	if (shm == MAP_FAILED)
-		die("mmap");
-	H32(H_MAGIC) = SHM_MAGIC;
-	H32(H_VERSION) = SHM_VERSION;
-#ifdef OPTN64_DEBUG
-	H32(H_DEBUG) = dbg.flags;
-#endif
-
 	int sv[2];
-	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0)
+	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0)
 		die("socketpair");
 	sock = sv[0];
-
-	/* Move the child's fds out of the way before dup2'ing onto 3 and 4. */
-	int cshm = fcntl(shmfd, F_DUPFD_CLOEXEC, 16);
-	int csock = fcntl(sv[1], F_DUPFD_CLOEXEC, 16);
-	if (cshm < 0 || csock < 0)
-		die("fcntl");
-	close(shmfd);
-	close(sv[1]);
-
 	posix_spawn_file_actions_t fa;
 	posix_spawn_file_actions_init(&fa);
-	posix_spawn_file_actions_adddup2(&fa, cshm, SHM_FD);
-	posix_spawn_file_actions_adddup2(&fa, csock, SOCK_FD);
+	posix_spawn_file_actions_adddup2(&fa, sv[1], LINK_FD);
 	char *path = core_path();
-	char *argv[] = { "optn64-core", (char *)rom, nullptr };
+	char *argv[] = { "optn64-core", nullptr };
 	int e = posix_spawn(&core_pid, path, &fa, nullptr, argv, environ);
 	if (e != 0) {
 		errno = e;
 		die(path);
 	}
 	posix_spawn_file_actions_destroy(&fa);
-	close(cshm);
-	close(csock);
+	close(sv[1]);
 }
 
-/* Read one message.  Returns -1 on EOF; blocks only if `wait` is set. */
-static int recv_msg(uint8_t msg[2], bool wait)
+static bool read_full(void *buf, size_t len)
 {
-	struct pollfd p = { .fd = sock, .events = POLLIN };
-	if (poll(&p, 1, wait ? -1 : 0) <= 0)
-		return 0;
-	ssize_t n = read(sock, msg, 1);
-	if (n <= 0)
-		return -1;
-	if (msg[0] == MSG_FRAME || msg[0] == MSG_QUIT) {
-		if (read(sock, msg + 1, 1) != 1)
-			return -1;
+	uint8_t *p = buf;
+	while (len) {
+		ssize_t n = read(sock, p, len);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			return false;
+		p += n;
+		len -= (size_t)n;
 	}
-	return 1;
+	return true;
 }
 
-static void send_msg(uint8_t m)
+static bool write_full(const void *buf, size_t len)
 {
-	if (write(sock, &m, 1) != 1 && errno != EPIPE)
-		die("write");
+	const uint8_t *p = buf;
+	while (len) {
+		ssize_t n = write(sock, p, len);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			return false;
+		p += n;
+		len -= (size_t)n;
+	}
+	return true;
+}
+
+static bool send_msg(uint8_t tag, const void *payload, uint32_t len)
+{
+	uint8_t hdr[MSG_HDR] = { tag };
+	memcpy(hdr + 4, &len, 4);
+	return write_full(hdr, sizeof hdr) && (len == 0 || write_full(payload, len));
+}
+
+static void send_rom(const char *path)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		die(path);
+	struct stat st;
+	if (fstat(fd, &st) != 0)
+		die(path);
+	if (st.st_size <= 0 || st.st_size > ROM_MAX) {
+		fprintf(stderr, "optn64: %s: not a cartridge image\n", path);
+		exit(1);
+	}
+	uint32_t len = (uint32_t)st.st_size;
+	uint8_t *buf = malloc(len);
+	if (!buf)
+		die("malloc");
+	for (uint32_t got = 0; got < len;) {
+		ssize_t n = read(fd, buf + got, len - got);
+		if (n <= 0)
+			die(path);
+		got += (uint32_t)n;
+	}
+	close(fd);
+	if (!send_msg(MSG_ROM, buf, len))
+		die("send rom");
+	free(buf);
 }
 
 /* Keyboard map, see docs/controls.md. */
@@ -173,7 +189,8 @@ static const struct { SDL_Scancode sc; uint32_t bit; } keymap[] = {
 	{ SDL_SCANCODE_F, BTN_DL },      { SDL_SCANCODE_H, BTN_DR },
 };
 
-static void poll_input(SDL_Gamepad *pad)
+/* Controller word in PIF format: buttons << 16 | stick x << 8 | stick y. */
+static uint32_t read_input(SDL_Gamepad *pad)
 {
 	const bool *ks = SDL_GetKeyboardState(nullptr);
 	uint32_t b = 0;
@@ -213,9 +230,7 @@ static void poll_input(SDL_Gamepad *pad)
 		if (lx > 4000 || lx < -4000) sx = lx * 80 / 32767;
 		if (ly > 4000 || ly < -4000) sy = -ly * 80 / 32767;
 	}
-	H32(H_BUTTONS) = b;
-	HS32(H_STICK_X) = sx;
-	HS32(H_STICK_Y) = sy;
+	return b << 16 | (uint32_t)(uint8_t)sx << 8 | (uint8_t)sy;
 }
 
 int main(int argc, char **argv)
@@ -229,7 +244,6 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "--frames") && i + 1 < argc) dbg.frames = atol(argv[++i]);
 		else if (!strcmp(a, "--dump") && i + 1 < argc) dbg.dump = argv[++i];
 		else if (!strcmp(a, "--every") && i + 1 < argc) dbg.every = atol(argv[++i]);
-		else if (!strcmp(a, "--trace") && i + 1 < argc) dbg.flags = (uint32_t)strtoul(argv[++i], nullptr, 16);
 		else if (a[0] == '-') usage();
 		else if (!rom) rom = a;
 		else usage();
@@ -248,7 +262,8 @@ int main(int argc, char **argv)
 	rom = argv[1];
 #endif
 	signal(SIGPIPE, SIG_IGN);
-	spawn_core(rom);
+	spawn_core();
+	send_rom(rom);
 
 	if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
 		fprintf(stderr, "optn64: SDL_Init: %s\n", SDL_GetError());
@@ -264,12 +279,16 @@ int main(int argc, char **argv)
 	}
 	SDL_SetRenderLogicalPresentation(ren, 640, 480, SDL_LOGICAL_PRESENTATION_LETTERBOX);
 	SDL_Texture *tex = nullptr;
-	uint32_t tw = 0, th = 0;
+	uint32_t tw = 0, th = 0, vi_hz = 60;
+	[[maybe_unused]] uint32_t frame = 0;
 	SDL_Gamepad *pad = nullptr;
+	uint8_t *payload = malloc(4 + FB_MAX_W * FB_MAX_H * 4);
+	if (!payload)
+		die("malloc");
 
 	int status = 0;
 	uint64_t next = SDL_GetTicksNS();
-	bool running = true;
+	bool running = send_msg(MSG_INPUT, &(uint32_t){ 0 }, 4);
 	while (running) {
 		SDL_Event ev;
 		while (SDL_PollEvent(&ev)) {
@@ -285,56 +304,65 @@ int main(int argc, char **argv)
 		}
 		if (!running)
 			break;
-		poll_input(pad);
 
-		uint8_t msg[2];
-		int r = recv_msg(msg, false);
-		if (r == 0) {
-			struct pollfd p = { .fd = sock, .events = POLLIN };
-			poll(&p, 1, 2); /* idle until the core speaks or 2 ms pass */
+		struct pollfd p = { .fd = sock, .events = POLLIN };
+		if (poll(&p, 1, 4) <= 0)
 			continue;
-		}
-		if (r < 0) {
+		uint8_t hdr[MSG_HDR];
+		uint32_t len;
+		if (!read_full(hdr, sizeof hdr)) {
 			fprintf(stderr, "optn64: core exited unexpectedly\n");
 			status = 1;
 			break;
 		}
-		if (msg[0] == MSG_QUIT) {
-			status = msg[1];
+		memcpy(&len, hdr + 4, 4);
+		if (len > 4 + FB_MAX_W * FB_MAX_H * 4 || !read_full(payload, len)) {
+			fprintf(stderr, "optn64: bad message from core\n");
+			status = 1;
 			break;
 		}
-		if (msg[0] != MSG_FRAME)
-			continue;
 
-		uint32_t w = H32(H_FB_W), h = H32(H_FB_H);
-		if (w == 0 || h == 0 || w > FB_MAX_W || h > FB_MAX_H) {
-			send_msg(MSG_ACK);
+		if (hdr[0] == MSG_QUIT && len == 4) {
+			memcpy(&status, payload, 4);
+			if (status)
+				fprintf(stderr, "optn64: core stopped (code %d)\n", status);
+			break;
+		}
+		if (hdr[0] == MSG_RATE && len == 8) {
+			memcpy(&vi_hz, payload + 4, 4);
+			if (vi_hz < 10 || vi_hz > 120)
+				vi_hz = 60;
 			continue;
 		}
-		const uint8_t *fb = shm + (msg[1] ? FB_OFF1 : FB_OFF0);
-		[[maybe_unused]] uint32_t n = H32(H_FRAME);
+		if (hdr[0] != MSG_FRAME || len < 4)
+			continue;
+
+		uint16_t w, h;
+		memcpy(&w, payload, 2);
+		memcpy(&h, payload + 2, 2);
+		if (w && h && w <= FB_MAX_W && h <= FB_MAX_H && len == 4u + w * h * 4u) {
+			const uint8_t *fb = payload + 4;
 #ifdef OPTN64_DEBUG
-		if (dbg.dump && n % (uint32_t)dbg.every == 0)
-			dump_frame(n, fb, w, h);
+			if (dbg.dump && frame % (uint32_t)dbg.every == 0)
+				dump_frame(frame, fb, w, h);
 #endif
-		if (!tex || w != tw || h != th) {
-			if (tex)
-				SDL_DestroyTexture(tex);
-			tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_XRGB8888,
-			    SDL_TEXTUREACCESS_STREAMING, (int)w, (int)h);
-			SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_NEAREST);
-			tw = w;
-			th = h;
+			if (!tex || w != tw || h != th) {
+				if (tex)
+					SDL_DestroyTexture(tex);
+				tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_XRGB8888,
+				    SDL_TEXTUREACCESS_STREAMING, w, h);
+				SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_NEAREST);
+				tw = w;
+				th = h;
+			}
+			SDL_UpdateTexture(tex, nullptr, fb, w * 4);
+			SDL_RenderClear(ren);
+			SDL_RenderTexture(ren, tex, nullptr, nullptr);
+			SDL_RenderPresent(ren);
 		}
-		SDL_UpdateTexture(tex, nullptr, fb, (int)(w * 4));
-		SDL_RenderClear(ren);
-		SDL_RenderTexture(ren, tex, nullptr, nullptr);
-		SDL_RenderPresent(ren);
+		frame++;
 
-		uint32_t hz = H32(H_VI_HZ);
-		if (hz < 10 || hz > 120)
-			hz = 60;
-		next += 1000000000ull / hz;
+		next += 1000000000ull / vi_hz;
 		uint64_t now = SDL_GetTicksNS();
 #ifdef OPTN64_DEBUG
 		if (dbg.nopace || dbg.headless)
@@ -344,14 +372,16 @@ int main(int argc, char **argv)
 			SDL_DelayPrecise(next - now);
 		else if (now - next > 100000000ull)
 			next = now; /* fell behind by >100 ms: resync */
-		send_msg(MSG_ACK);
+		SDL_PumpEvents();
+		if (!send_msg(MSG_INPUT, &(uint32_t){ read_input(pad) }, 4))
+			break;
 #ifdef OPTN64_DEBUG
-		if (dbg.frames && n + 1 >= (uint32_t)dbg.frames)
+		if (dbg.frames && frame >= (uint32_t)dbg.frames)
 			break;
 #endif
 	}
 
-	send_msg(MSG_EXIT);
+	send_msg(MSG_EXIT, nullptr, 0);
 	int ws;
 	for (int i = 0; i < 50; i++) {
 		if (waitpid(core_pid, &ws, WNOHANG) == core_pid)

@@ -1,4 +1,4 @@
-# optn64 core: cartridge ROM loading.
+# optn64 core: cartridge ROM intake.
 #
 # Memory images (ROM, RDRAM, SP memories) are kept "word-native": every
 # big-endian 32-bit word is stored as a little-endian x86 dword at the same
@@ -7,68 +7,32 @@
 
 	.include "defs.inc"
 
-	.set ROM_MAX, 0x04000000	# 64 MiB, largest retail cartridge
-
 	.bss
-	.balign 4
-	.globl rom_base, rom_size
-rom_base:	.space 4
+	.balign 4096
+	.globl rom, rom_size
+rom:		.space ROM_MAX
 rom_size:	.space 4
 
 	.text
 
-# rom_load(eax=path) -- exits with code 3 on any failure
-	.globl rom_load
-rom_load:
-	pushl %ebx
+# rom_receive -- wait for the shim's ROM message, store and normalise it
+	.globl rom_receive
+rom_receive:
 	pushl %esi
-	pushl %edi
-	xorl %edx, %edx
-	xorl %ecx, %ecx
-	call sys_open
-	testl %eax, %eax
-	js .Lfail
-	movl %eax, %ebx			# fd
-
-	movl %ebx, %eax
-	xorl %edx, %edx
-	movl $SEEK_END, %ecx
-	call sys_lseek
-	testl %eax, %eax
-	jle .Lfail
-	cmpl $ROM_MAX, %eax
-	ja .Lfail
-	cmpl $0x101000, %eax		# header + IPL3 + 1 MiB boot segment
-	jb .Lfail
-	movl %eax, rom_size
-	movl %ebx, %eax
-	xorl %edx, %edx
-	movl $SEEK_SET, %ecx
-	call sys_lseek
-
-	movl $ROM_MAX, %eax		# always map the full window, reads past
-	movl $PROT_READ|PROT_WRITE, %edx	# the end then see zeros
-	call map_anon
-	cmpl $-4096, %eax
-	ja .Lfail
-	movl %eax, rom_base
-
-	movl %eax, %esi			# esi = dst
-	movl rom_size, %edi		# edi = remaining
-1:	movl %ebx, %eax
-	movl %esi, %edx
-	movl %edi, %ecx
-	call sys_read
-	testl %eax, %eax
-	jle .Lfail
-	addl %eax, %esi
-	subl %eax, %edi
-	jnz 1b
-	movl %ebx, %eax
-	call sys_close
+	call link_recv
+	cmpl $MSG_ROM, %eax
+	jne .Lbad
+	cmpl $ROM_MAX, %edx
+	ja .Lbad
+	cmpl $0x101000, %edx		# header + IPL3 + 1 MiB boot segment
+	jb .Lbad
+	movl %edx, rom_size
+	movl %edx, %ecx
+	movl $rom, %edx
+	call link_payload
 
 	# byte order from the first word (PI_BSD_DOM1 config, 0x80371240 BE)
-	movl rom_base, %esi
+	movl $rom, %esi
 	movl (%esi), %eax
 	cmpl $0x40123780, %eax		# .z64 big-endian bytes 80 37 12 40
 	je .Lz64
@@ -79,7 +43,7 @@ rom_load:
 	DMSG "rom: unknown byte order "
 	DHEX %eax
 	DNL
-	jmp .Lfail
+	jmp .Lbad
 
 .Lz64:	DMSG "rom: z64\n"
 	movl rom_size, %ecx
@@ -97,13 +61,13 @@ rom_load:
 	movl rom_size, %ecx
 	addl $15, %ecx
 	shrl $4, %ecx
-	# rol 16 on every dword, four at a time with SSE2
-3:	movdqu (%esi), %xmm0
+	# rotate every dword by 16, four at a time with SSE2
+3:	movdqa (%esi), %xmm0
 	movdqa %xmm0, %xmm1
 	pslld $16, %xmm0
 	psrld $16, %xmm1
 	por %xmm1, %xmm0
-	movdqu %xmm0, (%esi)
+	movdqa %xmm0, (%esi)
 	addl $16, %esi
 	decl %ecx
 	jnz 3b
@@ -112,19 +76,16 @@ rom_load:
 	DMSG "rom: size "
 	DHEX rom_size
 	DMSG " entry "
-	movl rom_base, %eax
-	DHEX 8(%eax)
+	DHEX rom+8
 	DMSG " crc "
-	DHEX 0x10(%eax)
+	DHEX rom+0x10
 	DMSG " "
-	DHEX 0x14(%eax)
+	DHEX rom+0x14
 	DNL
-	popl %edi
 	popl %esi
-	popl %ebx
 	ret
 
-.Lfail:
-	DMSG "rom: cannot load\n"
-	movl $3, %eax
+.Lbad:
+	DMSG "rom: unusable\n"
+	movl $EXIT_ROM, %eax
 	jmp core_exit

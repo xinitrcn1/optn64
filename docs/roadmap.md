@@ -5,7 +5,7 @@ Target: `papermario.n64` (NMQP, PAL, v64 byte order, CIC-6103, entry
 
 | # | Milestone | State |
 |---|---|---|
-| M0 | Scaffold: bmake, shim, core syscalls, ROM loader, shm frames | done |
+| M0 | Scaffold: bmake, shim, 3-call platform layer, message link, ROM intake | done |
 | M1 | Memory map, PIF/IPL3 HLE boot, RCP register stubs | |
 | M2 | `tools/genrec.py` + spec; dynarec for the integer ISA, COP0, exceptions, interrupts, count/compare | |
 | M3 | COP1 on SSE2, PI DMA, SI/PIF controller | |
