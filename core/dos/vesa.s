@@ -40,6 +40,14 @@ vs_row:		.space 4		# output row
 vs_bytes:	.space 4		# bytes per output row
 	.balign 32
 vs_line:	.space SCR_W * 2	# one output row, screen format
+vs_valid:	.space 4		# vs_shadow holds what the screen shows
+vs_shp:		.space 4		# shadow row pointer
+vs_i0:		.space 4		# changed words of the row: first, count
+vs_n:		.space 4
+vs_mhi:		.space 4		# vs_conv2's masks
+vs_mlo:		.space 4
+	.balign 32
+vs_shadow:	.space SCR_W * SCR_H * 2	# the RDRAM rows last shown (16 bpp)
 	.text
 
 # vesa_init -> eax = 1 if the display is up (rk_present set), else 0
@@ -109,6 +117,7 @@ vesa_clear:
 	popl %ebx
 	movl $0, vs_lastw
 	movl $0, vs_lasth
+	movl $0, vs_valid
 	ret
 
 # vs_put(edx=screen byte offset, esi=source, ecx=bytes, a multiple of 4)
@@ -232,6 +241,17 @@ vesa_present:
 	movl vi_regs+1*4, %eax		# ORIGIN
 	movl %eax, vs_src
 	movl $0, vs_row
+	cmpl $2, vp_bpp			# 16 bpp, whole words: changed spans only
+	jne .Lrow
+	testl $3, %eax
+	jnz .Lrow
+	testl $1, vp_w
+	jnz .Lrow
+	movl vi_regs+2*4, %eax		# (WIDTH even: every row word-aligned)
+	testl $1, %eax
+	jnz .Lrow
+	movl $vs_shadow, vs_shp
+	jmp .Ldrow
 .Lrow:
 	movl vs_row, %eax
 	cmpl vp_h, %eax
@@ -251,6 +271,88 @@ vesa_present:
 	addl %eax, vs_src
 	incl vs_row
 	jmp .Lrow
+8:	movl $0, vs_valid
+	jmp 8f
+
+# 16 bpp rows: compared, as words, with the shadow of what the screen
+# shows; only the span from the first to the last changed word is
+# converted and written (the screen is the same as a full present).
+.Ldrow:
+	movl vs_row, %eax
+	cmpl vp_h, %eax
+	jae 7f
+	movl vs_src, %esi
+	andl $RDRAM_MASK, %esi
+	movl vp_w, %ecx
+	leal (%esi,%ecx,2), %eax
+	cmpl $RDRAM_MASK + 1, %eax	# (a row across the end of RDRAM: all
+	ja .Lrow			# rows the plain way, shadow invalid)
+	addl $rdram, %esi
+	shrl $1, %ecx			# words
+	movl vs_shp, %edi
+	cmpl $0, vs_valid
+	je 1f
+	pushl %esi
+	pushl %edi
+	movl %ecx, %edx
+	repe cmpsl
+	popl %edi
+	popl %esi
+	je .Ldnext			# the same row
+	incl %ecx			# first changed word: n - (ecx + 1)
+	negl %ecx
+	addl %edx, %ecx
+	movl %ecx, vs_i0
+	leal -1(%edx), %eax		# last changed word, from the end
+2:	movl (%esi,%eax,4), %ebx
+	cmpl (%edi,%eax,4), %ebx
+	jne 3f
+	decl %eax
+	jmp 2b
+3:	subl %ecx, %eax
+	incl %eax
+	movl %eax, vs_n
+	jmp 4f
+1:	movl $0, vs_i0
+	movl %ecx, vs_n
+4:	movl vs_i0, %eax		# the span into the shadow
+	leal (%esi,%eax,4), %esi
+	leal (%edi,%eax,4), %edi
+	movl vs_n, %ecx
+	pushl %esi
+	rep movsl
+	popl %esi
+	movl vs_n, %ecx			# converted into vs_line
+	movl $vs_line, %edi
+	call vs_conv2
+	movl vs_sy, %ebp
+5:	movl $vs_line, %esi
+	movl vs_i0, %edx		# screen: word i0 is pixel 2 * i0
+	shll $2, %edx
+	imull vs_sx, %edx
+	addl vs_dst, %edx
+	movl vs_n, %ecx
+	shll $2, %ecx
+	imull vs_sx, %ecx
+	call vs_put
+	movl vs_pitch, %eax
+	addl %eax, vs_dst
+	decl %ebp
+	jnz 5b
+	jmp 6f
+.Ldnext:
+	movl vs_pitch, %eax
+	imull vs_sy, %eax
+	addl %eax, vs_dst
+6:	movl vp_w, %eax
+	addl %eax, %eax
+	addl %eax, vs_shp
+	movl vi_regs+2*4, %eax		# next source row: WIDTH pixels on
+	addl %eax, %eax
+	addl %eax, vs_src
+	incl vs_row
+	jmp .Ldrow
+7:	movl $1, vs_valid
 8:	xorl %eax, %eax			# 'F' without pixels: timing only
 	xorl %edx, %edx
 	call fb_publish
@@ -258,6 +360,57 @@ vesa_present:
 	popl %edi
 	popl %esi
 	popl %ebx
+	ret
+
+# vs_conv2(esi=RDRAM words, ecx=count, edi=out) -- RGBA5551 pixel pairs (a
+# word: the first pixel in the high half) to the screen format, doubled
+# when vs_sx = 2; two pixels per step.  565: R and G kept (G's low bit 0),
+# B from >> 1; 555: all from >> 1.
+vs_conv2:
+	movl $0xFFC0FFC0, %eax
+	movl $0x001F001F, %edx
+	cmpl $0, vs_555
+	je 1f
+	xorl %eax, %eax
+	movl $0x7FFF7FFF, %edx
+1:	movl %eax, vs_mhi
+	movl %edx, vs_mlo
+	cmpl $2, vs_sx
+	je 3f
+2:	movl (%esi), %eax		# 1:1
+	movl %eax, %ebx
+	andl vs_mhi, %eax
+	shrl $1, %ebx
+	andl vs_mlo, %ebx
+	orl %ebx, %eax
+	roll $16, %eax			# first pixel at the lower address
+	movl %eax, (%edi)
+	addl $4, %esi
+	addl $4, %edi
+	decl %ecx
+	jnz 2b
+	ret
+3:	movl (%esi), %eax		# doubled
+	movl %eax, %ebx
+	andl vs_mhi, %eax
+	shrl $1, %ebx
+	andl vs_mlo, %ebx
+	orl %ebx, %eax			# p0 << 16 | p1
+	movl %eax, %ebx
+	shrl $16, %ebx
+	movl %ebx, %edx
+	shll $16, %edx
+	orl %edx, %ebx			# p0 p0
+	movl %ebx, (%edi)
+	andl $0xFFFF, %eax
+	movl %eax, %edx
+	shll $16, %edx
+	orl %edx, %eax			# p1 p1
+	movl %eax, 4(%edi)
+	addl $4, %esi
+	addl $8, %edi
+	decl %ecx
+	jnz 3b
 	ret
 
 # vs_convert -- the row at vs_src (vp_w pixels) to vs_line in the screen

@@ -2534,8 +2534,9 @@ raster_texrect:
 	movl %edx, pix_t
 	cmpl $2, pp_cycle
 	je .Ltr_copy
-	cmpl $0, tf_on
-	jne .Ltr_fast
+	cmpl $1, tf_on
+	je .Ltr_fast
+	ja .Ltr_fast2
 .Ltr_pix:
 	call pp_pixel
 	PIX_NEXT
@@ -2653,6 +2654,129 @@ raster_texrect:
 	movl %eax, px+S_COMB*4
 	popl %ebp
 	jmp .Ltr_next
+# TFBL ch -- tf_out byte ch = ((P - M) * a + 255 * M) / 255 as BXCH (P
+# tf_comb, M tf_mem, a %ecx; eax, edx, ebx clobbered)
+	.macro TFBL ch
+	movzbl tf_comb+\ch, %eax
+	movzbl tf_mem+\ch, %edx
+	subl %edx, %eax
+	leal (%eax,%ecx), %ebx
+	subl %ecx, %eax
+	movl qsq(,%ebx,4), %ebx
+	subl qsq(,%eax,4), %ebx
+	movl %edx, %eax
+	shll $8, %eax
+	subl %edx, %eax
+	addl %eax, %ebx
+	movl %ebx, %eax
+	shrl $8, %eax
+	leal 1(%ebx,%eax), %eax
+	shrl $8, %eax
+	movb %al, tf_out+\ch
+	.endm
+
+# The second fast row (tf_on = 2): R,G,B TEXEL0's or a constant, alpha
+# TEXEL0's or its product with a constant, alpha compare, then the input
+# as it is or blended over memory (IN * A + MEM * (1 - A))
+.Ltr_fast2:
+	pushl %ebp
+	movl $tp0, %esi
+	movl pix_t, %edx
+	subl TP_ULT(%esi), %edx
+	addl TP_RND(%esi), %edx
+	sarl $16, %edx
+	TPWRAP %edx, TP_TLO, TP_THI, TP_TMIR, TP_TAND
+	TPODD %edx, %ecx
+	movl %ecx, tf_xs
+	TPROW %edx
+	movl %edx, tf_row
+	movl pix_s, %ebx
+	subl TP_ULS(%esi), %ebx
+	addl TP_RND(%esi), %ebx
+	movl pix_addr, %ebp
+1:	movl %ebx, %eax
+	sarl $16, %eax
+	TPWRAP %eax, TP_SLO, TP_SHI, TP_SMIR, TP_SAND
+	xorl tf_xs, %eax
+	movl tf_row, %ecx
+	call *TP_DEC(%esi)
+	movl %eax, tf_last
+	shrl $24, %eax			# alpha
+	testl $TFM_AMUL, tf_mode
+	jz 2f
+	testl $TFM_ATC, tf_mode		# the texel as C: C + C >> 7
+	jz 3f
+	movl %eax, %edx
+	shrl $7, %edx
+	addl %edx, %eax
+3:	movl tf_ac, %ecx		# (A * C') >> 8 by quarter squares
+	leal (%eax,%ecx), %edx
+	subl %ecx, %eax
+	movl qsq(,%edx,4), %edx
+	subl qsq(,%eax,4), %edx
+	shrl $8, %edx
+	movl %edx, %eax
+2:	movl %eax, %ecx			# ecx = alpha
+	shll $24, %eax
+	testl $TFM_RGBC, tf_mode
+	jz 4f
+	orl tf_rgb, %eax
+	jmp 5f
+4:	movl tf_last, %edx
+	andl $0x00FFFFFF, %edx
+	orl %edx, %eax
+5:	movl %eax, tf_comb
+	cmpl tf_thr, %ecx		# alpha compare
+	jb 6f
+	testl $TFM_BLEND, tf_mode
+	jz 7f
+	cmpl $255, %ecx			# a = 255: the input; 0: memory
+	je 7f
+	movl %ebp, %eax
+	xorl $2, %eax
+	andl $RDRAM_MASK, %eax
+	movzwl rdram(%eax), %eax
+	movl rgba16_lut(,%eax,4), %eax
+	testl %ecx, %ecx
+	jz 8f
+	movl %eax, tf_mem
+	pushl %ebx
+	TFBL 0
+	TFBL 1
+	TFBL 2
+	popl %ebx
+	movl tf_out, %eax
+	jmp 8f
+7:	movl tf_comb, %eax
+8:
+	.ifdef DEBUG
+	incl st_px
+	.endif
+	andl $0x00F8F8F8, %eax		# RGBA5551 as fb_write16
+	movl %eax, %edx
+	shll $8, %edx
+	andl $0xF800, %edx
+	movl %eax, %ecx
+	shrl $5, %ecx
+	andl $0x07C0, %ecx
+	orl %ecx, %edx
+	shrl $18, %eax
+	orl %eax, %edx
+	orl $1, %edx
+	movl %ebp, %eax
+	xorl $2, %eax
+	andl $RDRAM_MASK, %eax
+	movw %dx, rdram(%eax)
+6:	addl $2, %ebp
+	addl tr_sx, %ebx
+	decl %edi
+	jnz 1b
+	movl tf_last, %eax		# what the slow path leaves behind
+	movl %eax, px+S_T0*4
+	movl tf_comb, %eax
+	movl %eax, px+S_COMB*4
+	popl %ebp
+	jmp .Ltr_next
 .Ltr_done:
 	popl %ebp
 	popl %edi
@@ -2673,9 +2797,20 @@ tf_thr:		.space 4		# alpha below this: not written
 tf_xs:		.space 4
 tf_row:		.space 4
 tf_last:	.space 4
+tf_mode:	.space 4		# TFM_*
+tf_rgb:		.space 4		# constant R,G,B (TFM_RGBC)
+tf_ac:		.space 4		# the constant factor (TFM_AMUL)
+tf_comb:	.space 4
+tf_mem:		.space 4
+tf_out:		.space 4
+	.set TFM_RGBC,	1		# R,G,B a constant
+	.set TFM_AMUL,	2		# alpha = texel alpha times tf_ac
+	.set TFM_ATC,	4		# (the texel is C: C + C >> 7)
+	.set TFM_BLEND,	8		# IN * A + MEM * (1 - A)
 	.text
 tf_check:
 	movl $0, tf_on
+	movl $0, tf_mode
 	cmpl $0, pp_cycle
 	jne 9f
 	movl pp_zcmp, %eax
@@ -2687,23 +2822,11 @@ tf_check:
 	je 9f
 	cmpl $fb_write16, pp_fbw
 	jne 9f
-	cmpl $cx_copy4, pp_cx+CX_KR
-	jne 9f
-	cmpl $px+S_T0*4, pp_cx+CX_P+12
-	jne 9f
 	cmpl $0, pp_cvgsel		# coverage from alpha without FORCE_BL
 	je 1f
 	cmpl $0, pp_force
 	je 9f
-1:	cmpl $0, pp_nbl
-	je 2f
-	cmpl $1, pp_nbl
-	jne 9f
-	cmpl $bl_in, pp_bx+BX_M		# bx_m with M = the input: the input
-	jne 9f
-	cmpl $bx_m, pp_bx+BX_CODE
-	jne 9f
-2:	movl $tp0, %ecx
+1:	movl $tp0, %ecx			# sampling
 	cmpl $0, TP_SH(%ecx)
 	jne 9f
 	cmpl $0, TP_BIL(%ecx)
@@ -2717,15 +2840,99 @@ tf_check:
 	orl tr_dt, %eax
 	testl $0xF800, %eax
 	jnz 9f
-3:	xorl %eax, %eax			# alpha compare: alpha >= max(blend, 1)
+3:	cmpl $0, pp_nbl			# blender: the input, or IN*A + MEM*(1-A)
+	je 2f
+	cmpl $1, pp_nbl
+	jne 9f
+	cmpl $bx_m, pp_bx+BX_CODE
+	jne 1f
+	cmpl $bl_in, pp_bx+BX_M
+	je 2f
+	jmp 9f
+1:	cmpl $bx_inv, pp_bx+BX_CODE
+	jne 9f
+	cmpl $bl_in, pp_bx+BX_P
+	jne 9f
+	cmpl $mem_c, pp_bx+BX_M
+	jne 9f
+	cmpl $px+S_COMB*4+3, pp_bx+BX_A
+	jne 9f
+	cmpl $fb_read16, pp_fbr
+	jne 9f
+	orl $TFM_BLEND, tf_mode
+2:	xorl %eax, %eax			# alpha compare: alpha >= max(blend, 1)
 	cmpl $0, pp_acmp
 	je 4f
 	movzbl blend_c+3, %eax
 	cmpl $1, %eax
 	adcl $0, %eax
 4:	movl %eax, tf_thr
-	movl $1, tf_on
+	movl pp_cx+CX_KR, %eax		# combiner
+	cmpl $cx_copy4, %eax
+	jne 5f
+	cmpl $px+S_T0*4, pp_cx+CX_P+12
+	jne 9f
+	movl $1, tf_on			# TEXEL0 whole
+	cmpl $0, tf_mode
+	je 9f
+	movl $2, tf_on
+	jmp 9f
+5:	cmpl $cx_copy3, %eax		# R,G,B: one colour
+	jne 9f
+	movl pp_cx+CX_P+12, %eax
+	cmpl $px+S_T0*4, %eax
+	je 6f
+	call tf_const
+	jc 9f
+	movl (%eax), %eax
+	andl $0x00FFFFFF, %eax
+	movl %eax, tf_rgb
+	orl $TFM_RGBC, tf_mode
+6:	movl pp_cx+CX_KA, %eax		# alpha: TEXEL0's, or times a constant
+	cmpl $cx_a_copy, %eax
+	jne 7f
+	cmpl $px+S_T0*4+3, pp_cx+CX_P+48+12
+	jne 9f
+	jmp 8f
+7:	cmpl $cx_a_mul, %eax
+	jne 9f
+	movl pp_cx+CX_P+48, %eax	# A * C'
+	cmpl $px+S_T0*4+3, %eax
+	jne 1f
+	movl pp_cx+CX_P+48+8, %eax	# A the texel, C constant: C' = C + C>>7
+	call tf_const
+	jc 9f
+	movzbl (%eax), %eax
+	movl %eax, %edx
+	shrl $7, %edx
+	addl %edx, %eax
+	jmp 2f
+1:	cmpl $px+S_T0*4+3, pp_cx+CX_P+48+8
+	jne 9f
+	call tf_const			# C the texel, A constant
+	jc 9f
+	movzbl (%eax), %eax
+	orl $TFM_ATC, tf_mode
+2:	movl %eax, tf_ac
+	orl $TFM_AMUL, tf_mode
+8:	movl $2, tf_on
 9:	ret
+
+# tf_const(eax=input byte address) -> CF clear when it is constant over a
+# primitive (PRIM, ENV, 1, 0)
+tf_const:
+	cmpl $px+S_PRIM*4, %eax
+	jb 9f
+	cmpl $px+S_PRIM*4+4, %eax
+	jb 8f
+	cmpl $px+S_ENV*4, %eax
+	jb 9f
+	cmpl $px+S_ZERO*4+4, %eax	# ENV, ONE, ZERO (consecutive)
+	jb 8f
+9:	stc
+	ret
+8:	clc
+	ret
 
 # ------------------------------------------------------------------ triangles
 
