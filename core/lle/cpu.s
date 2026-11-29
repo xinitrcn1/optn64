@@ -89,6 +89,7 @@ time_now:				# ticks: half the CPU clock, in the
 # count_now() -> eax = COP0 Count
 # Count runs at half the CPU clock; a write to it restarts the half-cycle
 # phase (n64-systemtest "Timing: Half cycle calibration")
+	.globl count_now
 count_now:
 	call time_now
 	addl count_off, %eax
@@ -380,7 +381,15 @@ cpu_run:
 	andl $31, %eax
 	btl %eax, mtc0_slow
 	adcl $0, %ecx
-7:	addl %ecx, cyc_lo
+7:	cmpl $0, prev_load		# a data-cache CACHE right after a load
+	je 10f				# waits for the load's cache access: 5
+	movl $0, prev_load		# (n64-systemtest "CPU register
+	movl %ebx, %eax			# dependency", LD; CACHE)
+	andl $0xFC010000, %eax
+	cmpl $0xBC010000, %eax
+	jne 10f
+	addl $5, %ecx
+10:	addl %ecx, cyc_lo
 	adcl $0, cyc_hi
 	incl icount
 	movl %ebx, %eax
@@ -402,6 +411,9 @@ cpu_run:
 4:	shrl $16, %eax
 	andl $31, %eax
 	movl %eax, ld_dest
+	cmpl $0x10, %edx		# (a memory load, for CACHE below)
+	je .Lstep
+	movl $1, prev_load
 	jmp .Lstep
 	.section .rodata
 il_fields:				# fields an interlock compares: 1 rs, 2 rt
@@ -421,6 +433,7 @@ ld_prod:				# primary opcodes that load into rt
 	.globl cur_insn, fp_dest
 cur_insn:	.space 4
 fp_dest:	.space 4		# fd + 1 of the last FPU operation
+prev_load:	.space 4
 ld_dest:	.space 4
 	.text
 
