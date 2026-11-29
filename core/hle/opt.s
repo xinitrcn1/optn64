@@ -3333,3 +3333,164 @@ opt_far:
 	call cold_off
 	movl $3, o_cat
 	ret
+
+# ------------------------------------------------------------------ register jumps
+# opt_save_btarget(eax=guest register) -- movl its value, btarget
+	.globl opt_save_btarget, opt_jr
+opt_save_btarget:
+	call g_src
+	cmpl $0, %ecx
+	je 1f
+	movl $EAX, %eax			# via %eax
+	call mov_desc
+	movl $EAX, %edx
+1:	movl %edx, xr
+	movl $btarget, xa
+	movl $0x89, xo
+	jmp E_RA
+
+# opt_jr(eax=guest register, edx=1: the target is in btarget) -- after the
+# delay slot, cache written back: target -> %eax, charge, yield at the slice
+# end; then an inline cache "cmpl $last, %eax ; jne miss ; jmp last_entry",
+# the cold miss path doing the full lookup and re-pointing the cache.
+# A cached entry stays valid: killed entry stubs forward (codetrack.s).
+	.bss
+oj_cmp:	.space 4		# address of the cached target imm32
+oj_jmp:	.space 4		# address of the cached entry rel32
+	.text
+opt_jr:
+	movl $2, o_cat
+	pushl %eax
+	pushl %edx
+	call prof_begin
+	popl %edx
+	popl %eax
+	testl %edx, %edx
+	jz 1f
+	movl $EAX, xr			# movl btarget, %eax
+	movl $btarget, xa
+	movl $0x8B, xo
+	call E_RA
+	jmp 2f
+1:	call g_src			# rs -> %eax
+	movl $EAX, %eax
+	call mov_desc
+2:	call charge
+	movl $0xE, %eax			# jle yield (cold)
+	call jcc32
+	pushl %eax
+	movl $0x3D, xo			# cmpl $-1, %eax (patched: last target)
+	call e_op
+	movl jit_ptr, %eax
+	movl %eax, oj_cmp
+	movl $-1, %eax
+	call od
+	movl $5, %eax			# jne miss (cold)
+	call jcc32
+	pushl %eax
+	call jmp32			# jmp last entry (patched)
+	movl %eax, oj_jmp
+	xorl %eax, %eax
+	call prof_end
+	call cold_on
+	popl %eax			# miss: full lookup
+	call patch_here
+	movl oj_jmp, %eax		# (until patched the jmp goes here too)
+	call patch_here
+	.ifdef PROFILE			# count misses: 15 host, no guest instructions
+	pushl c_n
+	HPUSH
+	movl $0, c_n
+	HZERO
+	pushl in_stub
+	call prof_begin
+	movl $15, %eax
+	call prof_end
+	popl in_stub
+	HPOP
+	popl c_n
+	.endif
+	movl $0xA8, %eax		# testb $3, %al
+	call ob
+	movl $3, %eax
+	call ob
+	movl $5, %eax			# jnz exit (the dispatcher raises AdEL)
+	call jcc32
+	pushl %eax
+	movl $0x8D, xo			# leal KSEG0(%eax), %edx
+	movl $EDX, xr
+	movl $EAX, xm
+	movl $0x80000000, xa
+	call E_RM
+	movl $7, xr			# cmpl $RDRAM_SIZE, %edx
+	movl $EDX, xm
+	movl $RDRAM_SIZE, xi
+	call E_RI
+	movl $3, %eax			# jae exit
+	call jcc32
+	pushl %eax
+	movl $0x8B, xo			# movl blk_tab(%edx), %ecx
+	movl $ECX, xr
+	movl $0x8A, %eax
+	call e_op_rm_disp32		# (ModRM 10 001 010 + disp32)
+	movl $0x85, xo			# testl %ecx, %ecx
+	movl $ECX, xr
+	movl $ECX, xm
+	call E_RR
+	movl $4, %eax			# jz exit
+	call jcc32
+	pushl %eax
+	movl $0x39, xo			# cmpl %eax, -4(%ecx)
+	movl $EAX, xr
+	movl $ECX, xm
+	movl $-4, xa
+	call E_RM
+	movl $5, %eax			# jne exit
+	call jcc32
+	pushl %eax
+	movl $0xA3, %eax		# movl %eax, last target
+	call ob
+	movl oj_cmp, %eax
+	call od
+	movl $0x89, xo			# movl %ecx, %edx ; subl $P + 4, %edx
+	movl $ECX, xr
+	movl $EDX, xm
+	call E_RR
+	movl $0x81, xo
+	movl $5, xr
+	call E_RR
+	movl oj_jmp, %eax
+	addl $4, %eax
+	call od
+	movl $0x89, xo			# movl %edx, P
+	movl $EDX, xr
+	movl oj_jmp, %eax
+	movl %eax, xa
+	call E_RA
+	movl $0xFF, %eax		# jmp *%ecx
+	call ob
+	movl $0xE1, %eax
+	call ob
+	movl $4, %ebx			# exits
+5:	popl %eax
+	call patch_here
+	decl %ebx
+	jnz 5b
+	movl $tpl_X_EAXEXIT, %eax
+	call emit_tpl
+	popl %eax			# yield (target in %eax too)
+	call patch_here
+	movl $tpl_X_EAXEXIT, %eax
+	call emit_tpl
+	call cold_off
+	movl $3, o_cat
+	ret
+
+# e_op_rm_disp32(al = ModRM) -- xo, ModRM, disp32 blk_tab (for the lookup)
+e_op_rm_disp32:
+	pushl %eax
+	call e_op
+	popl %eax
+	call ob
+	movl $blk_tab, %eax
+	jmp od

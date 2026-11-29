@@ -786,6 +786,15 @@ block_la:
 try_fbranch:
 	pushl %ebx
 	pushl %edi
+	.ifndef NO_JRIC
+	cmpl $OK_JR, br_kind		# jr rs: inline-cached register jump
+	jne 1f
+	movl c_insn, %eax
+	andl $0xFC1FFFFF, %eax
+	cmpl $0x00000008, %eax
+	je .Lfb_jr
+1:
+	.endif
 	leal 4(%esi), %eax		# delay slot taken by a fused epilogue
 	cmpl fuse_skip, %eax
 	je .Lfb_no
@@ -888,6 +897,32 @@ try_fbranch:
 	movl %ebx, %eax
 	movl br_tgt, %edx
 	call opt_goto
+	jmp .Lfb_yes
+.Lfb_jr:
+	movl c_insn, %ebx		# ebx = rs
+	shrl $21, %ebx
+	andl $31, %ebx
+	incl c_n			# the jr
+	xorl %edi, %edi			# edi: target saved in btarget first
+	leal 4(%esi), %eax
+	cmpl fuse_skip, %eax		# slot done by a fused epilogue
+	jne 1f
+	movl $0, fuse_skip
+	incl c_n
+	jmp 3f
+1:	movl 4(%esi), %eax		# the slot overwrites rs: save it first
+	call insn_dest
+	cmpl %ebx, %eax
+	jne 2f
+	movl %ebx, %eax
+	call opt_save_btarget
+	movl $1, %edi
+2:	call fb_delay
+3:	call opt_flush			# leaving the unit
+	movl %ebx, %eax
+	movl %edi, %edx
+	call opt_jr
+	jmp .Lfb_yes
 .Lfb_yes:
 	movl $1, %eax
 	popl %edi

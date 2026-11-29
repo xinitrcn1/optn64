@@ -212,6 +212,11 @@ tpl X_JR
 	EXIT
 end
 
+tpl X_EAXEXIT			# leave at the address in %eax (opt.s register jumps)
+	movl %eax, pc
+	EXIT
+end
+
 tpl X_PCEXIT			# yield of a unit edge (opt.s): leave at ARG0
 	movl $ARG0, pc
 	EXIT
