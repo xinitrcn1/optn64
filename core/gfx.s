@@ -253,7 +253,8 @@ g_unknown:
 	DMSG "gfx: unknown command "
 	DHEX %eax
 	DNL
-1:	.endif
+1:
+	.endif
 	ret
 
 # RDP commands pass through; image commands need segment translation
